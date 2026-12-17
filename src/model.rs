@@ -1,6 +1,7 @@
 use crate::config::{Endpoint, Result, ToolMode};
+use crate::worker::{Emit, Event};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 /// Assumed when neither the config nor the server names a context window.
@@ -12,13 +13,17 @@ pub struct Model {
     http: reqwest::Client,
     ep: Endpoint,
     slots: Semaphore,
+    /// Names of all models the server offers.
+    served: Vec<String>,
 }
+
+/// Arguments of a tool call; Err holds the reason they could not be parsed.
+pub type Args = std::result::Result<Value, String>;
 
 pub struct Call {
     pub id: String,
     pub name: String,
-    /// Err holds the reason the call could not be parsed.
-    pub args: std::result::Result<Value, String>,
+    pub args: Args,
 }
 
 pub struct Reply {
@@ -32,43 +37,56 @@ pub struct Reply {
 impl Model {
     pub async fn connect(mut ep: Endpoint) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(900))
+            .read_timeout(Duration::from_secs(900))
             .build()?;
         ep.url = ep.url.trim_end_matches('/').to_string();
-        if ep.model.is_empty() || ep.context == 0 {
-            let mut req = http.get(format!("{}/models", ep.url));
-            if !ep.api_key.is_empty() {
-                req = req.bearer_auth(&ep.api_key);
-            }
-            let list: Value = req
-                .send()
-                .await
-                .map_err(|e| format!("cannot reach {}: {e}", ep.url))?
-                .error_for_status()?
-                .json()
-                .await?;
-            let models = list["data"].as_array().map_or(&[][..], Vec::as_slice);
-            let served = models
-                .iter()
-                .find(|m| ep.model.is_empty() || m["id"] == *ep.model)
-                .unwrap_or(&Value::Null);
-            if ep.model.is_empty() {
-                ep.model = served["id"].as_str().unwrap_or("default").to_string();
-            }
-            if ep.context == 0 {
-                // llama.cpp reports the window per slot, vLLM the model length.
-                ep.context = served["meta"]["n_ctx"]
-                    .as_u64()
-                    .or(served["max_model_len"].as_u64())
-                    .map_or(FALLBACK_CONTEXT, |n| n as usize);
-            }
+        let mut req = http.get(format!("{}/models", ep.url));
+        if !ep.api_key.is_empty() {
+            req = req.bearer_auth(&ep.api_key);
         }
+        let list: Value = req
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|_| format!("Kein Modellserver unter {} erreichbar", ep.url))?
+            .error_for_status()
+            .map_err(|e| format!("Modellserver nicht bereit: {e}"))?
+            .json()
+            .await?;
+        let models = list["data"].as_array().map_or(&[][..], Vec::as_slice);
+        let model = models
+            .iter()
+            .find(|m| ep.model.is_empty() || m["id"] == *ep.model)
+            .unwrap_or(&Value::Null);
+        if ep.model.is_empty() {
+            ep.model = model["id"].as_str().unwrap_or("default").to_string();
+        }
+        if ep.context == 0 {
+            // llama.cpp reports the window per slot, vLLM the model length.
+            ep.context = model["meta"]["n_ctx"]
+                .as_u64()
+                .or(model["max_model_len"].as_u64())
+                .map_or(FALLBACK_CONTEXT, |n| n as usize);
+        }
+        let served = models
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(String::from))
+            .collect();
         let slots = Semaphore::new(ep.slots.max(1));
-        Ok(Model { http, ep, slots })
+        Ok(Model {
+            http,
+            ep,
+            slots,
+            served,
+        })
     }
 
     pub fn name(&self) -> &str {
         &self.ep.model
+    }
+
+    pub fn served(&self) -> &[String] {
+        &self.served
     }
 
     pub fn mode(&self) -> ToolMode {
@@ -80,8 +98,14 @@ impl Model {
     }
 
     /// `tools` is the OpenAI tool list; it is sent only in native mode.
-    pub async fn chat(&self, messages: &[Value], tools: &Value) -> Result<Reply> {
-        let mut body = json!({ "model": self.ep.model, "messages": messages });
+    /// The reply is streamed, so progress can be shown while it is written.
+    pub async fn chat(&self, messages: &[Value], tools: &Value, emit: Emit<'_>) -> Result<Reply> {
+        let mut body = json!({
+            "model": self.ep.model,
+            "messages": messages,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
         if self.ep.tools == ToolMode::Native {
             body["tools"] = tools.clone();
         }
@@ -93,50 +117,158 @@ impl Model {
             req = req.bearer_auth(&self.ep.api_key);
         }
         let _slot = self.slots.acquire().await?;
-        let resp = req.send().await?;
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|_| format!("Kein Modellserver unter {} erreichbar", self.ep.url))?;
         let status = resp.status();
-        let text = resp.text().await?;
         if !status.is_success() {
+            let text = resp.text().await?;
             let hint = if self.ep.tools == ToolMode::Native && text.contains("tools") {
-                "\nThe server may lack tool support; try `--tools text`."
+                "\nDer Server unterstützt vielleicht keine Tool-Aufrufe; versuche den Modus `text`."
             } else {
                 ""
             };
-            return Err(format!("model server returned {status}: {text}{hint}").into());
+            return Err(format!("Modellserver meldet {status}: {text}{hint}").into());
         }
-        let v: Value = serde_json::from_str(&text)?;
-        let msg = &v["choices"][0]["message"];
-        let content = msg["content"].as_str().unwrap_or("").to_string();
 
-        let mut message = json!({ "role": "assistant", "content": content });
-        let calls = match self.ep.tools {
-            ToolMode::Text => parse_text_calls(&content),
-            ToolMode::Native => {
-                let raw = msg["tool_calls"].as_array().cloned().unwrap_or_default();
-                if !raw.is_empty() {
-                    message["tool_calls"] = Value::Array(raw.clone());
+        let mut draft = Draft::default();
+        let mut buffer = Vec::new();
+        let mut plain = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Verbindung zum Modellserver abgebrochen: {e}"))?
+        {
+            buffer.extend_from_slice(&chunk);
+            while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=end).collect();
+                match line.strip_prefix(b"data:") {
+                    Some(data) if data.trim_ascii() == b"[DONE]" => {}
+                    Some(data) => draft.add(&parse(data)?, emit)?,
+                    None => plain.extend_from_slice(&line),
                 }
-                raw.iter()
-                    .enumerate()
-                    .map(|(i, c)| native_call(i, c))
-                    .collect()
             }
-        };
-        Ok(Reply {
-            message,
-            calls,
-            prompt_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
-            completion_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-        })
+        }
+        // A server that ignores `stream` sends one JSON document instead.
+        if draft.started.is_none() {
+            plain.append(&mut buffer);
+            draft.add(&parse(&plain)?, emit)?;
+        }
+        Ok(draft.finish(self.ep.tools, emit))
     }
 }
 
-fn native_call(i: usize, c: &Value) -> Call {
+fn parse(json: &[u8]) -> Result<Value> {
+    serde_json::from_slice(json)
+        .map_err(|e| format!("Unverständliche Antwort vom Modellserver: {e}").into())
+}
+
+/// A reply while it is being received.
+#[derive(Default)]
+struct Draft {
+    content: String,
+    calls: Vec<Value>,
+    /// Characters of tool call arguments so far.
+    arguments: usize,
+    started: Option<Instant>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
+impl Draft {
+    /// Adds a stream chunk, or a complete reply from a server without streaming.
+    fn add(&mut self, v: &Value, emit: Emit<'_>) -> Result<()> {
+        if !v["error"].is_null() {
+            return Err(format!("Modellserver meldet: {}", v["error"]).into());
+        }
+        self.started.get_or_insert_with(Instant::now);
+        if let Some(n) = v["usage"]["prompt_tokens"].as_u64() {
+            self.prompt_tokens = n;
+            self.completion_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+        }
+        let choice = &v["choices"][0];
+        let delta = if choice["delta"].is_null() {
+            &choice["message"]
+        } else {
+            &choice["delta"]
+        };
+        let filled = |key: &str| delta[key].as_str().filter(|t| !t.is_empty());
+        if let Some(text) = filled("reasoning_content") {
+            emit(Event::Thought(text.into()));
+        }
+        if let Some(text) = filled("content") {
+            self.content.push_str(text);
+            emit(Event::Text(text.into()));
+        }
+        let parts = delta["tool_calls"].as_array().into_iter().flatten();
+        for (i, part) in parts.enumerate() {
+            let i = part["index"].as_u64().map_or(i, |n| n as usize);
+            let name = self.add_call(i, part);
+            emit(Event::Drafting(name, self.arguments));
+        }
+        Ok(())
+    }
+
+    /// Merges a fragment of tool call number `i`, whose arguments arrive in
+    /// pieces, and returns the name of the tool.
+    fn add_call(&mut self, i: usize, part: &Value) -> String {
+        let i = i.min(self.calls.len());
+        if i == self.calls.len() {
+            self.calls.push(json!({
+                "id": format!("call_{i}"),
+                "type": "function",
+                "function": { "name": "", "arguments": "" },
+            }));
+        }
+        let call = &mut self.calls[i];
+        if let Some(id) = part["id"].as_str().filter(|s| !s.is_empty()) {
+            call["id"] = json!(id);
+        }
+        let function = &part["function"];
+        if let Some(name) = function["name"].as_str().filter(|s| !s.is_empty()) {
+            call["function"]["name"] = json!(name);
+        }
+        match &function["arguments"] {
+            Value::Null => {}
+            Value::String(more) => {
+                self.arguments += more.len();
+                if let Value::String(all) = &mut call["function"]["arguments"] {
+                    all.push_str(more);
+                }
+            }
+            whole => call["function"]["arguments"] = whole.clone(),
+        }
+        call["function"]["name"].as_str().unwrap_or("").to_string()
+    }
+
+    fn finish(self, mode: ToolMode, emit: Emit<'_>) -> Reply {
+        let seconds = self.started.map_or(0.0, |t| t.elapsed().as_secs_f32());
+        emit(Event::Usage {
+            context: self.prompt_tokens + self.completion_tokens,
+            speed: self.completion_tokens as f32 / seconds.max(0.001),
+        });
+        let mut message = json!({ "role": "assistant", "content": self.content });
+        let calls = match mode {
+            ToolMode::Text => parse_text_calls(&self.content),
+            ToolMode::Native => self.calls.iter().map(native_call).collect(),
+        };
+        if !self.calls.is_empty() && mode == ToolMode::Native {
+            message["tool_calls"] = Value::Array(self.calls);
+        }
+        Reply {
+            message,
+            calls,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+        }
+    }
+}
+
+fn native_call(c: &Value) -> Call {
     let f = &c["function"];
     Call {
-        id: c["id"]
-            .as_str()
-            .map_or_else(|| format!("call_{i}"), String::from),
+        id: c["id"].as_str().unwrap_or("").to_string(),
         name: f["name"].as_str().unwrap_or("").to_string(),
         args: object_or_json_string(&f["arguments"]),
     }
@@ -144,7 +276,7 @@ fn native_call(i: usize, c: &Value) -> Call {
 
 /// Servers and models disagree on whether arguments are an object or a
 /// JSON-encoded string; accept both.
-fn object_or_json_string(v: &Value) -> std::result::Result<Value, String> {
+fn object_or_json_string(v: &Value) -> Args {
     match v {
         Value::Object(_) => Ok(v.clone()),
         Value::Null => Ok(json!({})),
@@ -208,7 +340,7 @@ pub fn parse_text_calls(content: &str) -> Vec<Call> {
 }
 
 /// Name, arguments and the number of bytes consumed.
-type Parsed = std::result::Result<(String, std::result::Result<Value, String>, usize), String>;
+type Parsed = std::result::Result<(String, Args, usize), String>;
 
 fn json_call(body: &str) -> Parsed {
     let mut stream = serde_json::Deserializer::from_str(body).into_iter::<Value>();
@@ -259,6 +391,12 @@ fn parameter_end(value: &str) -> Option<usize> {
         })
 }
 
+/// The part of a reply meant for the reader, without reasoning and markup.
+pub fn prose(content: &str) -> &str {
+    let text = after_reasoning(content);
+    text[..text.find(OPEN).unwrap_or(text.len())].trim()
+}
+
 /// Drops a leading `<think>` block, with or without its opening tag.
 fn after_reasoning(content: &str) -> &str {
     let opened = content.trim_start().starts_with("<think>");
@@ -275,6 +413,44 @@ mod tests {
 
     fn args(call: &Call) -> &Value {
         call.args.as_ref().unwrap()
+    }
+
+    #[test]
+    fn merges_streamed_fragments() {
+        let seen = std::sync::Mutex::new(String::new());
+        let emit = |e: Event| {
+            if let Event::Text(t) | Event::Thought(t) = e {
+                seen.lock().unwrap().push_str(&t);
+            }
+        };
+        let mut draft = Draft::default();
+        let call = |part: Value| json!({ "choices": [{ "delta": { "tool_calls": [part] } }] });
+        for chunk in [
+            json!({ "choices": [{ "delta": { "reasoning_content": "hm " } }] }),
+            json!({ "choices": [{ "delta": { "content": "Los" } }] }),
+            call(json!({ "index": 0, "id": "a", "function": { "name": "read", "arguments": "" } })),
+            call(json!({ "index": 0, "function": { "arguments": "{\"path\":" } })),
+            call(json!({ "index": 0, "function": { "arguments": "\"x\"}" } })),
+            call(
+                json!({ "index": 1, "id": "b", "function": { "name": "done", "arguments": "{}" } }),
+            ),
+            json!({ "choices": [], "usage": { "prompt_tokens": 7, "completion_tokens": 3 } }),
+        ] {
+            draft.add(&chunk, &emit).unwrap();
+        }
+        let reply = draft.finish(ToolMode::Native, &emit);
+        assert_eq!(*seen.lock().unwrap(), "hm Los");
+        assert_eq!(reply.message["content"], "Los");
+        assert_eq!(reply.calls.len(), 2);
+        assert_eq!((&*reply.calls[0].id, &*reply.calls[0].name), ("a", "read"));
+        assert_eq!(args(&reply.calls[0])["path"], "x");
+        assert_eq!((reply.prompt_tokens, reply.completion_tokens), (7, 3));
+    }
+
+    #[test]
+    fn prose_hides_reasoning_and_markup() {
+        assert_eq!(prose("<think>a</think> Los. <tool_call>\n<f"), "Los.");
+        assert_eq!(prose("<think>a"), "");
     }
 
     #[test]

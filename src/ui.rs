@@ -1,0 +1,1212 @@
+//! The interactive interface: state, keys and commands.
+
+mod input;
+pub mod screen;
+pub mod view;
+
+use crate::config::{Endpoint, Limits, Result, ToolMode};
+use crate::model::Model;
+use crate::tools::Tools;
+use crate::worker::{self, Session, Stats};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use input::Input;
+use screen::{clean, span, Ink, Row, Screen};
+use std::cell::Cell;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
+
+/// What the interface is opened with.
+pub struct Setup {
+    pub root: PathBuf,
+    pub config: PathBuf,
+    pub endpoint: Endpoint,
+    pub limits: Limits,
+}
+
+/// Everything that can happen, in one queue.
+enum Msg {
+    Input(Event),
+    /// The terminal is gone.
+    Closed,
+    /// Result of a connection attempt and the number of the server change.
+    Link(usize, Result<Arc<Model>>),
+    Agent(worker::Event),
+    /// The result is missing if the task was cancelled.
+    Finished(Box<Session>, Option<Result<String>>),
+    Changes(Changes),
+}
+
+/// Name, arguments and purpose. A trailing argument means it is required.
+const COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "new",
+        "",
+        "neues Gespräch: Verlauf, Kontext und Warteschlange leeren",
+    ),
+    (
+        "undo",
+        "",
+        "Dateiänderungen der letzten Aufgabe zurücknehmen",
+    ),
+    ("model", "<Name>", "Modell wechseln"),
+    ("server", "<Adresse>", "Modellserver wechseln"),
+    ("steps", "<Zahl>", "Schrittlimit je Aufgabe"),
+    ("tools", "<Modus>", "Tool-Aufrufe: native oder text"),
+    ("save", "", "Server und Modell in agento.toml sichern"),
+    (
+        "export",
+        "",
+        "Verlauf mit allen Details als Textdatei sichern",
+    ),
+    ("quit", "", "beenden"),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum View {
+    History,
+    Changes,
+    Tasks,
+    Help,
+}
+
+impl View {
+    const ALL: [View; 4] = [View::History, View::Changes, View::Tasks, View::Help];
+
+    fn title(self) -> &'static str {
+        match self {
+            View::History => "Verlauf",
+            View::Changes => "Änderungen",
+            View::Tasks => "Aufgaben",
+            View::Help => "Hilfe",
+        }
+    }
+}
+
+/// Scroll position of a view.
+#[derive(Clone, Copy, Default)]
+struct Pane {
+    top: usize,
+    height: usize,
+    total: usize,
+    /// Stay at the end while content is added.
+    follow: bool,
+}
+
+impl Pane {
+    fn last(&self) -> usize {
+        self.total.saturating_sub(self.height)
+    }
+
+    fn arrange(mut self, total: usize, height: usize) -> Self {
+        (self.total, self.height) = (total, height);
+        if self.follow || self.top > self.last() {
+            self.top = self.last();
+        }
+        self
+    }
+
+    fn scroll(mut self, rows: isize, follow: bool) -> Self {
+        self.top = self.top.saturating_add_signed(rows).min(self.last());
+        self.follow = follow && self.top == self.last();
+        self
+    }
+
+    fn below(&self) -> usize {
+        self.last() - self.top.min(self.last())
+    }
+}
+
+enum Link {
+    Connecting,
+    Ready(Arc<Model>),
+    Lost(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum State {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+struct Task {
+    text: String,
+    state: State,
+    figures: Option<(Stats, Duration)>,
+}
+
+enum Phase {
+    Reading,
+    Thinking,
+    Answering,
+    Drafting(String, usize),
+    Tool(String),
+}
+
+struct Run {
+    task: usize,
+    step: usize,
+    phase: Phase,
+    started: Instant,
+    cancel: Arc<Notify>,
+}
+
+pub enum Item {
+    User(String),
+    Thought(String),
+    Text(String),
+    Call(view::Call),
+    End {
+        state: State,
+        text: String,
+        stats: Stats,
+        elapsed: Duration,
+    },
+    Note(String, Ink),
+}
+
+/// An item and its rows for a width and level of detail.
+struct Entry {
+    item: Item,
+    rows: Option<((usize, bool), Vec<Row>)>,
+}
+
+/// The state of the project according to Git.
+#[derive(Default)]
+struct Changes {
+    files: usize,
+    branch: String,
+    rows: Vec<Row>,
+}
+
+/// The state of the interface.
+pub struct App {
+    root: PathBuf,
+    project: String,
+    config: PathBuf,
+    /// As configured; the model in `link` has the missing parts filled in.
+    endpoint: Endpoint,
+    limits: Limits,
+    link: Link,
+    links: usize,
+    connecting: Option<AbortHandle>,
+    tools: Arc<Tools>,
+    session: Option<Session>,
+    /// Told to the model with the next task.
+    remark: Option<&'static str>,
+    tasks: Vec<Task>,
+    /// After a cancelled or failed task the queue waits for the human.
+    held: bool,
+    running: Option<Run>,
+    items: Vec<Entry>,
+    /// Calls without a result yet: their number and position in `items`.
+    calls: Vec<(usize, usize)>,
+    input: Input,
+    selected: usize,
+    view: View,
+    panes: [Cell<Pane>; 4],
+    detail: bool,
+    changes: Changes,
+    used: u64,
+    speed: f32,
+    tx: UnboundedSender<Msg>,
+    quit: bool,
+}
+
+pub async fn run(setup: Setup) -> Result<()> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err("Die Oberfläche braucht ein Terminal. In Skripten hilft `agento task`.".into());
+    }
+    let (tx, mut rx) = unbounded_channel();
+    let mut app = App::new(setup, tx.clone());
+    let mut screen = Screen::open()?;
+    read_input(tx);
+    app.connect();
+    app.load_changes();
+
+    // While an agent works, the screen is refreshed at a fixed rate, however
+    // fast the model writes. Otherwise it changes only with input.
+    let mut tick = tokio::time::interval(Duration::from_millis(80));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !app.quit {
+        let (width, height) = crossterm::terminal::size()?;
+        let (rows, cursor) = view::frame(&mut app, width.into(), height.into());
+        screen.draw(rows, width.into(), cursor)?;
+        loop {
+            tokio::select! {
+                Some(msg) = rx.recv() => {
+                    let mut urgent = app.handle(msg);
+                    while let Ok(msg) = rx.try_recv() {
+                        urgent |= app.handle(msg);
+                    }
+                    if urgent {
+                        break;
+                    }
+                }
+                _ = tick.tick(), if app.running.is_some() => break,
+            }
+        }
+    }
+    drop(screen);
+    app.farewell();
+    Ok(())
+}
+
+/// Reads the keyboard on a thread of its own, because the call blocks.
+fn read_input(tx: UnboundedSender<Msg>) {
+    let is_enter = |e: &Event| {
+        matches!(e, Event::Key(k) if k.code == KeyCode::Enter
+            && k.modifiers.is_empty()
+            && k.kind == KeyEventKind::Press)
+    };
+    let is_release = |e: &Event| matches!(e, Event::Key(k) if k.kind == KeyEventKind::Release);
+    std::thread::spawn(move || {
+        let mut next = None;
+        while let Ok(mut event) = next.take().map_or_else(event::read, Ok) {
+            // The Windows console delivers pasted text as key presses. An
+            // Enter with more input right behind it is part of such a text.
+            if cfg!(windows) && is_enter(&event) {
+                let soon = Duration::from_millis(5);
+                while next.is_none() && event::poll(soon).unwrap_or(false) {
+                    next = event::read().ok().filter(|e| !is_release(e));
+                }
+                if let Some(Event::Key(key)) = &next {
+                    event = Event::Paste("\n".into());
+                    // The second half of a Windows line end.
+                    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::CONTROL {
+                        next = None;
+                    }
+                }
+            }
+            if tx.send(Msg::Input(event)).is_err() {
+                return;
+            }
+        }
+        // Without a terminal nobody can use the interface any more.
+        let _ = tx.send(Msg::Closed);
+    });
+}
+
+impl App {
+    fn new(setup: Setup, tx: UnboundedSender<Msg>) -> Self {
+        let project = setup.root.file_name().map_or_else(
+            || setup.root.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let history = Pane {
+            follow: true,
+            ..Pane::default()
+        };
+        App {
+            tools: Arc::new(Tools::new(setup.root.clone(), &setup.limits)),
+            root: setup.root,
+            project: clean(&project),
+            config: setup.config,
+            endpoint: setup.endpoint,
+            limits: setup.limits,
+            link: Link::Connecting,
+            links: 0,
+            connecting: None,
+            session: None,
+            remark: None,
+            tasks: Vec::new(),
+            held: false,
+            running: None,
+            items: Vec::new(),
+            calls: Vec::new(),
+            input: Input::default(),
+            selected: 0,
+            view: View::History,
+            panes: [
+                Cell::new(history),
+                Cell::default(),
+                Cell::default(),
+                Cell::default(),
+            ],
+            detail: false,
+            changes: Changes::default(),
+            used: 0,
+            speed: 0.0,
+            tx,
+            quit: false,
+        }
+    }
+
+    /// Connects to the configured server, trying again until it answers.
+    fn connect(&mut self) {
+        self.link = Link::Connecting;
+        self.links += 1;
+        let (number, endpoint, tx) = (self.links, self.endpoint.clone(), self.tx.clone());
+        let connecting = tokio::spawn(async move {
+            loop {
+                let result = Model::connect(endpoint.clone()).await.map(Arc::new);
+                let connected = result.is_ok();
+                if tx.send(Msg::Link(number, result)).is_err() || connected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        if let Some(previous) = self.connecting.replace(connecting.abort_handle()) {
+            previous.abort();
+        }
+    }
+
+    fn load_changes(&self) {
+        let (root, tx) = (self.root.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(Msg::Changes(Changes::load(&root).await));
+        });
+    }
+
+    /// Returns whether the screen must be redrawn at once.
+    fn handle(&mut self, msg: Msg) -> bool {
+        match msg {
+            Msg::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => self.key(key),
+            Msg::Input(Event::Paste(text)) => {
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                self.input.insert(&clean(&text));
+            }
+            Msg::Input(_) => {}
+            Msg::Closed => self.quit = true,
+            Msg::Link(number, result) if number == self.links => match result {
+                Ok(model) => {
+                    self.link = Link::Ready(model);
+                    self.start();
+                }
+                Err(e) => self.link = Link::Lost(e.to_string()),
+            },
+            Msg::Link(..) => {}
+            Msg::Agent(event) => {
+                self.progress(event);
+                return false;
+            }
+            Msg::Finished(session, result) => self.finish(*session, result),
+            Msg::Changes(changes) => self.changes = changes,
+        }
+        true
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let menu = self.menu();
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                if self.running.is_some() {
+                    self.cancel();
+                } else if self.input.is_empty() {
+                    self.quit = true;
+                } else {
+                    self.input.set("");
+                }
+            }
+            KeyCode::Char('d') if ctrl => self.quit |= self.input.is_empty(),
+            KeyCode::Char('o') if ctrl => self.detail = !self.detail,
+            KeyCode::Char('p') if ctrl => self.input.recall(true),
+            KeyCode::Char('n') if ctrl => self.input.recall(false),
+            KeyCode::Char('a') if ctrl => self.input.home(),
+            KeyCode::Char('e') if ctrl => self.input.end(),
+            KeyCode::Char('w') if ctrl => self.input.delete_word(),
+            KeyCode::Char('u') if ctrl => self.input.delete_to_start(),
+            KeyCode::Char('j') if ctrl => self.input.insert("\n"),
+            // AltGr arrives as Ctrl+Alt on Windows and types characters.
+            KeyCode::Char(c) if ctrl == alt => self.input.insert(&c.to_string()),
+            KeyCode::Char(_) => {}
+            KeyCode::Enter if !key.modifiers.is_empty() => {
+                self.input.insert("\n");
+            }
+            KeyCode::Enter => self.enter(&menu),
+            KeyCode::Esc if self.running.is_some() && menu.is_empty() => self.cancel(),
+            KeyCode::Esc => self.input.set(""),
+            KeyCode::Tab if !menu.is_empty() => {
+                self.input.set(&menu[self.selected.min(menu.len() - 1)].0);
+            }
+            KeyCode::Tab => self.switch(1),
+            KeyCode::BackTab => self.switch(3),
+            KeyCode::Up if !menu.is_empty() => {
+                self.selected = self.selected.checked_sub(1).unwrap_or(menu.len() - 1);
+                return;
+            }
+            KeyCode::Down if !menu.is_empty() => {
+                self.selected = (self.selected + 1) % menu.len();
+                return;
+            }
+            KeyCode::Up if ctrl => self.input.recall(true),
+            KeyCode::Down if ctrl => self.input.recall(false),
+            KeyCode::Up => {
+                if !self.input.vertical(false) {
+                    self.scroll(-1);
+                }
+            }
+            KeyCode::Down => {
+                if !self.input.vertical(true) {
+                    self.scroll(1);
+                }
+            }
+            KeyCode::PageUp => self.scroll(1 - self.pane().height as isize),
+            KeyCode::PageDown => self.scroll(self.pane().height as isize - 1),
+            KeyCode::Home if ctrl => self.scroll(isize::MIN),
+            KeyCode::End if ctrl => self.scroll(isize::MAX),
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Left if ctrl => self.input.word_left(),
+            KeyCode::Right if ctrl => self.input.word_right(),
+            KeyCode::Left => self.input.left(),
+            KeyCode::Right => self.input.right(),
+            KeyCode::Backspace if ctrl || alt => self.input.delete_word(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            _ => return,
+        }
+        self.selected = 0;
+    }
+
+    fn pane(&self) -> Pane {
+        self.panes[self.view as usize].get()
+    }
+
+    fn scroll(&self, rows: isize) {
+        let follow = self.view == View::History;
+        self.panes[self.view as usize].set(self.pane().scroll(rows, follow));
+    }
+
+    fn switch(&mut self, steps: usize) {
+        self.view = View::ALL[(self.view as usize + steps) % View::ALL.len()];
+        if self.view == View::Changes {
+            self.load_changes();
+        }
+    }
+
+    /// Completions for the input as full line and explanation.
+    fn menu(&self) -> Vec<(String, String)> {
+        let line = self.input.text();
+        if !line.starts_with('/') || line.contains('\n') {
+            return Vec::new();
+        }
+        let options: Vec<(String, String)> = match (line.split_once(' '), &self.link) {
+            (None, _) => COMMANDS
+                .iter()
+                .map(|(name, args, about)| {
+                    let space = if args.is_empty() { "" } else { " " };
+                    (format!("/{name}{space}"), about.to_string())
+                })
+                .collect(),
+            (Some(("/model", _)), Link::Ready(model)) => model
+                .served()
+                .iter()
+                .map(|name| {
+                    let active = if name == model.name() { "aktiv" } else { "" };
+                    (format!("/model {name}"), active.to_string())
+                })
+                .collect(),
+            (Some(("/tools", _)), _) => vec![
+                (
+                    "/tools native".into(),
+                    "der Server liefert die Aufrufe".into(),
+                ),
+                ("/tools text".into(), "Agento liest sie aus dem Text".into()),
+            ],
+            _ => Vec::new(),
+        };
+        options
+            .into_iter()
+            .filter(|(option, _)| option.starts_with(&line))
+            .collect()
+    }
+
+    fn enter(&mut self, menu: &[(String, String)]) {
+        if let Some((option, _)) = menu.get(self.selected) {
+            let option = option.clone();
+            self.input.set(&option);
+            if option.ends_with(' ') {
+                return;
+            }
+        }
+        let text = self.input.take();
+        // `/home/me` is a path and no command.
+        let is_command = |line: &&str| !line.split(' ').next().unwrap_or("").contains('/');
+        if let Some(command) = text.strip_prefix('/').filter(is_command) {
+            self.command(command);
+            return;
+        }
+        if !text.is_empty() {
+            // After a cancelled task the new one is most likely its
+            // correction, so it goes before those already waiting.
+            let next = self.tasks.iter().position(|t| t.state == State::Waiting);
+            let place = next.filter(|_| self.held).unwrap_or(self.tasks.len());
+            let task = Task {
+                text,
+                state: State::Waiting,
+                figures: None,
+            };
+            self.tasks.insert(place, task);
+            self.view = View::History;
+            self.scroll(isize::MAX);
+        }
+        self.held = false;
+        self.start();
+    }
+
+    fn command(&mut self, line: &str) {
+        let (name, arg) = line.split_once(' ').unwrap_or((line, ""));
+        let arg = arg.trim();
+        self.view = View::History;
+        self.scroll(isize::MAX);
+        let busy = self.running.is_some();
+        match name {
+            "quit" => self.quit = true,
+            "export" => self.export(),
+            "save" => self.save_config(),
+            _ if busy => self.note(
+                "Das geht erst, wenn die laufende Aufgabe beendet ist.",
+                Ink::Orange,
+            ),
+            "new" => {
+                self.session = None;
+                self.remark = None;
+                self.tasks.clear();
+                self.items.clear();
+                self.calls.clear();
+                self.used = 0;
+                self.held = false;
+                self.tools.begin();
+            }
+            "undo" => self.undo(),
+            "model" if !arg.is_empty() => {
+                self.endpoint.model = arg.into();
+                self.note(&format!("Modell: {arg}"), Ink::Cyan);
+                self.connect();
+            }
+            "server" if !arg.is_empty() => {
+                self.endpoint = Endpoint::new(arg.into());
+                self.note(&format!("Modellserver: {arg}"), Ink::Cyan);
+                self.connect();
+            }
+            "steps" if arg.parse().is_ok_and(|n: usize| n > 0) => {
+                self.limits.steps = arg.parse().unwrap_or(self.limits.steps);
+                self.note(&format!("Schrittlimit: {arg}"), Ink::Cyan);
+            }
+            "tools" if arg == "native" || arg == "text" => {
+                self.endpoint.tools = match arg {
+                    "text" => ToolMode::Text,
+                    _ => ToolMode::Native,
+                };
+                // The modes record calls differently, so a conversation
+                // cannot change over.
+                self.session = None;
+                self.note(
+                    &format!("Tool-Aufrufe: {arg}. Ein neues Gespräch beginnt."),
+                    Ink::Cyan,
+                );
+                self.connect();
+            }
+            _ => {
+                let usage = COMMANDS.iter().find(|(n, ..)| *n == name);
+                let text = match usage {
+                    Some((name, args, about)) => format!("/{name} {args} – {about}"),
+                    None => format!("Den Befehl /{name} gibt es nicht. / zeigt alle."),
+                };
+                self.note(&text, Ink::Orange);
+            }
+        }
+    }
+
+    fn note(&mut self, text: &str, ink: Ink) {
+        self.push(Item::Note(text.into(), ink));
+    }
+
+    fn push(&mut self, item: Item) {
+        self.items.push(Entry { item, rows: None });
+    }
+
+    fn undo(&mut self) {
+        let (undone, skipped) = self.tools.undo();
+        if undone.is_empty() && skipped.is_empty() {
+            self.note(
+                "Die letzte Aufgabe hat keine Dateien geändert.",
+                Ink::Orange,
+            );
+        }
+        if !undone.is_empty() {
+            self.note(
+                &format!("Zurückgenommen: {}", undone.join(", ")),
+                Ink::Green,
+            );
+            self.remark = Some("The user reverted your file changes of the previous task.");
+        }
+        if !skipped.is_empty() {
+            self.note(
+                &format!("Seitdem verändert, nicht angefasst: {}", skipped.join(", ")),
+                Ink::Orange,
+            );
+        }
+        self.load_changes();
+    }
+
+    fn save_config(&mut self) {
+        let name = match &self.link {
+            Link::Ready(model) => model.name(),
+            _ => &self.endpoint.model,
+        };
+        let mut text = format!("[[endpoint]]\nurl = {:?}\n", self.endpoint.url);
+        if !name.is_empty() {
+            text += &format!("model = {name:?}\n");
+        }
+        if self.endpoint.tools == ToolMode::Text {
+            text += "tools = \"text\"\n";
+        }
+        let path = self.config.display().to_string();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.config);
+        match file.and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes())) {
+            Ok(()) => self.note(&format!("Gesichert: {path}"), Ink::Green),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.note(
+                &format!("{path} gibt es schon und bleibt unverändert. Trage dort ein:\n{text}"),
+                Ink::Orange,
+            ),
+            Err(e) => self.note(&format!("{path}: {e}"), Ink::Red),
+        }
+    }
+
+    /// Writes the history to `.agento/`, which keeps itself out of Git.
+    fn export(&mut self) {
+        let rows = self.items.iter().flat_map(|e| {
+            let mut rows = view::item(&e.item, 120, true);
+            rows.push(Row::new());
+            rows
+        });
+        let text: String = rows.map(|row| screen::plain(&row) + "\n").collect();
+        let dir = self.root.join(".agento");
+        let path = dir.join("verlauf.txt");
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(dir.join(".gitignore"), "*\n"))
+            .and_then(|()| std::fs::write(&path, text));
+        match written {
+            Ok(()) => self.note(&format!("Gesichert: {}", path.display()), Ink::Green),
+            Err(e) => self.note(&format!("{}: {e}", path.display()), Ink::Red),
+        }
+    }
+
+    fn waiting(&self) -> usize {
+        let waiting = self.tasks.iter().filter(|t| t.state == State::Waiting);
+        waiting.count()
+    }
+
+    /// Starts the next waiting task if nothing stands in the way.
+    fn start(&mut self) {
+        if self.running.is_some() || self.held {
+            return;
+        }
+        let Link::Ready(model) = &self.link else {
+            return;
+        };
+        let next = self.tasks.iter().position(|t| t.state == State::Waiting);
+        let Some(task) = next else { return };
+
+        let mut session = self.session.take().unwrap_or_else(|| {
+            let (model, tools) = (model.clone(), self.tools.clone());
+            Session::new(model, tools, self.limits.clone(), true)
+        });
+        session.model = model.clone();
+        session.limits = self.limits.clone();
+        self.tasks[task].state = State::Running;
+        let text = self.tasks[task].text.clone();
+        self.push(Item::User(text.clone()));
+        let text = match self.remark.take() {
+            Some(remark) => format!("({remark})\n\n{text}"),
+            None => text,
+        };
+
+        let cancel = Arc::new(Notify::new());
+        self.running = Some(Run {
+            task,
+            step: 1,
+            phase: Phase::Reading,
+            started: Instant::now(),
+            cancel: cancel.clone(),
+        });
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let emit = |event| {
+                let _ = tx.send(Msg::Agent(event));
+            };
+            let result = tokio::select! {
+                result = session.run(&text, &emit) => Some(result),
+                () = cancel.notified() => None,
+            };
+            let _ = tx.send(Msg::Finished(Box::new(session), result));
+        });
+    }
+
+    fn cancel(&self) {
+        if let Some(run) = &self.running {
+            run.cancel.notify_one();
+        }
+    }
+
+    fn progress(&mut self, event: worker::Event) {
+        let Some(run) = &mut self.running else { return };
+        match event {
+            worker::Event::Step(step) => {
+                run.step = step;
+                run.phase = Phase::Reading;
+            }
+            worker::Event::Thought(more) => {
+                run.phase = Phase::Thinking;
+                if let Some(Entry {
+                    item: Item::Thought(text),
+                    rows,
+                }) = self.items.last_mut()
+                {
+                    text.push_str(&more);
+                    *rows = None;
+                } else {
+                    self.push(Item::Thought(more));
+                }
+            }
+            worker::Event::Text(more) => {
+                run.phase = Phase::Answering;
+                if let Some(Entry {
+                    item: Item::Text(text),
+                    rows,
+                }) = self.items.last_mut()
+                {
+                    text.push_str(&more);
+                    *rows = None;
+                } else {
+                    self.push(Item::Text(more));
+                }
+            }
+            worker::Event::Drafting(name, size) => run.phase = Phase::Drafting(name, size),
+            worker::Event::Usage { context, speed } => {
+                self.used = context;
+                self.speed = speed;
+            }
+            worker::Event::Call { id, name, args } => {
+                run.phase = Phase::Tool(view::describe(&name, &args));
+                self.calls.push((id, self.items.len()));
+                self.push(Item::Call(view::Call {
+                    name,
+                    args,
+                    result: None,
+                }));
+            }
+            worker::Event::Result {
+                id,
+                output,
+                elapsed,
+            } => {
+                let Some(open) = self.calls.iter().position(|(call, _)| *call == id) else {
+                    return;
+                };
+                let (_, position) = self.calls.swap_remove(open);
+                if let Some(entry) = self.items.get_mut(position) {
+                    if let Item::Call(call) = &mut entry.item {
+                        call.result = Some((output, elapsed));
+                        entry.rows = None;
+                        if matches!(&*call.name, "write" | "edit") {
+                            self.load_changes();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, session: Session, result: Option<Result<String>>) {
+        let Some(run) = self.running.take() else {
+            return;
+        };
+        let elapsed = run.started.elapsed();
+        let (state, mut text) = match result {
+            Some(Ok(text)) => (State::Done, text),
+            Some(Err(e)) => (State::Failed, e.to_string()),
+            None => (State::Cancelled, String::new()),
+        };
+        // A plain answer is already on the screen.
+        if let Some(Item::Text(shown)) = self.items.last().map(|e| &e.item) {
+            if crate::model::prose(shown) == text.trim() {
+                text.clear();
+            }
+        }
+        if state == State::Failed {
+            text += "\n\nMit „weiter“ geht es im selben Gespräch weiter.";
+        }
+        self.push(Item::End {
+            state,
+            text,
+            stats: session.stats.clone(),
+            elapsed,
+        });
+        self.tasks[run.task].state = state;
+        self.tasks[run.task].figures = Some((session.stats.clone(), elapsed));
+        self.session = Some(session);
+        self.calls.clear();
+        self.held = state != State::Done;
+        if state == State::Failed {
+            // Finds out whether the server is still there.
+            self.connect();
+        }
+        self.load_changes();
+        self.start();
+    }
+
+    /// What stays in the terminal after closing: every task and its result.
+    fn farewell(&self) {
+        let ends = self
+            .items
+            .iter()
+            .filter(|e| matches!(e.item, Item::User(_) | Item::End { .. }));
+        let columns = crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w).max(30));
+        for entry in ends {
+            screen::print(&view::item(&entry.item, columns, false));
+        }
+    }
+}
+
+impl Changes {
+    async fn load(root: &Path) -> Self {
+        let Some(branch) = git(root, &["branch", "--show-current"]).await else {
+            let text = " Kein Git-Repository. Mit `git init` werden Änderungen hier sichtbar.";
+            return Changes {
+                rows: vec![vec![span(text, Ink::Orange)]],
+                ..Changes::default()
+            };
+        };
+        let args = ["diff", "--no-color", "--no-ext-diff", "--relative"];
+        let diff = match git(root, &[&args[..], &["HEAD"]].concat()).await {
+            Some(diff) => diff,
+            // Without a first commit there is no HEAD.
+            None => git(root, &args).await.unwrap_or_default(),
+        };
+        let mut changes = Changes {
+            branch: clean(branch.trim()),
+            ..Changes::default()
+        };
+        changes.add_diff(&diff);
+        let new = git(root, &["ls-files", "--others", "--exclude-standard"]).await;
+        for name in new.unwrap_or_default().lines() {
+            changes.add_new(name, std::fs::read_to_string(root.join(name)).ok());
+        }
+        if changes.files == 0 {
+            changes.rows = vec![vec![span(
+                " Keine Änderungen seit dem letzten Commit.",
+                Ink::Green,
+            )]];
+        }
+        changes
+    }
+
+    fn add_file(&mut self, name: &str) -> usize {
+        if self.files > 0 {
+            self.rows.push(Row::new());
+        }
+        self.files += 1;
+        self.rows
+            .push(vec![span(format!(" {}", clean(name)), Ink::Orange).bold()]);
+        self.rows.len() - 1
+    }
+
+    fn add_line(&mut self, line: &str, ink: Ink) {
+        self.rows
+            .push(vec![span(format!("   {}", clean(line)), ink)]);
+    }
+
+    fn add_counts(&mut self, title: usize, added: usize, removed: usize) {
+        for (sign, count, ink) in [('+', added, Ink::Green), ('−', removed, Ink::Red)] {
+            if count > 0 {
+                self.rows[title].push(span(format!("  {sign}{count}"), ink));
+            }
+        }
+    }
+
+    fn add_diff(&mut self, diff: &str) {
+        let (mut title, mut added, mut removed, mut head) = (0, 0, 0, true);
+        for line in diff.lines() {
+            if let Some(names) = line.strip_prefix("diff --git ") {
+                self.add_counts(title, added, removed);
+                (added, removed, head) = (0, 0, true);
+                title = self.add_file(names.rsplit_once(" b/").map_or(names, |(_, name)| name));
+            } else if line.starts_with("@@") {
+                head = false;
+                self.add_line(line, Ink::Blue);
+            } else if head {
+                let word = match line.split(' ').next() {
+                    Some("new") => ("  neu", Ink::Green),
+                    Some("deleted") => ("  gelöscht", Ink::Red),
+                    Some("Binary") => ("  binär", Ink::Blue),
+                    _ => continue,
+                };
+                self.rows[title].push(span(word.0, word.1));
+            } else if line.starts_with('+') {
+                added += 1;
+                self.add_line(line, Ink::Green);
+            } else if line.starts_with('-') {
+                removed += 1;
+                self.add_line(line, Ink::Red);
+            } else {
+                self.add_line(line, Ink::White);
+            }
+        }
+        self.add_counts(title, added, removed);
+    }
+
+    fn add_new(&mut self, name: &str, content: Option<String>) {
+        let title = self.add_file(name);
+        self.rows[title].push(span("  neu", Ink::Green));
+        let Some(content) = content else {
+            self.rows[title].push(span("  binär", Ink::Blue));
+            return;
+        };
+        self.add_counts(title, content.lines().count(), 0);
+        for line in content.lines().take(200) {
+            self.add_line(&format!("+{line}"), Ink::Green);
+        }
+    }
+}
+
+async fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .args(["--no-optional-locks", "-c", "core.quotepath=false"])
+        .args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    output.status.success().then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn app(name: &str) -> App {
+        let root = crate::tools::temp_project(name);
+        let setup = Setup {
+            config: root.join("agento.toml"),
+            root,
+            endpoint: Endpoint::new("http://localhost:1/v1".into()),
+            limits: Limits::default(),
+        };
+        App::new(setup, unbounded_channel().0)
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle(Msg::Input(Event::Key(code.into())));
+    }
+
+    fn write(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    fn text(app: &mut App, width: usize, height: usize) -> String {
+        let (rows, _) = view::frame(app, width, height);
+        rows.iter().map(|r| screen::plain(r) + "\n").collect()
+    }
+
+    fn run(app: &mut App) {
+        app.tasks.push(Task {
+            text: "Baue etwas".into(),
+            state: State::Running,
+            figures: None,
+        });
+        app.push(Item::User("Baue etwas".into()));
+        app.running = Some(Run {
+            task: 0,
+            step: 1,
+            phase: Phase::Reading,
+            started: Instant::now(),
+            cancel: Arc::default(),
+        });
+    }
+
+    #[test]
+    fn every_frame_fits_the_window() {
+        let mut app = app("frames");
+        run(&mut app);
+        app.handle(Msg::Agent(worker::Event::Text(
+            "Ein **Text** mit Umlauten äöü. ".repeat(9),
+        )));
+        app.handle(Msg::Agent(worker::Event::Call {
+            id: 0,
+            name: "shell".into(),
+            args: Ok(json!({ "command": "echo ".repeat(60) })),
+        }));
+        app.handle(Msg::Agent(worker::Event::Usage {
+            context: 900,
+            speed: 70.0,
+        }));
+        app.changes
+            .add_diff("diff --git a/x b/x\n@@ -1 +1 @@\n-alt\n+neu\n");
+        for input in ["", "/", "eine lange Eingabe ".repeat(40).as_str()] {
+            app.input.set(input);
+            for view in View::ALL {
+                app.view = view;
+                for (width, height) in [(80, 24), (30, 10), (200, 60), (37, 11), (5, 3), (80, 1)] {
+                    let (rows, cursor) = view::frame(&mut app, width, height);
+                    assert_eq!(rows.len(), height);
+                    for row in &rows {
+                        assert!(screen::row_width(row) <= width, "{:?}", screen::plain(row));
+                    }
+                    assert!(cursor.0 < width && cursor.1 < height, "{cursor:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shows_progress_and_results() {
+        let mut app = app("progress");
+        assert!(text(&mut app, 80, 24).contains("Beschreibe eine Aufgabe"));
+        run(&mut app);
+        app.handle(Msg::Agent(worker::Event::Thought("Geheim".into())));
+        app.handle(Msg::Agent(worker::Event::Text("Ich lese".into())));
+        app.handle(Msg::Agent(worker::Event::Text(" zuerst.".into())));
+        app.handle(Msg::Agent(worker::Event::Call {
+            id: 7,
+            name: "read".into(),
+            args: Ok(json!({ "path": "main.rs" })),
+        }));
+        let screen = text(&mut app, 80, 24);
+        for part in [
+            "▌ Baue etwas",
+            "Ich lese zuerst.",
+            "lesen      main.rs",
+            "Schritt 1/40",
+        ] {
+            assert!(screen.contains(part), "{part} fehlt in\n{screen}");
+        }
+        assert!(!screen.contains("Geheim"));
+
+        app.handle(Msg::Agent(worker::Event::Result {
+            id: 7,
+            output: "1\tfn main".into(),
+            elapsed: Duration::ZERO,
+        }));
+        app.detail = true;
+        let screen = text(&mut app, 80, 24);
+        assert!(
+            screen.contains("Geheim") && screen.contains("fn main"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn menu_completes_commands() {
+        let mut app = app("menu");
+        write(&mut app, "/s");
+        assert_eq!(app.menu().len(), 3);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.text(), "/steps ");
+        write(&mut app, "7");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.limits.steps, 7);
+        assert!(app.input.is_empty());
+
+        write(&mut app, "/nichts");
+        press(&mut app, KeyCode::Enter);
+        assert!(text(&mut app, 80, 24).contains("/nichts gibt es nicht"));
+    }
+
+    #[test]
+    fn tasks_wait_until_the_model_is_connected() {
+        let mut app = app("queue");
+        write(&mut app, "erste");
+        press(&mut app, KeyCode::Enter);
+        write(&mut app, "zweite");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.waiting(), 2);
+        assert!(text(&mut app, 80, 24).contains("2 wartend"));
+        app.view = View::Tasks;
+        assert!(text(&mut app, 80, 24).contains("○ wartet       2  zweite"));
+    }
+
+    #[tokio::test]
+    async fn a_held_queue_continues_only_on_request() {
+        let mut app = app("held");
+        for task in ["erste", "zweite"] {
+            write(&mut app, task);
+            press(&mut app, KeyCode::Enter);
+        }
+        app.tasks[0].state = State::Cancelled;
+        app.held = true;
+        write(&mut app, "/undo");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.held);
+        write(&mut app, "/home/me ist falsch");
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.held);
+        let order: Vec<&str> = app.tasks.iter().map(|t| &*t.text).collect();
+        assert_eq!(order, ["erste", "/home/me ist falsch", "zweite"]);
+    }
+
+    #[test]
+    fn save_creates_a_config_once() {
+        let mut app = app("save");
+        app.command("save");
+        let config = crate::config::load(&app.config).unwrap();
+        assert_eq!(config.endpoints[0].url, "http://localhost:1/v1");
+        app.endpoint.url = "http://other/v1".into();
+        app.command("save");
+        let config = crate::config::load(&app.config).unwrap();
+        assert_eq!(config.endpoints[0].url, "http://localhost:1/v1");
+    }
+
+    #[test]
+    fn scrolling_up_stops_following() {
+        let pane = Pane {
+            follow: true,
+            ..Pane::default()
+        };
+        let pane = pane.arrange(100, 10);
+        assert_eq!((pane.top, pane.below()), (90, 0));
+        let pane = pane.scroll(-5, true).arrange(120, 10);
+        assert_eq!((pane.top, pane.below()), (85, 25));
+        let pane = pane.scroll(isize::MAX, true).arrange(130, 10);
+        assert_eq!(pane.top, 120);
+        assert_eq!(pane.scroll(isize::MIN, true).top, 0);
+    }
+
+    #[tokio::test]
+    async fn changes_come_from_git() {
+        let root = crate::tools::temp_project("changes");
+        assert_eq!(Changes::load(&root).await.files, 0);
+        std::fs::write(root.join("a.txt"), "eins\nzwei\n").unwrap();
+        git(&root, &["init", "-q"]).await.unwrap();
+        git(&root, &["add", "."]).await.unwrap();
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "x",
+        ];
+        git(&root, &commit).await.unwrap();
+        std::fs::write(root.join("a.txt"), "eins\ndrei\n").unwrap();
+        std::fs::write(root.join("neu.txt"), "da\n").unwrap();
+        let changes = Changes::load(&root).await;
+        assert_eq!(changes.files, 2);
+        let text: Vec<String> = changes.rows.iter().map(|r| screen::plain(r)).collect();
+        assert_eq!(text[0], " a.txt  +1  −1");
+        assert!(text.contains(&"   -zwei".to_string()) && text.contains(&"   +drei".to_string()));
+        assert!(text.contains(&" neu.txt  neu  +1".to_string()));
+    }
+}

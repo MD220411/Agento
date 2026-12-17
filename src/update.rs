@@ -16,7 +16,7 @@ pub async fn run(check_only: bool) -> Result<()> {
         target_arch = "x86_64",
         any(windows, target_os = "linux")
     )) {
-        return Err("no prebuilt releases for this platform".into());
+        return Err("Für dieses System gibt es keine fertigen Programme".into());
     }
     let http = reqwest::Client::builder().user_agent("agento").build()?;
     let release: Value = http
@@ -28,14 +28,16 @@ pub async fn run(check_only: bool) -> Result<()> {
         .error_for_status()?
         .json()
         .await?;
-    let tag = release["tag_name"].as_str().ok_or("release has no tag")?;
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or("Die Veröffentlichung hat keine Versionsnummer")?;
     let current = env!("CARGO_PKG_VERSION");
-    if parse(tag).ok_or("unexpected release tag")? <= parse(current).unwrap_or_default() {
-        println!("agento {current} is up to date");
+    if parse(tag).ok_or("Unbekannte Versionsnummer")? <= parse(current).unwrap_or_default() {
+        println!("agento {current} ist aktuell");
         return Ok(());
     }
     if check_only {
-        println!("agento {current} -> {tag} available; run `agento update`");
+        println!("agento {current} -> {tag} verfügbar; `agento update` installiert sie");
         return Ok(());
     }
 
@@ -43,16 +45,17 @@ pub async fn run(check_only: bool) -> Result<()> {
     let get = |file: &str| http.get(format!("{base}/{file}")).send();
     let sums = get("SHA256SUMS").await?.error_for_status()?.text().await?;
     let binary = get(ASSET).await?.error_for_status()?.bytes().await?;
-    let expected = checksum(&sums, ASSET).ok_or("release has no checksum for this platform")?;
+    let expected = checksum(&sums, ASSET).ok_or("Für dieses Programm fehlt die Prüfsumme")?;
     let actual: String = Sha256::digest(&binary)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     if actual != expected {
-        return Err("checksum mismatch; nothing was changed".into());
+        return Err("Die Prüfsumme stimmt nicht; nichts wurde geändert".into());
     }
     let exe = std::env::current_exe()?.canonicalize()?;
-    replace(&exe, &binary).map_err(|e| format!("cannot replace {}: {e}", exe.display()))?;
+    replace(&exe, &binary)
+        .map_err(|e| format!("{} lässt sich nicht ersetzen: {e}", exe.display()))?;
     println!("agento {current} -> {tag}");
     Ok(())
 }

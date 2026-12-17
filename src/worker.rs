@@ -1,5 +1,5 @@
 use crate::config::{Limits, Result, ToolMode};
-use crate::model::{self, Call, Model};
+use crate::model::{self, Args, Call, Model};
 use crate::tools::{self, Tools};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -14,13 +14,44 @@ Rules:
 dependencies unless the task requires them.
 - Verify your work with the project's build or tests when they exist.
 - When the task is complete, call `done` with a short summary of what you changed \
-and how you verified it. If you cannot complete it, call `done` and say why.";
+and how you verified it. If you cannot complete it, call `done` and say why.
+- If you are only asked a question, answer it without changing files.
+- Write to the user in the language of the task.";
 
 const ELIDED: &str = "[old tool output removed to save context]";
 const NUDGE: &str =
     "No tool call found. Call a tool to continue, or call `done` if the task is complete.";
 
-#[derive(Default)]
+/// What an agent reports while it works. The interface only displays these.
+pub enum Event {
+    /// A new model turn begins.
+    Step(usize),
+    /// The next piece of the model's reasoning.
+    Thought(String),
+    /// The next piece of the model's reply, including tool markup in text mode.
+    Text(String),
+    /// A tool call is being written: its name and the characters so far.
+    Drafting(String, usize),
+    /// Context tokens in use and tokens per second, after each model turn.
+    Usage {
+        context: u64,
+        speed: f32,
+    },
+    Call {
+        id: usize,
+        name: String,
+        args: Args,
+    },
+    Result {
+        id: usize,
+        output: String,
+        elapsed: Duration,
+    },
+}
+
+pub type Emit<'a> = &'a (dyn Fn(Event) + Send + Sync);
+
+#[derive(Default, Clone)]
 pub struct Stats {
     pub steps: usize,
     pub model: Duration,
@@ -29,94 +60,123 @@ pub struct Stats {
     pub completion_tokens: u64,
 }
 
-/// Runs one agent on one task until it calls `done` or hits a limit.
-/// Stats are returned even when the task fails.
-pub async fn run(
-    model: &Model,
+/// One agent and its conversation. Later tasks build on earlier ones.
+pub struct Session {
+    pub model: Arc<Model>,
+    pub limits: Limits,
+    /// Figures of the current or latest task.
+    pub stats: Stats,
     tools: Arc<Tools>,
-    task: &str,
-    limits: &Limits,
-) -> (Result<String>, Stats) {
-    let mut stats = Stats::default();
-    let result = work(model, tools, task, limits, &mut stats).await;
-    (result, stats)
+    messages: Vec<Value>,
+    calls: usize,
+    /// With a human present, a reply without tool calls is an answer.
+    /// Without one, the model is asked to carry on.
+    interactive: bool,
 }
 
-async fn work(
-    model: &Model,
-    tools: Arc<Tools>,
-    task: &str,
-    limits: &Limits,
-    stats: &mut Stats,
-) -> Result<String> {
-    let defs = tools::definitions();
-    // The system prompt stays byte-identical across tasks so the server can
-    // reuse its prefix cache.
-    let mut system = SYSTEM.to_string();
-    if model.mode() == ToolMode::Text {
-        system.push_str(&model::text_mode_prompt(&defs));
+impl Session {
+    pub fn new(model: Arc<Model>, tools: Arc<Tools>, limits: Limits, interactive: bool) -> Self {
+        Session {
+            model,
+            limits,
+            stats: Stats::default(),
+            tools,
+            messages: Vec::new(),
+            calls: 0,
+            interactive,
+        }
     }
-    let mut messages = vec![
-        json!({ "role": "system", "content": system }),
-        json!({ "role": "user", "content": task }),
-    ];
-    // Roughly three quarters of the window, at about four characters a token.
-    let budget = model.context() * 3;
-    let mut idle = 0;
 
-    for step in 1..=limits.steps {
-        stats.steps = step;
-        trim_context(&mut messages, budget);
+    /// Works on a task until the model calls `done` or a limit is hit. The
+    /// future may be dropped to cancel; the session stays usable.
+    pub async fn run(&mut self, task: &str, emit: Emit<'_>) -> Result<String> {
+        let defs = tools::definitions();
+        self.stats = Stats::default();
+        self.tools.begin();
+        self.add_task(task, &defs);
+        // Roughly three quarters of the window, at about four characters a token.
+        let budget = self.model.context() * 3;
+        let mut idle = 0;
 
-        let started = Instant::now();
-        let reply = model.chat(&messages, &defs).await?;
-        stats.model += started.elapsed();
-        stats.prompt_tokens += reply.prompt_tokens;
-        stats.completion_tokens += reply.completion_tokens;
-        messages.push(reply.message);
+        for step in 1..=self.limits.steps {
+            self.stats.steps = step;
+            emit(Event::Step(step));
+            trim_context(&mut self.messages, budget);
 
-        if reply.calls.is_empty() {
-            idle += 1;
-            if idle == 3 {
-                return Err("the model stopped calling tools".into());
+            let started = Instant::now();
+            let reply = self.model.chat(&self.messages, &defs, emit).await?;
+            self.stats.model += started.elapsed();
+            self.stats.prompt_tokens += reply.prompt_tokens;
+            self.stats.completion_tokens += reply.completion_tokens;
+
+            if reply.calls.is_empty() {
+                let answer = model::prose(reply.message["content"].as_str().unwrap_or(""));
+                let answer = answer.to_string();
+                self.messages.push(reply.message);
+                if self.interactive && !answer.is_empty() {
+                    return Ok(answer);
+                }
+                idle += 1;
+                if idle == 3 {
+                    return Err("Das Modell ruft keine Werkzeuge mehr auf".into());
+                }
+                self.messages
+                    .push(json!({ "role": "user", "content": NUDGE }));
+                continue;
             }
-            messages.push(json!({ "role": "user", "content": NUDGE }));
-            continue;
-        }
-        idle = 0;
+            idle = 0;
+            self.messages.push(reply.message);
 
-        for call in &reply.calls {
-            eprintln!("[{step}] {} {}", call.name, brief(call));
+            let started = Instant::now();
+            let results = self.execute(&reply.calls, emit).await;
+            self.stats.tools += started.elapsed();
+            self.add_results(&reply.calls, &results);
+
+            let done = reply.calls.iter().find(|c| is_done(c));
+            if let Some(Ok(args)) = done.map(|c| &c.args) {
+                return Ok(args["summary"].as_str().unwrap_or("").to_string());
+            }
         }
-        // `done` ends the task only when its arguments are usable.
-        let summary = reply.calls.iter().find_map(|c| match (&*c.name, &c.args) {
-            ("done", Ok(args)) => Some(args["summary"].as_str().unwrap_or("").to_string()),
-            _ => None,
-        });
-        // A malformed `done` stays in, so every call gets its result.
-        let work: Vec<&Call> = reply
-            .calls
-            .iter()
-            .filter(|c| c.name != "done" || c.args.is_err())
+        Err(format!("Schrittlimit von {} erreicht", self.limits.steps).into())
+    }
+
+    fn add_task(&mut self, task: &str, defs: &Value) {
+        // The system prompt stays byte-identical across tasks so the server
+        // can reuse its prefix cache.
+        let mut system = SYSTEM.to_string();
+        if self.model.mode() == ToolMode::Text {
+            system.push_str(&model::text_mode_prompt(defs));
+        }
+        let system = json!({ "role": "system", "content": system });
+        match self.messages.first_mut() {
+            Some(first) => *first = system,
+            None => self.messages.push(system),
+        }
+        // A cancelled turn leaves calls without results, which servers reject.
+        let last = self.messages.len() - 1;
+        let open: Vec<Value> = self.messages[last]["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|call| tool_message(&call["id"], "cancelled by the user"))
             .collect();
-
-        let started = Instant::now();
-        let results = execute(&tools, &work).await;
-        let elapsed = started.elapsed();
-        stats.tools += elapsed;
-        if elapsed.as_secs() >= 1 {
-            eprintln!("[{step}] tools took {:.1}s", elapsed.as_secs_f32());
+        self.messages.extend(open);
+        // Some chat templates insist on alternating roles.
+        let last = self.messages.len() - 1;
+        if self.messages[last]["role"] == "user" {
+            let before = self.messages[last]["content"].as_str().unwrap_or("");
+            self.messages[last]["content"] = json!(format!("Earlier:\n{before}\n\nNow:\n{task}"));
+        } else {
+            self.messages
+                .push(json!({ "role": "user", "content": task }));
         }
+    }
 
-        if let Some(summary) = summary {
-            return Ok(summary);
-        }
-        match model.mode() {
+    fn add_results(&mut self, calls: &[Call], results: &[String]) {
+        match self.model.mode() {
             ToolMode::Native => {
-                for (call, result) in reply.calls.iter().zip(results) {
-                    messages.push(json!({
-                        "role": "tool", "tool_call_id": call.id, "content": result,
-                    }));
+                for (call, result) in calls.iter().zip(results) {
+                    self.messages.push(tool_message(&json!(call.id), result));
                 }
             }
             ToolMode::Text => {
@@ -124,52 +184,75 @@ async fn work(
                     .iter()
                     .map(|r| format!("<tool_response>\n{r}\n</tool_response>\n"))
                     .collect();
-                messages.push(json!({ "role": "user", "content": content }));
+                self.messages
+                    .push(json!({ "role": "user", "content": content }));
             }
         }
     }
-    Err(format!("step limit of {} reached", limits.steps).into())
-}
 
-/// Read-only calls from one reply run concurrently; anything that writes
-/// runs in the order the model gave.
-async fn execute(tools: &Arc<Tools>, calls: &[&Call]) -> Vec<String> {
-    let read_only = |c: &&Call| matches!(&*c.name, "read" | "search");
-    let mut results = Vec::with_capacity(calls.len());
-    if calls.len() > 1 && calls.iter().all(read_only) {
-        let tasks: Vec<_> = calls
-            .iter()
-            .map(|c| {
-                let (tools, name, args) = (tools.clone(), c.name.clone(), c.args.clone());
-                tokio::spawn(async move { tools.run(&name, &args).await })
-            })
-            .collect();
-        for task in tasks {
-            results.push(task.await.unwrap_or_else(|e| format!("error: {e}")));
+    /// Read-only calls from one reply run concurrently; anything that writes
+    /// runs in the order the model gave.
+    async fn execute(&mut self, calls: &[Call], emit: Emit<'_>) -> Vec<String> {
+        let first = self.calls;
+        self.calls += calls.len();
+        let begin = |i: usize, call: &Call| {
+            emit(Event::Call {
+                id: first + i,
+                name: call.name.clone(),
+                args: call.args.clone(),
+            });
+        };
+        let end = |i: usize, output: &str, elapsed: Duration| {
+            emit(Event::Result {
+                id: first + i,
+                output: output.to_string(),
+                elapsed,
+            });
+        };
+        let mut results = Vec::with_capacity(calls.len());
+        let read_only = |c: &Call| matches!(&*c.name, "read" | "search");
+        if calls.len() > 1 && calls.iter().all(read_only) {
+            let mut tasks = Vec::with_capacity(calls.len());
+            for (i, call) in calls.iter().enumerate() {
+                begin(i, call);
+                let (tools, name, args) =
+                    (self.tools.clone(), call.name.clone(), call.args.clone());
+                tasks.push(tokio::spawn(async move {
+                    let started = Instant::now();
+                    (tools.run(&name, &args).await, started.elapsed())
+                }));
+            }
+            for (i, task) in tasks.into_iter().enumerate() {
+                let (output, elapsed) = task
+                    .await
+                    .unwrap_or_else(|e| (format!("error: {e}"), Duration::ZERO));
+                end(i, &output, elapsed);
+                results.push(output);
+            }
+        } else {
+            for (i, call) in calls.iter().enumerate() {
+                if is_done(call) {
+                    results.push("ok".into());
+                    continue;
+                }
+                begin(i, call);
+                let started = Instant::now();
+                let output = self.tools.run(&call.name, &call.args).await;
+                end(i, &output, started.elapsed());
+                results.push(output);
+            }
         }
-    } else {
-        for call in calls {
-            results.push(tools.run(&call.name, &call.args).await);
-        }
+        results
     }
-    results
 }
 
-/// One-line description of a call for the progress log.
-fn brief(call: &Call) -> String {
-    let Ok(args) = &call.args else {
-        return "(invalid arguments)".into();
-    };
-    ["path", "pattern", "command", "summary"]
-        .iter()
-        .find_map(|k| args[*k].as_str())
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(100)
-        .collect()
+/// `done` ends the task only when its arguments are usable.
+fn is_done(call: &Call) -> bool {
+    call.name == "done" && call.args.is_ok()
+}
+
+fn tool_message(id: &Value, content: &str) -> Value {
+    json!({ "role": "tool", "tool_call_id": id, "content": content })
 }
 
 /// Replaces the oldest tool outputs with a placeholder once the conversation
@@ -213,6 +296,8 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         tokio::spawn(async move {
+            // The first request asks for the model list.
+            let replies = std::iter::once(None).chain(replies.into_iter().map(Some));
             for reply in replies {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
@@ -236,11 +321,16 @@ mod tests {
                         break String::from_utf8_lossy(&buf[head + 4..]).into_owned();
                     }
                 };
-                log.lock().unwrap().push(body);
-                let answer = json!({
-                    "choices": [{ "message": reply }],
-                    "usage": { "prompt_tokens": 10, "completion_tokens": 5 },
-                })
+                let answer = match reply {
+                    None => json!({ "data": [{ "id": "test" }] }),
+                    Some(reply) => {
+                        log.lock().unwrap().push(body);
+                        json!({
+                            "choices": [{ "message": reply }],
+                            "usage": { "prompt_tokens": 10, "completion_tokens": 5 },
+                        })
+                    }
+                }
                 .to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
@@ -258,14 +348,9 @@ mod tests {
         let root = tools::temp_project(name);
         std::fs::write(root.join("hello.txt"), "hello world\n").unwrap();
         let (url, seen) = mock(replies).await;
-        let mut ep = Endpoint::new(url);
-        ep.model = "test".into();
-        ep.context = 16384;
-        ep.tools = mode;
-        let model = Model::connect(ep).await.unwrap();
-        let limits = Limits::default();
-        let tools = Arc::new(Tools::new(root.clone(), &limits));
-        let (result, stats) = run(&model, tools, "Replace world.", &limits).await;
+        let mut session = session(&root, url, mode, Limits::default()).await;
+        let result = session.run("Replace world.", &|_| {}).await;
+        let stats = session.stats.clone();
         let requests = seen.lock().unwrap().clone();
         AgentRun {
             root,
@@ -273,6 +358,20 @@ mod tests {
             stats,
             requests,
         }
+    }
+
+    async fn session(
+        root: &std::path::Path,
+        url: String,
+        mode: ToolMode,
+        limits: Limits,
+    ) -> Session {
+        let mut ep = Endpoint::new(url);
+        ep.tools = mode;
+        let model = Arc::new(Model::connect(ep).await.unwrap());
+        assert_eq!(model.name(), "test");
+        let tools = Arc::new(Tools::new(root.to_path_buf(), &limits));
+        Session::new(model, tools, limits, false)
     }
 
     struct AgentRun {
@@ -355,19 +454,49 @@ mod tests {
     async fn stops_at_the_step_limit() {
         let root = tools::temp_project("limit");
         let (url, _) = mock(vec![text_call("search", json!({ "pattern": "x" })); 2]).await;
-        let mut ep = Endpoint::new(url);
-        ep.model = "test".into();
-        ep.context = 16384;
-        ep.tools = ToolMode::Text;
-        let model = Model::connect(ep).await.unwrap();
         let limits = Limits {
             steps: 2,
             ..Limits::default()
         };
-        let tools = Arc::new(Tools::new(root, &limits));
-        let (result, stats) = run(&model, tools, "Loop.", &limits).await;
-        assert_eq!(result.unwrap_err().to_string(), "step limit of 2 reached");
-        assert_eq!(stats.steps, 2);
+        let mut session = session(&root, url, ToolMode::Text, limits).await;
+        let error = session.run("Loop.", &|_| {}).await.unwrap_err();
+        assert_eq!(error.to_string(), "Schrittlimit von 2 erreicht");
+        assert_eq!(session.stats.steps, 2);
+    }
+
+    #[tokio::test]
+    async fn continues_after_a_cancelled_turn() {
+        let root = tools::temp_project("continue");
+        let call = json!({ "role": "assistant", "content": "", "tool_calls": [{
+            "id": "s1", "type": "function",
+            "function": { "name": "shell", "arguments": "{\"command\":\"sleep 20\"}" },
+        }]});
+        let answer = json!({ "role": "assistant", "content": "It is a test." });
+        let (url, seen) = mock(vec![call, answer]).await;
+        let mut session = session(&root, url, ToolMode::Native, Limits::default()).await;
+        session.interactive = true;
+
+        let started = Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit = move |e: Event| {
+            if matches!(e, Event::Call { .. }) {
+                let _ = tx.send(());
+            }
+        };
+        tokio::select! {
+            _ = session.run("Wait.", &emit) => panic!("should have been cancelled"),
+            _ = rx.recv() => {}
+        }
+        assert!(started.elapsed() < Duration::from_secs(15));
+
+        let result = session.run("What is this?", &|_| {}).await;
+        assert_eq!(result.unwrap(), "It is a test.");
+        let request: Value = serde_json::from_str(&seen.lock().unwrap()[1]).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[3]["tool_call_id"], "s1");
+        assert_eq!(messages[3]["content"], "cancelled by the user");
+        assert_eq!(messages[4]["content"], "What is this?");
     }
 
     #[test]

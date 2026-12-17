@@ -1,111 +1,180 @@
 mod config;
 mod model;
 mod tools;
+mod tree;
+mod ui;
 mod update;
 mod worker;
 
 use clap::{Parser, Subcommand};
 use config::{Endpoint, Result, ToolMode};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use ui::{view, Setup};
+use worker::{Event, Session};
 
+/// KI-Agenten, die mit lokalen Modellen Software entwickeln.
+///
+/// Ohne Unterbefehl öffnet sich die Oberfläche im Terminal.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, args_conflicts_with_subcommands = true)]
 struct Cli {
     #[command(subcommand)]
-    command: Cmd,
+    command: Option<Cmd>,
+    #[command(flatten)]
+    options: Options,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Let one agent work on a task
-    Task(TaskArgs),
-    /// Update to the latest release on GitHub
+    /// Eine Aufgabe ohne Oberfläche bearbeiten, zum Beispiel in Skripten
+    Task {
+        /// Was der Agent tun soll
+        task: String,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Auf die neueste Version von GitHub aktualisieren
     Update {
-        /// Only report whether a newer version exists
+        /// Nur nachsehen, ob es eine neuere Version gibt
         #[arg(long)]
         check: bool,
     },
 }
 
 #[derive(clap::Args)]
-struct TaskArgs {
-    /// What the agent should do
-    task: String,
-    /// Project directory
+struct Options {
+    /// Projektverzeichnis
     #[arg(long, default_value = ".")]
     dir: PathBuf,
-    /// Config file [default: agento.toml in the project directory]
+    /// Konfigurationsdatei [Standard: agento.toml im Projektverzeichnis]
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Model server, e.g. http://localhost:8080/v1 (replaces configured endpoints)
+    /// Modellserver [Standard: aus der Konfiguration, sonst http://localhost:8080/v1]
     #[arg(long)]
     url: Option<String>,
-    /// Model name [default: the first one the server reports]
+    /// Modellname [Standard: das erste Modell, das der Server meldet]
     #[arg(long)]
     model: Option<String>,
-    /// Context window per slot in tokens [default: as reported by the server]
+    /// Kontextfenster je Slot in Tokens [Standard: Angabe des Servers]
     #[arg(long)]
     context: Option<usize>,
-    /// How tool calls are exchanged with the model
+    /// Wie Tool-Aufrufe übertragen werden
     #[arg(long, value_enum)]
     tools: Option<ToolMode>,
-    /// Model turns per task (replaces `limits.steps` from the config)
+    /// Schrittlimit je Aufgabe (ersetzt `limits.steps` aus der Konfiguration)
     #[arg(long)]
     steps: Option<usize>,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let result = match Cli::parse().command {
-        Cmd::Task(args) => task(args).await,
-        Cmd::Update { check } => update::run(check).await,
+impl Options {
+    fn setup(self) -> Result<Setup> {
+        if !self.dir.is_dir() {
+            return Err(format!("{} ist kein Verzeichnis", self.dir.display()).into());
+        }
+        let root: PathBuf = std::path::absolute(&self.dir)?.components().collect();
+        let path = self.config.unwrap_or_else(|| root.join("agento.toml"));
+        let config = config::load(&path)?;
+        let mut limits = config.limits;
+        if let Some(steps) = self.steps {
+            limits.steps = steps;
+        }
+        let mut endpoint = match self.url {
+            Some(url) => Endpoint::new(url),
+            None => config
+                .endpoints
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| Endpoint::new(config::DEFAULT_URL.into())),
+        };
+        if let Some(model) = self.model {
+            endpoint.model = model;
+        }
+        if let Some(context) = self.context {
+            endpoint.context = context;
+        }
+        if let Some(mode) = self.tools {
+            endpoint.tools = mode;
+        }
+        Ok(Setup {
+            root,
+            config: path,
+            endpoint,
+            limits,
+        })
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("Fehler: {e}");
+            return ExitCode::FAILURE;
+        }
     };
+    let result = runtime.block_on(run(cli));
+    // Nothing left in the background may hold up the exit.
+    runtime.shutdown_timeout(Duration::from_millis(500));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("Fehler: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn task(args: TaskArgs) -> Result<()> {
-    if !args.dir.is_dir() {
-        return Err(format!("{} is not a directory", args.dir.display()).into());
+async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        None => ui::run(cli.options.setup()?).await,
+        Some(Cmd::Task { task, options }) => run_task(&task, options).await,
+        Some(Cmd::Update { check }) => update::run(check).await,
     }
-    let root = std::path::absolute(&args.dir)?;
-    let path = args.config.unwrap_or_else(|| root.join("agento.toml"));
-    let mut config = config::load(&path)?;
-    if let Some(steps) = args.steps {
-        config.limits.steps = steps;
-    }
+}
 
-    let mut endpoint = match args.url {
-        Some(url) => Endpoint::new(url),
-        None => config
-            .endpoints
-            .into_iter()
-            .next()
-            .ok_or("no model server: pass --url or add an [[endpoint]] to agento.toml")?,
+async fn run_task(task: &str, options: Options) -> Result<()> {
+    let setup = options.setup()?;
+    let model = Arc::new(model::Model::connect(setup.endpoint).await?);
+    eprintln!("Modell {}, Kontext {}", model.name(), model.context());
+    let tools = Arc::new(tools::Tools::new(setup.root, &setup.limits));
+    let mut session = Session::new(model, tools, setup.limits, false);
+
+    // Calls are printed once their result is known.
+    let open = Mutex::new(HashMap::new());
+    let emit = |event| match event {
+        Event::Call { id, name, args } => {
+            let call = view::Call {
+                name,
+                args,
+                result: None,
+            };
+            open.lock().unwrap().insert(id, call);
+        }
+        Event::Result {
+            id,
+            output,
+            elapsed,
+        } => {
+            if let Some(mut call) = open.lock().unwrap().remove(&id) {
+                call.result = Some((output, elapsed));
+                ui::screen::print(&view::call(&call, 120, false));
+            }
+        }
+        _ => {}
     };
-    if let Some(model) = args.model {
-        endpoint.model = model;
-    }
-    if let Some(context) = args.context {
-        endpoint.context = context;
-    }
-    if let Some(mode) = args.tools {
-        endpoint.tools = mode;
-    }
-
-    let model = model::Model::connect(endpoint).await?;
-    eprintln!("model: {}, context {}", model.name(), model.context());
-    let tools = Arc::new(tools::Tools::new(root, &config.limits));
-    let (result, stats) = worker::run(&model, tools, &args.task, &config.limits).await;
+    // Cancelling here instead of by the signal stops running commands too.
+    let result = tokio::select! {
+        result = session.run(task, &emit) => result,
+        _ = tokio::signal::ctrl_c() => Err("abgebrochen".into()),
+    };
+    let stats = &session.stats;
     eprintln!(
-        "{} steps, model {:.1}s, tools {:.1}s, {} prompt + {} completion tokens",
+        "{} Schritte, Modell {:.1} s, Tools {:.1} s, {} Tokens gelesen, {} geschrieben",
         stats.steps,
         stats.model.as_secs_f32(),
         stats.tools.as_secs_f32(),

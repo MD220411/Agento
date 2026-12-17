@@ -3,6 +3,9 @@ use std::path::Path;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Where llama.cpp listens unless told otherwise.
+pub const DEFAULT_URL: &str = "http://localhost:8080/v1";
+
 #[derive(Deserialize, Default)]
 pub struct Config {
     #[serde(default, rename = "endpoint")]
@@ -76,7 +79,7 @@ impl Default for Limits {
     }
 }
 
-/// A missing file is an empty config, so `--url` alone is enough to start.
+/// A missing file is an empty config, so Agento starts without one.
 pub fn load(path: &Path) -> Result<Config> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?),

@@ -1,16 +1,21 @@
 use crate::config::Limits;
+use crate::tree::Tree;
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
 
 const MAX_MATCHES: usize = 50;
 const MAX_SEARCH_FILE: u64 = 1_000_000;
+
+/// A file's content before and after; nothing before if it is new.
+type Change = (Option<Vec<u8>>, Vec<u8>);
 
 type ToolResult = Result<String, String>;
 
@@ -19,6 +24,8 @@ pub struct Tools {
     root: PathBuf,
     shell_timeout: u64,
     max_out: usize,
+    /// Files changed by the current task.
+    changed: Mutex<BTreeMap<PathBuf, Change>>,
 }
 
 /// Tool list in OpenAI format. Kept short: it is part of every request.
@@ -99,7 +106,54 @@ impl Tools {
             root,
             shell_timeout: limits.shell_timeout,
             max_out: limits.output_chars,
+            changed: Mutex::default(),
         }
+    }
+
+    /// Starts a new task; `undo` then covers only its changes.
+    pub fn begin(&self) {
+        self.changed.lock().unwrap().clear();
+    }
+
+    /// Takes back the file changes of the latest task. Files that changed
+    /// since are left alone and returned second. Shell commands are not covered.
+    pub fn undo(&self) -> (Vec<String>, Vec<String>) {
+        let (mut undone, mut skipped) = (Vec::new(), Vec::new());
+        let changed = std::mem::take(&mut *self.changed.lock().unwrap());
+        for (path, (before, after)) in changed {
+            let name = self.relative(&path);
+            let untouched = std::fs::read(&path).is_ok_and(|now| now == after);
+            let restored = untouched
+                && match before {
+                    Some(content) => std::fs::write(&path, content).is_ok(),
+                    None => std::fs::remove_file(&path).is_ok(),
+                };
+            if restored {
+                undone.push(name);
+            } else {
+                skipped.push(name);
+            }
+        }
+        (undone, skipped)
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    /// Writes a file and remembers its previous content for `undo`.
+    fn save(&self, path: &Path, name: &str, content: String) -> Result<(), String> {
+        let before = std::fs::read(path).ok();
+        std::fs::write(path, &content).map_err(|e| format!("{name}: {e}"))?;
+        let mut changed = self.changed.lock().unwrap();
+        let entry = changed
+            .entry(path.to_path_buf())
+            .or_insert((before, Vec::new()));
+        entry.1 = content.into_bytes();
+        Ok(())
     }
 
     /// Never fails: errors come back as text so the model can correct itself.
@@ -184,7 +238,7 @@ impl Tools {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
         }
-        std::fs::write(&path, content).map_err(|e| format!("{name}: {e}"))?;
+        self.save(&path, name, content)?;
         Ok(format!("wrote {name}"))
     }
 
@@ -217,7 +271,7 @@ impl Tools {
         if crlf {
             updated = updated.replace('\n', "\r\n");
         }
-        std::fs::write(&path, updated).map_err(|e| format!("{name}: {e}"))?;
+        self.save(&path, name, updated)?;
         Ok(format!("edited {name}"))
     }
 
@@ -235,11 +289,7 @@ impl Tools {
                 continue;
             }
             let path = entry.path();
-            let rel = path
-                .strip_prefix(&self.root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = self.relative(path);
             if names {
                 if re.is_match(&rel) {
                     let _ = writeln!(out, "{rel}");
@@ -289,18 +339,20 @@ impl Tools {
         let child = cmd
             .spawn()
             .map_err(|e| format!("cannot start shell: {e}"))?;
-        let pid = child.id();
+        let tree = Tree::new(&child);
         let wait = child.wait_with_output();
         tokio::pin!(wait);
+        // Declared after `wait` to be dropped first, while the shell still
+        // exists and its process group cannot belong to anyone else.
+        let mut tree = tree;
         let mut finished = tokio::time::timeout(Duration::from_secs(secs), &mut wait).await;
         let timed_out = finished.is_err();
         if timed_out {
-            if let Some(pid) = pid {
-                kill_tree(pid).await;
-            }
+            tree.kill();
             // Collect what the command printed before it was stopped.
             finished = tokio::time::timeout(Duration::from_secs(2), &mut wait).await;
         }
+        tree.release();
         let stopped = format!("command stopped after the {secs}s timeout");
         let Ok(result) = finished else {
             return Err(stopped);
@@ -358,24 +410,6 @@ fn shell_command(command: &str) -> Command {
     cmd.process_group(0);
     cmd.arg("-c").arg(command);
     cmd
-}
-
-/// Stops a timed-out shell including the processes it started.
-async fn kill_tree(pid: u32) {
-    let mut cmd = if cfg!(windows) {
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/T", "/F", "/PID", &pid.to_string()]);
-        cmd
-    } else {
-        let mut cmd = Command::new("kill");
-        cmd.args(["-KILL", "--", &format!("-{pid}")]);
-        cmd
-    };
-    let _ = cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
 }
 
 fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -486,6 +520,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn undo_restores_files_unless_they_changed_again() {
+        let t = tools("undo");
+        let write = |path: &str, content: &str| Ok(json!({"path": path, "content": content}));
+        std::fs::write(t.root.join("a.txt"), "old\n").unwrap();
+        std::fs::write(t.root.join("b.txt"), "old\n").unwrap();
+        t.begin();
+        t.run("write", &write("a.txt", "one")).await;
+        t.run("write", &write("a.txt", "two")).await;
+        t.run("write", &write("b.txt", "two")).await;
+        t.run("write", &write("new.txt", "two")).await;
+        std::fs::write(t.root.join("b.txt"), "mine\n").unwrap();
+
+        let (undone, skipped) = t.undo();
+        assert_eq!(undone, ["a.txt", "new.txt"]);
+        assert_eq!(skipped, ["b.txt"]);
+        let read = |name: &str| std::fs::read_to_string(t.root.join(name));
+        assert_eq!(read("a.txt").unwrap(), "old\n");
+        assert_eq!(read("b.txt").unwrap(), "mine\n");
+        assert!(read("new.txt").is_err());
+        assert_eq!(t.undo(), (vec![], vec![]));
+    }
+
+    #[tokio::test]
     async fn paths_cannot_leave_the_project() {
         let t = tools("escape");
         for path in ["../x", "a/../../x", "/etc/passwd", "C:\\Windows\\win.ini"] {
@@ -526,13 +583,16 @@ mod tests {
         assert!(t.root.join("out.txt").exists());
 
         let sleep = if shell().1.contains("cmd") {
-            "echo started&& ping -n 6 127.0.0.1"
+            "echo started&& ping -n 30 127.0.0.1"
         } else {
-            "echo started; sleep 5"
+            "echo started; sleep 30"
         };
+        let started = std::time::Instant::now();
         let out = t
             .run("shell", &Ok(json!({"command": sleep, "timeout": 1})))
             .await;
+        // As long as any descendant lives, the output stays open.
+        assert!(started.elapsed() < Duration::from_millis(2500));
         assert!(out.contains("timeout") && out.contains("started"), "{out}");
     }
 

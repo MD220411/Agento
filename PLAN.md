@@ -18,7 +18,7 @@ Zwei Qualitätsziele gelten gleichermaßen für die erzeugte Software und für A
 | Sprache | Rust |
 | Modelle | Lokale Modelle, zuerst Qwen 4 |
 | Inferenzserver | Beliebig: jeder Server mit OpenAI-kompatibler HTTP-Schnittstelle (llama.cpp, Strata, vLLM, Ollama). Agento enthält keinen serverspezifischen Code im Kern |
-| Bedienung | CLI, zunächst kein TUI |
+| Bedienung | `agento` öffnet eine Oberfläche im Terminal (Abschnitt 5.1), Unterbefehle bleiben für Skripte |
 | Autonomie | Der Mensch gibt den Plan frei, danach arbeitet Agento selbstständig bis zum Ergebnis |
 | Zielprojekte | Neue Projekte und bestehende Codebasen gleichwertig |
 | Sprachen der Zielprojekte | Der Kern ist sprachunabhängig. Sprachspezifisch sind nur die Befehle in der Konfiguration und die Erkennung in `agento init` |
@@ -225,6 +225,7 @@ Die Messwerte aus dem echten Betrieb fließen zurück: Erfolgsquote im ersten Ve
 ## 5. Bedienung
 
 ```
+agento                      Oberfläche im Terminal öffnen
 agento init                 Projekt erkennen, Konfiguration anlegen
 agento probe                Endpunkte erkennen, Modelle messen, Rollen zuteilen
 agento task "<Aufgabe>"      Ein einzelner Agent bearbeitet eine Aufgabe, ohne Plan (ab Phase 1)
@@ -238,6 +239,59 @@ agento update               Auf die neueste Version von GitHub aktualisieren
 ```
 
 Der Freigabeschritt gilt für jeden Plan, auch für die Vorschläge des Maintainers. Später lässt er sich pro Rolle abschaltbar machen, um den Autonomiegrad zu erhöhen.
+
+### 5.1 Oberfläche im Terminal
+
+`agento` ohne Unterbefehl öffnet die Oberfläche. Grundsatz: alles Wichtige ist da, aber nur das gerade Nötige ist sichtbar.
+
+```
+ AGENTO  Verlauf  Änderungen 2  Aufgaben 1  Hilfe      projekt  main  qwen4
+────────────────────────────────────────────────────────────────────────────
+ ▌ Füge dem CLI Prioritäten hinzu
+
+   lesen      todo/cli.py
+   ändern     todo/cli.py  +12 −3
+     − items.append({"text": args.text})
+     + items.append({"text": args.text, "priority": args.priority})
+   ausführen  python -m unittest  2,1 s
+
+ ✓ Fertig  7 Schritte · 31 s
+   Prioritäten ergänzt, 7 Tests sind grün.
+
+ ●○○ Schritt 3/40  12 s  denkt                68 Tok/s  Kontext ━━━─────── 28 %
+────────────────────────────────────────────────────────────────────────────
+ › Eingabe
+ Enter senden  / Befehle  Tab Ansicht  ↑↓ blättern  Strg+O Details
+```
+
+**Vier Ansichten**, Wechsel mit Tab: Verlauf (Gespräch und Werkzeuge), Änderungen (Git-Diff des Projekts), Aufgaben (laufend, wartend, erledigt), Hilfe.
+
+**Farben:** Jede Farbe hat genau eine Bedeutung. Es gibt kein Grau und keine Graustufen, nur reine Farben auf Schwarz. Sie stammen aus dem festen Teil der 256-Farben-Palette und sehen deshalb in jedem Terminal und über SSH gleich aus.
+
+| Farbe | Bedeutung |
+|---|---|
+| Weiß | Text |
+| Cyan | Bedienung: aktive Ansicht, Tasten, Auswahl, Code im Text |
+| Magenta | Eingaben des Menschen |
+| Blau | Lesen und Suchen, Linien |
+| Orange | Dateien schreiben und ändern |
+| Gelb | Befehle und alles, was gerade läuft |
+| Grün | Erfolg, hinzugefügte Zeilen |
+| Rot | Fehler, entfernte Zeilen |
+
+**Verhalten**
+
+- Die Antwort des Modells erscheint live, auch das Schreiben langer Dateien ist als Fortschritt sichtbar.
+- Esc bricht sofort ab, einschließlich laufender Befehle. Das Gespräch bleibt erhalten und lässt sich fortsetzen.
+- Eingaben während der Arbeit kommen in eine Warteschlange. Nach Abbruch oder Fehler hält sie an, bis der Mensch weitermacht; eine Korrektur kommt dann vor den wartenden Aufgaben dran.
+- Folgeaufgaben kennen das bisherige Gespräch, `/new` beginnt ein neues.
+- `/undo` nimmt die Dateiänderungen der letzten Aufgabe zurück, aber nur bei Dateien, die seitdem niemand verändert hat.
+- Ist der Modellserver nicht erreichbar, versucht Agento es von selbst weiter.
+- Strg+O schaltet zwischen knapper Darstellung und allen Details um (Ausgaben, Gedanken des Modells).
+
+**Ausblick Phase 2:** Laufen mehrere Agenten, zeigt die Ansicht „Aufgaben" eine Zeile je Agent, und der Verlauf gilt für den ausgewählten.
+
+**Technik:** `crossterm` für Tastatur und Terminal, dazu ein eigener Zeichner, der nur geänderte Zeilen ausgibt. Ein UI-Framework wie ratatui brächte rund 30 weitere Pakete für eine Oberfläche, die nur aus farbigen Zeilen besteht. Der Agent meldet seine Arbeit als Ereignisse, die Oberfläche und `agento task` stellen sie nur dar.
 
 Konfiguration in `agento.toml` (Auszug):
 
@@ -287,6 +341,7 @@ src/
   model.rs       OpenAI-kompatibler Client, Slot-Begrenzung, Tool-Call-Parser
   probe.rs       Modellerkennung, Messung, Zuteilung der Rollen
   tools.rs       read, write, edit, search, shell, done
+  tree.rs        Befehl samt allen Nachfahren beenden
   exec.rs        Tool-Ausführung: Warteschlangen, Ergebnis-Cache, Zeitmessung
   sandbox.rs     Container starten, Befehle hineinreichen, Vorrat
   worker.rs      Agenten-Loop
@@ -295,6 +350,8 @@ src/
   git.rs         Worktrees, Merge-Queue
   verify.rs      Checks, Budgets
   update.rs      Selbstaktualisierung über GitHub-Releases
+  ui.rs          Oberfläche: Zustand, Tasten, Befehle
+  ui/            screen.rs (Farben, Zeichner), view.rs (Darstellung), input.rs (Eingabezeile)
 ```
 
 Abhängigkeiten, jede muss ihren Platz rechtfertigen:
@@ -306,12 +363,14 @@ Abhängigkeiten, jede muss ihren Platz rechtfertigen:
 | `serde`, `serde_json`, `toml` | Datenformate |
 | `rusqlite` | Zustand |
 | `clap` | CLI |
+| `windows-sys` | nur Windows: Job-Objekt zum Beenden von Befehlen, kommt mit tokio ohnehin mit |
+| `crossterm`, `unicode-width` | Oberfläche: Tastatur, Terminal, Zeichenbreiten |
 | `ignore`, `regex` | Suche im Prozess (Verzeichnislauf und Regex-Bibliothek aus ripgrep) |
 | `sha2` | Prüfsumme bei der Selbstaktualisierung |
 
 ### 6.1 Plattformen und Repository
 
-- **Eine Codebasis für Windows und Linux.** Plattformspezifischer Code ist auf Prozessstart, Pfade und Container-Aufruf begrenzt und liegt in `sandbox.rs` und `tools.rs`.
+- **Eine Codebasis für Windows und Linux.** Plattformspezifischer Code ist auf Prozessstart, Pfade und Container-Aufruf begrenzt und liegt in `sandbox.rs`, `tools.rs` und `tree.rs`.
 - **Container sind immer Linux-Container.** Unter Linux laufen sie direkt, unter Windows über WSL2 (Podman-Maschine oder Docker Desktop). Die Zielprojekte werden damit auf beiden Plattformen in derselben Umgebung gebaut und getestet.
 - **Ein Repository** auf GitHub unter dem Konto MD220411. Zwei getrennte Repositories würden jede Änderung verdoppeln.
 - **Automatische Prüfung:** GitHub Actions baut und testet jede Änderung auf Windows und Linux.
