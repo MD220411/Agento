@@ -477,10 +477,7 @@ mod tests {
         let out = t
             .run("shell", &Ok(json!({"command": sleep, "timeout": 1})))
             .await;
-        assert!(
-            out.contains("timeout") && out.contains("started"),
-            "{out}"
-        );
+        assert!(out.contains("timeout") && out.contains("started"), "{out}");
     }
 
     #[test]
