@@ -108,7 +108,7 @@ Alle Tool-Aufrufe laufen über eine gemeinsame Ausführungsschicht. Ihr Ziel: Ke
 
 | Klasse | Tools | Regel |
 |---|---|---|
-| Leicht | `read`, `search`, `edit` | Laufen sofort im Agento-Prozess, ohne Warteschlange und ohne Container |
+| Leicht | `read`, `search`, `write`, `edit` | Laufen sofort im Agento-Prozess, ohne Warteschlange und ohne Container |
 | Schwer | `shell` (Build, Tests, Checks) | Warteschlange mit Obergrenze, abgeleitet aus CPU-Kernen und Arbeitsspeicher, damit sich parallele Builds nicht gegenseitig ausbremsen |
 
 In der schweren Warteschlange gilt eine Reihenfolge: Checks der Merge-Queue zuerst (sie blockieren alle nachfolgenden Merges), danach kurze vor langen Befehlen, gemessen an der bisherigen Laufzeit desselben Befehls.
@@ -286,7 +286,7 @@ src/
   store.rs       SQLite: Aufgaben, Läufe, Kennzahlen
   model.rs       OpenAI-kompatibler Client, Slot-Begrenzung, Tool-Call-Parser
   probe.rs       Modellerkennung, Messung, Zuteilung der Rollen
-  tools.rs       read, edit, search, shell, done
+  tools.rs       read, write, edit, search, shell, done
   exec.rs        Tool-Ausführung: Warteschlangen, Ergebnis-Cache, Zeitmessung
   sandbox.rs     Container starten, Befehle hineinreichen, Vorrat
   worker.rs      Agenten-Loop

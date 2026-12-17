@@ -354,6 +354,7 @@ mod tests {
         let mut ep = Endpoint::new(url);
         ep.model = "test".into();
         ep.context = 16384;
+        ep.tools = ToolMode::Text;
         let model = Model::connect(ep).await.unwrap();
         let limits = Limits {
             steps: 2,
