@@ -138,9 +138,12 @@ In der schweren Warteschlange gilt eine Reihenfolge: Checks der Merge-Queue zuer
 
 - Jeder schreibende Worker erhält einen eigenen Git-Worktree und Branch.
 - Jeder Worker erhält einen eigenen Container, der für die Dauer der Aufgabe lebt. Shell-Befehle werden in den laufenden Container hineingereicht, statt pro Befehl einen neuen zu starten.
-- Im Container ist nur der Worktree und das Cache-Verzeichnis eingebunden. Netzwerkzugriff ist standardmäßig aus und wird pro Projekt freigeschaltet (etwa zum Laden von Abhängigkeiten).
-- Agento ruft das Programm der Container-Laufzeit auf (Podman oder Docker, konfigurierbar) und bindet keine Container-Bibliothek ein. Das Image legt das Projekt in der Konfiguration fest.
-- Ein kleiner Vorrat vorgestarteter Container vermeidet Wartezeit beim Start einer Aufgabe.
+- Im Container sind nur der Worktree (unter `/work`) und ein Volume je Projekt für Caches, Pakete und Bauergebnisse eingebunden. Der Rest ist schreibgeschützt, der Container hat keine besonderen Rechte. Netzwerkzugriff ist standardmäßig aus; nur der Mensch schaltet ihn frei.
+- Agento ruft das Programm der Container-Laufzeit auf (Podman oder Docker, konfigurierbar) und bindet keine Container-Bibliothek ein. Das Image wählt Agento nach dem Projekt, oder das Projekt legt es in der Konfiguration fest.
+- Der Container startet im Hintergrund, bevor der erste Befehl kommt. Gemessen unter Windows: 0,4 s für den Start, 0,35 s zusätzlich je Befehl. Ein Vorrat an Containern ist deshalb nicht nötig.
+- Der Container hängt an der Eingabe, die Agento ihm offen hält. Endet Agento, auch durch einen Absturz, endet der Container von selbst.
+- **Was ein Container allein nicht abdeckt:** Dateien, die außerhalb wirken. `.git` ist nur lesbar, im Container und für `write` und `edit`, weil Git dort eingetragene Programme später mit den Rechten des Benutzers startet. Die Werkzeuge im Agento-Prozess folgen keinen Links aus dem Projekt hinaus. Ein Projekt darf in seiner `agento.toml` nur das Image wählen, nicht den Schutz lockern.
+- Ist eine Laufzeit installiert, aber nicht benutzbar, laufen keine Befehle. Ohne jede Laufzeit laufen sie direkt, und die Statuszeile zeigt dauerhaft „ohne Container“.
 - Agento ruft das `git`-Programm auf, statt eine Git-Bibliothek einzubinden.
 - Die Merge-Queue integriert Branches einzeln: rebasen, Checks ausführen, mergen. Bei einem Konflikt entsteht eine neue Aufgabe zur Auflösung.
 
@@ -340,11 +343,11 @@ slots = 8               # Beispiel für eine Überschreibung
 # Nur in der Konfiguration des Benutzers:
 # start = ["llama-server", "-m", "/models/qwen4.gguf", "--port", "8080"]
 
-[sandbox]
-runtime = "podman"      # oder "docker"
-image = "rust:slim"
-network = false
-cache = ".agento/cache"
+[sandbox]               # optional
+image = "docker.io/library/rust:1"
+# Nur in der Konfiguration des Benutzers:
+# runtime = "podman"    # "docker" oder "none"
+# network = true
 
 [exec]
 workers = 12            # mehr als die Summe der Slots
@@ -379,7 +382,7 @@ src/
   tools.rs       read, write, edit, search, shell, done
   tree.rs        Befehl samt allen Nachfahren beenden
   exec.rs        Tool-Ausführung: Warteschlangen, Ergebnis-Cache, Zeitmessung
-  sandbox.rs     Container starten, Befehle hineinreichen, Vorrat
+  sandbox.rs     Container starten, Befehle hineinreichen, beenden
   worker.rs      Agenten-Loop
   roles.rs       Prompts und Tool-Sätze je Rolle
   scheduler.rs   Auswahl und Start bereiter Aufgaben
@@ -440,8 +443,8 @@ Regeln für den Bau von Agento selbst:
 | Planer zerlegt schlecht, Aufgaben sind zu groß | Freigabe durch den Menschen, Rückgabe gescheiterter Aufgaben an den Planer, Obergrenze für betroffene Dateien |
 | Parallele Änderungen erzeugen Merge-Konflikte | Dateiüberlappung im Scheduler vermeiden, Merge-Queue, Konfliktaufgaben |
 | Agenten laufen endlos | Schrittlimit, Versuchslimit, Zeitlimit je Shell-Befehl |
-| Shell-Befehle richten Schaden an | Container je Worker, nur Worktree und Cache eingebunden, Netzwerk standardmäßig aus |
-| Container bremsen unter Windows (eingebundene Windows-Pfade sind in WSL2-Containern langsam) | In Phase 2 messen; falls nötig liegen Worktrees im Linux-Dateisystem von WSL2 |
+| Shell-Befehle richten Schaden an | Container je Worker, nur Worktree und Cache eingebunden, Netzwerk standardmäßig aus, `.git` nur lesbar |
+| Container bremsen unter Windows (eingebundene Windows-Pfade sind in WSL2-Containern langsam) | Gemessen: Viele kleine Dateien im Projekt sind langsam (eine Python-Umgebung anlegen dauert 18 s). Caches und Bauergebnisse liegen deshalb in einem Volume im Linux-Dateisystem; Worktrees folgen dorthin, falls nötig |
 | Geteilter Build-Cache führt zu Sperren oder falschen Ergebnissen | Nur Caches verwenden, die für parallelen Zugriff gebaut sind; pro Sprache in Phase 2 prüfen |
 | Parallele Builds überlasten die Maschine, die auch das Modell ausführt | Obergrenze für schwere Befehle, Messung der Wartezeiten |
 | Agento selbst wird zu groß | Eigene Budgets, Maintainer läuft auf dem eigenen Repo |

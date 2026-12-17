@@ -4,8 +4,9 @@ mod input;
 pub mod screen;
 pub mod view;
 
-use crate::config::{self, Endpoint, Limits, Result, ToolMode};
+use crate::config::{self, Endpoint, Isolation, Limits, Result, Runtime, ToolMode};
 use crate::model::Model;
+use crate::sandbox::Sandbox;
 use crate::server::{self, Failure, Found, Host};
 use crate::tools::Tools;
 use crate::worker::{self, Session, Stats};
@@ -29,6 +30,8 @@ pub struct Setup {
     pub user: Option<PathBuf>,
     pub endpoint: Endpoint,
     pub limits: Limits,
+    pub isolation: Isolation,
+    pub sandbox: Option<Arc<Sandbox>>,
 }
 
 /// Everything that can happen, in one queue.
@@ -43,6 +46,8 @@ enum Msg {
     /// The command of a server that somebody else has started.
     Running(usize, Option<Vec<String>>),
     Found(Found),
+    /// The state of the container has changed; the text says why it failed.
+    Sandbox(Option<String>),
     Agent(worker::Event),
     /// The result is missing if the task was cancelled.
     Finished(Box<Session>, Option<Result<String>>),
@@ -65,6 +70,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("server", "<Adresse>", "Modellserver wechseln"),
     ("steps", "<Zahl>", "Schrittlimit je Aufgabe"),
     ("tools", "<Modus>", "Tool-Aufrufe: native oder text"),
+    ("network", "<an|aus>", "Netzwerk für Befehle im Container"),
+    (
+        "container",
+        "<an|aus>",
+        "Befehle im Container oder mit deinen Rechten ausführen",
+    ),
     ("save", "", "Server und Modell in agento.toml sichern"),
     (
         "export",
@@ -209,6 +220,8 @@ pub struct App {
     link: Link,
     links: usize,
     connecting: Option<AbortHandle>,
+    isolation: Isolation,
+    preparing: Option<AbortHandle>,
     tools: Arc<Tools>,
     session: Option<Session>,
     /// Told to the model with the next task.
@@ -242,6 +255,7 @@ pub async fn run(setup: Setup) -> Result<()> {
     let mut screen = Screen::open()?;
     read_input(tx);
     app.connect();
+    app.prepare(None);
     app.load_changes();
 
     // While an agent works, the screen is refreshed at a fixed rate, however
@@ -278,11 +292,21 @@ pub async fn run(setup: Setup) -> Result<()> {
     if let Some(connecting) = app.connecting.take() {
         connecting.abort();
     }
-    app.host.stop().await;
+    if let Some(preparing) = app.preparing.take() {
+        preparing.abort();
+    }
+    app.cancel();
     // Nobody could read it any more.
     if !closed {
         app.farewell();
     }
+    let sandbox = app.tools.sandbox();
+    let close = async {
+        if let Some(sandbox) = sandbox {
+            sandbox.close().await;
+        }
+    };
+    tokio::join!(app.host.stop(), close);
     Ok(())
 }
 
@@ -332,7 +356,9 @@ impl App {
             ..Pane::default()
         };
         App {
-            tools: Arc::new(Tools::new(setup.root.clone(), &setup.limits)),
+            tools: Arc::new(Tools::new(setup.root.clone(), &setup.limits, setup.sandbox)),
+            isolation: setup.isolation,
+            preparing: None,
             root: setup.root,
             project: clean(&project),
             config: setup.config,
@@ -396,6 +422,50 @@ impl App {
         if let Some(previous) = self.connecting.replace(connecting.abort_handle()) {
             previous.abort();
         }
+    }
+
+    /// Starts the container ahead of the first command, after closing the one
+    /// it replaces.
+    fn prepare(&mut self, old: Option<Arc<Sandbox>>) {
+        let (tx, new) = (self.tx.clone(), self.tools.sandbox());
+        let preparing = tokio::spawn(async move {
+            if let Some(old) = old {
+                old.close().await;
+            }
+            if let Some(new) = new {
+                let report = |_: &str| {
+                    let _ = tx.send(Msg::Sandbox(None));
+                };
+                let failure = new.prepare(&report).await.err();
+                let _ = tx.send(Msg::Sandbox(failure));
+            }
+        });
+        if let Some(previous) = self.preparing.replace(preparing.abort_handle()) {
+            previous.abort();
+        }
+    }
+
+    /// Puts changed settings for the container into effect.
+    fn isolate(&mut self, isolation: Isolation) -> bool {
+        let new = match Sandbox::find(&self.root, &isolation) {
+            Ok(new) => new.map(Arc::new),
+            Err(e) => {
+                self.note(&e.to_string(), Ink::Red);
+                return false;
+            }
+        };
+        if new.is_none() && isolation.runtime != Some(Runtime::None) {
+            self.note("Dafür braucht Agento Podman oder Docker.", Ink::Orange);
+            return false;
+        }
+        let old = self.tools.sandbox();
+        if let (Some(new), Some(old)) = (&new, &old) {
+            new.replace(old);
+        }
+        self.isolation = isolation;
+        self.tools.set_sandbox(new);
+        self.prepare(old);
+        true
     }
 
     fn connected(&mut self, model: Arc<Model>) {
@@ -524,6 +594,15 @@ impl App {
             }
             Msg::Link(..) | Msg::Starting(_) | Msg::Running(..) => {}
             Msg::Found(found) => self.choose(found),
+            Msg::Sandbox(None) => {}
+            Msg::Sandbox(Some(failure)) => {
+                self.note(&failure, Ink::Red);
+                self.note(
+                    "Der Agent kann so keine Befehle ausführen. /container an versucht es \
+                    noch einmal, /container aus führt sie mit deinen Rechten direkt aus.",
+                    Ink::Cyan,
+                );
+            }
             Msg::Agent(event) => {
                 self.progress(event);
                 return false;
@@ -651,6 +730,16 @@ impl App {
                 ),
                 ("/tools text".into(), "Agento liest sie aus dem Text".into()),
             ],
+            Some((command @ ("/network" | "/container"), _)) => {
+                let (on, off) = match command {
+                    "/network" => ("Befehle dürfen ins Netzwerk", "kein Netzwerk"),
+                    _ => ("nur das Projekt ist sichtbar", "mit deinen Rechten"),
+                };
+                vec![
+                    (format!("{command} an"), on.into()),
+                    (format!("{command} aus"), off.into()),
+                ]
+            }
             _ => Vec::new(),
         };
         options
@@ -780,6 +869,31 @@ impl App {
                     Ink::Cyan,
                 );
                 self.connect();
+            }
+            "network" if arg == "an" || arg == "aus" => {
+                let wanted = Isolation {
+                    network: Some(arg == "an"),
+                    ..self.isolation.clone()
+                };
+                if self.tools.sandbox().is_none() {
+                    let text = "Ohne Container gilt das nicht: Befehle haben deine Rechte.";
+                    self.note(text, Ink::Orange);
+                } else if self.isolate(wanted) {
+                    self.note(&format!("Netzwerk für Befehle: {arg}"), Ink::Cyan);
+                }
+            }
+            "container" if arg == "an" || arg == "aus" => {
+                let runtime = match arg {
+                    "aus" => Some(Runtime::None),
+                    _ => self.isolation.runtime.filter(|r| *r != Runtime::None),
+                };
+                let wanted = Isolation {
+                    runtime,
+                    ..self.isolation.clone()
+                };
+                if self.isolate(wanted) {
+                    self.note(&format!("Container für Befehle: {arg}"), Ink::Cyan);
+                }
             }
             _ => {
                 let usage = COMMANDS.iter().find(|(n, ..)| *n == name);
@@ -1157,6 +1271,14 @@ fn new_file(path: &Path) -> std::result::Result<String, &'static str> {
 async fn git(root: &Path, args: &[&str]) -> Option<String> {
     let output = tokio::process::Command::new("git")
         .args(["--no-optional-locks", "-c", "core.quotepath=false"])
+        // Submodules have settings of their own, which a command in the
+        // container could have changed to run programs.
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.ignoreSubmodules=all",
+        ])
         .args(args)
         .current_dir(root)
         .stdin(std::process::Stdio::null())
@@ -1180,6 +1302,8 @@ mod tests {
             root,
             endpoint: Endpoint::new("http://localhost:1/v1".into()),
             limits: Limits::default(),
+            isolation: Isolation::default(),
+            sandbox: None,
         };
         App::new(setup, unbounded_channel().0)
     }

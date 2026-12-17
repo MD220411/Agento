@@ -2,9 +2,9 @@
 
 Harness für KI-Agenten, die mit lokalen Modellen Software entwickeln. Der Gesamtplan steht in [PLAN.md](PLAN.md).
 
-Stand: Phase 1. Ein einzelner Agent bearbeitet Aufgaben nacheinander. Parallele Agenten, Planung und Container folgen.
+Stand: Ein einzelner Agent bearbeitet Aufgaben nacheinander, seine Befehle laufen in einem Container. Parallele Agenten und Planung folgen.
 
-> **Achtung:** In Phase 1 laufen Shell-Befehle des Agenten ohne Container, direkt mit den Rechten deines Benutzers. Nutze ein Testrepo, dessen Stand in Git gesichert ist.
+> **Achtung:** Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers. In jedem Fall gilt: Der Agent ändert Dateien in deinem Projekt. Sichere den Stand vorher in Git.
 
 ## Installation (Linux, x86_64)
 
@@ -59,6 +59,39 @@ Ein Server auf einem anderen Rechner oder mit anderer Software (OpenAI-kompatibl
 agento --url http://192.168.0.20:8080/v1
 ```
 
+### Container
+
+Ist Podman oder Docker installiert, führt Agento Befehle des Agenten in einem Container aus. Dort gilt:
+
+- Sichtbar ist nur das Projekt, unter `/work`. Deine übrigen Dateien, Umgebungsvariablen und Programme gibt es dort nicht.
+- Das Netzwerk ist aus. `/network an` schaltet es ein, zum Beispiel um Pakete zu laden.
+- `.git` ist nur lesbar, weil Git dort hinterlegte Programme später außerhalb ausführt. Committen musst du deshalb selbst.
+- Pakete, Caches und Bauergebnisse liegen je Projekt in einem eigenen Volume, nicht im Projektordner, und bleiben erhalten.
+
+Der Container startet im Hintergrund und endet mit Agento, auch wenn es abstürzt. Beim ersten Mal lädt Agento das passende Image (300 bis 600 MB): `rust`, `golang` oder `node`, je nach Projekt, sonst `python`. Darin stecken auch Git, ein C-Compiler und `make`.
+
+**Podman einrichten:**
+
+```sh
+sudo apt install podman            # Debian, Ubuntu; sonst mit dem Paketmanager deines Systems
+
+winget install RedHat.Podman       # Windows
+podman machine init                # Windows, einmalig: richtet eine Linux-Umgebung in WSL ein
+```
+
+Unter Windows startet Agento die Linux-Umgebung bei Bedarf und beendet sie danach wieder. Speicherplatz gibst du mit `podman volume prune -a` (Caches der Projekte) und `podman image prune -a` (Images) frei.
+
+**Einstellen:**
+
+```toml
+[sandbox]
+image = "docker.io/library/rust:slim"   # auch in der agento.toml des Projekts
+network = true                          # nur in deiner eigenen Konfiguration
+runtime = "docker"                      # nur in deiner eigenen: "podman", "docker" oder "none"
+```
+
+Für einen einzelnen Lauf gibt es `--network` und `--no-container`, in der Oberfläche `/network` und `/container`. Ist Podman oder Docker installiert, funktioniert aber nicht, führt Agento keine Befehle aus, statt sie ungeschützt zu starten.
+
 ### Tasten und Befehle
 
 | Taste | Wirkung |
@@ -78,6 +111,8 @@ agento --url http://192.168.0.20:8080/v1
 | `/model` | Modell wechseln; startet auch Modelle, die auf diesem Rechner liegen |
 | `/server` | Modellserver wechseln |
 | `/steps`, `/tools` | Schrittlimit, Modus der Tool-Aufrufe |
+| `/network an`, `/network aus` | Netzwerk für Befehle im Container |
+| `/container an`, `/container aus` | Befehle im Container oder mit deinen Rechten ausführen |
 | `/save` | Server und Modell in `agento.toml` sichern |
 | `/export` | Verlauf in `.agento/verlauf.txt` sichern |
 | `/quit` | beenden |
@@ -107,13 +142,14 @@ output_chars = 8000
 
 - Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange.
 - `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento --steps 5`.
-- Unter Windows führt Agento Befehle mit der Bash aus Git for Windows aus, falls Git installiert ist, sonst mit `cmd`.
+- Ohne Container führt Agento Befehle unter Windows mit der Bash aus Git for Windows aus, falls Git installiert ist, sonst mit `cmd`.
 
 ## Entwicklung
 
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
+AGENTO_TEST_RUNTIME=podman cargo test -- --ignored   # mit echten Containern, auch: docker
 ```
 
-Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.3.0`.
+Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.4.0`.

@@ -8,8 +8,8 @@
 use super::screen::{char_width, clean, fit, fit_row, row_width, span, width, Ink, Row, Span};
 use super::{App, Item, Link, Phase, State, Task, View, COMMANDS};
 use crate::model::{prose, Args};
-use crate::server;
 use crate::worker::Stats;
+use crate::{sandbox, server};
 use std::time::Duration;
 
 /// A tool call as shown in the history.
@@ -175,6 +175,20 @@ fn status(app: &App) -> Row {
             row.push(span("  Kontext ", Ink::White));
             row.push(span(format!("{percent} %"), ink));
         }
+    }
+    let note = match app.tools.sandbox() {
+        None => Some(("ohne Container".into(), Ink::Orange)),
+        Some(sandbox) => match sandbox.state() {
+            sandbox::State::Busy(text) => Some((text, Ink::Yellow)),
+            sandbox::State::Failed => Some(("Container fehlt".into(), Ink::Red)),
+            sandbox::State::Ready if sandbox.has_network() => {
+                Some(("Netzwerk an".into(), Ink::Orange))
+            }
+            sandbox::State::Ready => None,
+        },
+    };
+    if let Some((text, ink)) = note {
+        row.push(span(format!("  {}", clean(&text)), ink));
     }
     row
 }
@@ -350,7 +364,7 @@ fn latest(app: &App, current: Option<usize>, columns: usize) -> Vec<Row> {
     let items = &app.items[current.unwrap_or(0)..];
     let mut rows = match current {
         Some(_) => Vec::new(),
-        None => welcome(app),
+        None => welcome(app, columns),
     };
     add_block(&mut rows, transcript(items, columns, app.detail));
     if let Some((text, ink)) = advice(app) {
@@ -378,10 +392,10 @@ fn add_block(rows: &mut Vec<Row>, block: Vec<Row>) {
     rows.extend(block);
 }
 
-fn welcome(app: &App) -> Vec<Row> {
+fn welcome(app: &App, columns: usize) -> Vec<Row> {
     let root = clean(&app.root.display().to_string());
     let text = "   Beschreibe eine Aufgabe oder stelle eine Frage zum Projekt.";
-    vec![
+    let mut rows = vec![
         Row::new(),
         vec![
             span("   Agento ", Ink::Cyan).bold(),
@@ -390,7 +404,19 @@ fn welcome(app: &App) -> Vec<Row> {
         vec![span(format!("   {root}"), Ink::Blue)],
         Row::new(),
         vec![span(text, Ink::White)],
-    ]
+    ];
+    // Whoever has switched it off knows.
+    if app.tools.sandbox().is_none() && app.isolation.runtime.is_none() {
+        let text = "Befehle laufen mit deinen Rechten. Ist Podman oder Docker installiert, \
+            sperrt Agento sie in einen Container.";
+        rows.push(Row::new());
+        rows.extend(
+            wrap(&[span(text, Ink::Orange)], columns - 4)
+                .into_iter()
+                .map(|row| [vec![span("   ", Ink::Orange)], row].concat()),
+        );
+    }
+    rows
 }
 
 /// What to know or do as long as there is no model.

@@ -195,7 +195,7 @@ impl Host {
 
 /// Keeps a program from opening a console window or using ours.
 #[cfg(windows)]
-const NO_WINDOW: u32 = 0x0800_0000;
+pub const NO_WINDOW: u32 = 0x0800_0000;
 
 fn address(port: u16) -> String {
     format!("http://127.0.0.1:{port}/v1")

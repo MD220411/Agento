@@ -1,6 +1,6 @@
 use crate::config::{Limits, Result, ToolMode};
 use crate::model::{self, Args, Call, Model};
-use crate::tools::{self, Tools};
+use crate::tools::Tools;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,7 +90,7 @@ impl Session {
     /// Works on a task until the model calls `done` or a limit is hit. The
     /// future may be dropped to cancel; the session stays usable.
     pub async fn run(&mut self, task: &str, emit: Emit<'_>) -> Result<String> {
-        let defs = tools::definitions();
+        let defs = self.tools.definitions();
         self.stats = Stats::default();
         self.tools.begin();
         self.add_task(task, &defs);
@@ -352,7 +352,7 @@ mod tests {
     }
 
     async fn agent(name: &str, mode: ToolMode, replies: Vec<Value>) -> AgentRun {
-        let root = tools::temp_project(name);
+        let root = crate::tools::temp_project(name);
         std::fs::write(root.join("hello.txt"), "hello world\n").unwrap();
         let (url, seen) = mock(replies).await;
         let mut session = session(&root, url, mode, Limits::default()).await;
@@ -377,7 +377,7 @@ mod tests {
         ep.tools = mode;
         let model = Arc::new(Model::connect(ep).await.unwrap());
         assert_eq!(model.name(), "test");
-        let tools = Arc::new(Tools::new(root.to_path_buf(), &limits));
+        let tools = Arc::new(Tools::new(root.to_path_buf(), &limits, None));
         Session::new(model, tools, limits, false)
     }
 
@@ -459,7 +459,7 @@ mod tests {
 
     #[tokio::test]
     async fn stops_at_the_step_limit() {
-        let root = tools::temp_project("limit");
+        let root = crate::tools::temp_project("limit");
         let (url, _) = mock(vec![text_call("search", json!({ "pattern": "x" })); 2]).await;
         let limits = Limits {
             steps: 2,
@@ -473,7 +473,7 @@ mod tests {
 
     #[tokio::test]
     async fn continues_after_a_cancelled_turn() {
-        let root = tools::temp_project("continue");
+        let root = crate::tools::temp_project("continue");
         let call = json!({ "role": "assistant", "content": "", "tool_calls": [{
             "id": "s1", "type": "function",
             "function": { "name": "shell", "arguments": "{\"command\":\"sleep 20\"}" },

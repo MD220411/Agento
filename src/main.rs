@@ -1,5 +1,6 @@
 mod config;
 mod model;
+mod sandbox;
 mod server;
 mod tools;
 mod tree;
@@ -8,7 +9,8 @@ mod update;
 mod worker;
 
 use clap::{Parser, Subcommand};
-use config::{Config, Endpoint, Result, ToolMode};
+use config::{Config, Endpoint, Result, Runtime, ToolMode};
+use sandbox::Sandbox;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -69,6 +71,12 @@ struct Options {
     /// Schrittlimit je Aufgabe (ersetzt `limits.steps` aus der Konfiguration)
     #[arg(long)]
     steps: Option<usize>,
+    /// Befehlen im Container Zugriff auf das Netzwerk geben
+    #[arg(long)]
+    network: bool,
+    /// Befehle ohne Container ausführen, mit den eigenen Rechten
+    #[arg(long, conflicts_with = "network")]
+    no_container: bool,
 }
 
 impl Options {
@@ -85,8 +93,8 @@ impl Options {
             None => Config::default(),
         };
         if config.endpoints.iter().any(|e| !e.start.is_empty()) {
-            let place = user.map_or_else(String::new, |dir| {
-                format!(" Trage ihn in {} ein.", config::user_file(&dir).display())
+            let place = user.as_deref().map_or_else(String::new, |dir| {
+                format!(" Trage ihn in {} ein.", config::user_file(dir).display())
             });
             return Err(format!(
                 "{}: Ein Projekt darf keinen Startbefehl (`start`) enthalten.{place}",
@@ -116,7 +124,22 @@ impl Options {
         if let Some(mode) = self.tools {
             endpoint.tools = mode;
         }
+        let mut isolation = shared.sandbox.join(config.sandbox).map_err(|e| {
+            let place = user.as_deref().map(config::user_file);
+            let place = place.map_or_else(String::new, |p| {
+                format!(" Alles andere gehört in {}.", p.display())
+            });
+            format!("{}: {e}{place}", path.display())
+        })?;
+        if self.network {
+            isolation.network = Some(true);
+        }
+        if self.no_container {
+            isolation.runtime = Some(Runtime::None);
+        }
         Ok(Setup {
+            sandbox: Sandbox::find(&root, &isolation)?.map(Arc::new),
+            isolation,
             root,
             config: path,
             user,
@@ -180,7 +203,17 @@ pub async fn closing() {
 }
 
 async fn run_task(task: &str, options: Options) -> Result<()> {
-    let mut setup = options.setup()?;
+    let setup = options.setup()?;
+    let sandbox = setup.sandbox.clone();
+    let result = work(task, setup).await;
+    if let Some(sandbox) = sandbox {
+        sandbox.close().await;
+    }
+    println!("{}", result?);
+    Ok(())
+}
+
+async fn work(task: &str, mut setup: Setup) -> Result<String> {
     // Cancelling here instead of by the signal stops running commands and
     // the model server too.
     let stop = async {
@@ -193,9 +226,25 @@ async fn run_task(task: &str, options: Options) -> Result<()> {
 
     let host = server::Host::new(setup.user);
     let loading = || eprintln!("llama.cpp startet …");
+    let sandbox = async {
+        match &setup.sandbox {
+            Some(sandbox) => {
+                let report = |text: &str| eprintln!("{text} …");
+                sandbox.prepare(&report).await.map(|_| ())
+            }
+            None => {
+                eprintln!("Befehle laufen ohne Container, mit deinen Rechten.");
+                Ok(())
+            }
+        }
+    };
+    let connect = host.connect(&mut setup.endpoint, &loading);
     let model = tokio::select! {
-        result = host.connect(&mut setup.endpoint, &loading) => match result {
-            Ok(model) => Arc::new(model),
+        (result, sandbox) = async { tokio::join!(connect, sandbox) } => match result {
+            Ok(model) => {
+                sandbox?;
+                Arc::new(model)
+            }
             Err(e) if e.absent => {
                 let hint = "Öffne einmal `agento`, um llama.cpp einzurichten.";
                 return Err(format!("{}. {hint}", e.text).into());
@@ -205,7 +254,7 @@ async fn run_task(task: &str, options: Options) -> Result<()> {
         () = &mut stop => return Err("abgebrochen".into()),
     };
     eprintln!("Modell {}, Kontext {}", model.name(), model.context());
-    let tools = Arc::new(tools::Tools::new(setup.root, &setup.limits));
+    let tools = Arc::new(tools::Tools::new(setup.root, &setup.limits, setup.sandbox));
     let mut session = Session::new(model, tools, setup.limits, false);
 
     // Calls are printed once their result is known.
@@ -244,6 +293,5 @@ async fn run_task(task: &str, options: Options) -> Result<()> {
         stats.prompt_tokens,
         stats.completion_tokens
     );
-    println!("{}", result?);
-    Ok(())
+    result
 }

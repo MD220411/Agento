@@ -1,4 +1,5 @@
 use crate::config::Limits;
+use crate::sandbox::{self, Guard, Sandbox};
 use crate::tree::Tree;
 use ignore::WalkBuilder;
 use regex::Regex;
@@ -7,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -23,6 +24,8 @@ type ToolResult = Result<String, String>;
 /// The tools an agent can call, bound to one project directory.
 pub struct Tools {
     root: PathBuf,
+    /// Without one, shell commands run directly on this computer.
+    sandbox: Mutex<Option<Arc<Sandbox>>>,
     shell_timeout: u64,
     max_out: usize,
     /// Files changed by the current task.
@@ -30,7 +33,7 @@ pub struct Tools {
 }
 
 /// Tool list in OpenAI format. Kept short: it is part of every request.
-pub fn definitions() -> Value {
+fn definitions(shell: &str) -> Value {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({ "type": "function", "function": {
             "name": name,
@@ -83,8 +86,7 @@ pub fn definitions() -> Value {
         tool(
             "shell",
             &format!(
-                "Run a command with {}. It starts in the project root, no cd needed. Returns exit code and output.",
-                shell().1
+                "Run a command with {shell}. It starts in the project root, no cd needed. Returns exit code and output."
             ),
             json!({
                 "command": string("Command line"),
@@ -102,13 +104,37 @@ pub fn definitions() -> Value {
 }
 
 impl Tools {
-    pub fn new(root: PathBuf, limits: &Limits) -> Self {
+    pub fn new(root: PathBuf, limits: &Limits, sandbox: Option<Arc<Sandbox>>) -> Self {
         Tools {
             root,
+            sandbox: Mutex::new(sandbox),
             shell_timeout: limits.shell_timeout,
             max_out: limits.output_chars,
             changed: Mutex::default(),
         }
+    }
+
+    pub fn sandbox(&self) -> Option<Arc<Sandbox>> {
+        self.sandbox.lock().unwrap().clone()
+    }
+
+    pub fn set_sandbox(&self, sandbox: Option<Arc<Sandbox>>) {
+        *self.sandbox.lock().unwrap() = sandbox;
+    }
+
+    pub fn definitions(&self) -> Value {
+        let Some(sandbox) = self.sandbox() else {
+            return definitions(shell().1);
+        };
+        let network = if sandbox.has_network() {
+            "with network access"
+        } else {
+            "without network access (only the user can allow it, with `/network an`)"
+        };
+        let image = sandbox.image();
+        definitions(&format!(
+            "bash in a Linux container, image {image}, {network}. .git is read-only there"
+        ))
     }
 
     /// Starts a new task; `undo` then covers only its changes.
@@ -123,7 +149,8 @@ impl Tools {
         let changed = std::mem::take(&mut *self.changed.lock().unwrap());
         for (path, (before, after)) in changed {
             let name = self.relative(&path);
-            let untouched = std::fs::read(&path).is_ok_and(|now| now == after);
+            let untouched =
+                self.is_inside(&path) && std::fs::read(&path).is_ok_and(|now| now == after);
             let restored = untouched
                 && match before {
                     Some(content) => std::fs::write(&path, content).is_ok(),
@@ -147,6 +174,11 @@ impl Tools {
 
     /// Writes a file and remembers its previous content for `undo`.
     fn save(&self, path: &Path, name: &str, content: String) -> Result<(), String> {
+        // Checked again now that its folder exists, whatever that is called.
+        let folder = path.parent().and_then(|dir| dir.canonicalize().ok());
+        if folder.is_some_and(|dir| dir.components().any(|c| is_git(c.as_os_str()))) {
+            return Err(format!("{name}: .git is read-only"));
+        }
         let before = std::fs::read(path).ok();
         std::fs::write(path, &content).map_err(|e| format!("{name}: {e}"))?;
         let mut changed = self.changed.lock().unwrap();
@@ -179,6 +211,16 @@ impl Tools {
     /// Maps a model-supplied path into the project, rejecting escapes.
     fn resolve(&self, path: &str) -> Result<PathBuf, String> {
         let outside = || format!("path '{path}' is outside the project");
+        // Commands in the container report its paths.
+        let mut path = path;
+        if self.sandbox().is_some() {
+            let inner = path.strip_prefix(sandbox::ROOT);
+            path = match inner {
+                Some("") => ".",
+                Some(inner) => inner.strip_prefix('/').unwrap_or(path),
+                None => path,
+            };
+        }
         let path = Path::new(path);
         let rel = if path.is_absolute() {
             path.strip_prefix(&self.root).map_err(|_| outside())?
@@ -201,7 +243,37 @@ impl Tools {
                 _ => return Err(outside()),
             }
         }
+        if !self.is_inside(&out) {
+            return Err(outside());
+        }
         Ok(out)
+    }
+
+    /// Whether a path stays in the project when links are followed. A command
+    /// in the container can create links to anywhere.
+    fn is_inside(&self, path: &Path) -> bool {
+        let mut existing = path;
+        while existing.symlink_metadata().is_err() {
+            match existing.parent() {
+                Some(parent) => existing = parent,
+                None => return false,
+            }
+        }
+        match (existing.canonicalize(), self.root.canonicalize()) {
+            (Ok(path), Ok(root)) => path.starts_with(root),
+            _ => false,
+        }
+    }
+
+    /// Like `resolve`, for a file that is to be changed. Git runs programs
+    /// that are named in its folder, so nothing may be changed there.
+    fn writable(&self, name: &str) -> Result<PathBuf, String> {
+        let path = self.resolve(name)?;
+        let inner = path.strip_prefix(&self.root).unwrap_or(&path);
+        if inner.components().any(|c| is_git(c.as_os_str())) {
+            return Err(format!("{name}: .git is read-only"));
+        }
+        Ok(path)
     }
 
     fn read(&self, args: &Value) -> ToolResult {
@@ -242,7 +314,7 @@ impl Tools {
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
         }
-        let path = self.resolve(name)?;
+        let path = self.writable(name)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
         }
@@ -253,7 +325,7 @@ impl Tools {
     fn edit(&self, args: &Value) -> ToolResult {
         let name = text(args, "path")?;
         let (old, new) = (text(args, "old")?, text(args, "new")?);
-        let path = self.resolve(name)?;
+        let path = self.writable(name)?;
         if old.is_empty() {
             return Err("`old` is empty; use `write` to create or replace a whole file".into());
         }
@@ -338,7 +410,14 @@ impl Tools {
         let secs = number(args, "timeout")
             .unwrap_or(self.shell_timeout)
             .clamp(1, self.shell_timeout.max(600));
-        let mut cmd = shell_command(command);
+        let sandbox = self.sandbox();
+        let mut cmd = match &sandbox {
+            Some(sandbox) => sandbox.shell(command).await.map_err(|e| {
+                // Models tend to try a failed command again in other ways.
+                format!("no command can run until the user has fixed this: {e}")
+            })?,
+            None => shell_command(command),
+        };
         cmd.current_dir(&self.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -359,9 +438,13 @@ impl Tools {
         // Declared after `wait` to be dropped first, while the shell still
         // exists and its process group cannot belong to anyone else.
         let mut tree = tree;
+        let mut guard = Guard::new(sandbox.as_deref());
         let mut finished = tokio::time::timeout(Duration::from_secs(secs), &mut wait).await;
         let timed_out = finished.is_err();
-        if timed_out {
+        if !timed_out {
+            guard.release();
+        } else {
+            drop(guard);
             tree.kill();
             // Collect what the command printed before it was stopped.
             finished = tokio::time::timeout(Duration::from_secs(2), &mut wait).await;
@@ -410,6 +493,15 @@ async fn collect(pipe: Option<impl AsyncRead + Unpin>, keep: usize) -> Vec<u8> {
     }
     head.extend(tail);
     head
+}
+
+/// Whether a file or folder is Git's own. Windows ignores case, dots and
+/// spaces at the end and has further names behind a colon.
+fn is_git(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let name = name.split(':').next().unwrap_or("");
+    name.trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(".git")
 }
 
 /// The shell and its name for the model. Models write POSIX commands, so on
@@ -499,7 +591,7 @@ mod tests {
     use super::*;
 
     fn tools(name: &str) -> Tools {
-        Tools::new(temp_project(name), &Limits::default())
+        Tools::new(temp_project(name), &Limits::default(), None)
     }
 
     #[tokio::test]
@@ -592,6 +684,148 @@ mod tests {
             assert!(!out.contains("[lines"), "{path}: {out}");
         }
         assert!(t.resolve("a/../b").unwrap().ends_with("b"));
+    }
+
+    #[tokio::test]
+    async fn nothing_in_git_can_be_changed() {
+        let t = tools("git-folder");
+        std::fs::create_dir(t.root.join(".git")).unwrap();
+        std::fs::write(t.root.join(".git/config"), "a\n").unwrap();
+        let mut names = vec![
+            ".git/config",
+            ".git/hooks/x",
+            "sub/.git/config",
+            ".GIT/config",
+        ];
+        if cfg!(windows) {
+            names.extend([
+                ".git./config",
+                ".git /config",
+                ".git::$INDEX_ALLOCATION/x",
+                "GIT~1/config",
+            ]);
+        }
+        for name in names {
+            let out = t
+                .run("write", &Ok(json!({"path": name, "content": "b"})))
+                .await;
+            assert!(out.starts_with("error:"), "{name}: {out}");
+        }
+        let args = json!({"path": ".git/config", "old": "a", "new": "b"});
+        assert!(t.run("edit", &Ok(args)).await.contains("read-only"));
+        let args = json!({"path": ".gitignore", "content": "x"});
+        assert_eq!(t.run("write", &Ok(args)).await, "wrote .gitignore");
+        let config = std::fs::read_to_string(t.root.join(".git/config"));
+        assert_eq!(config.unwrap(), "a\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn links_cannot_lead_out_of_the_project() {
+        use std::os::unix::fs::symlink;
+        let (t, other) = (tools("links"), temp_project("links-other"));
+        std::fs::write(other.join("secret.txt"), "geheim\n").unwrap();
+        std::fs::write(t.root.join("a.txt"), "ok\n").unwrap();
+        symlink(&other, t.root.join("dir")).unwrap();
+        symlink(other.join("secret.txt"), t.root.join("file")).unwrap();
+        symlink(other.join("new.txt"), t.root.join("dangling")).unwrap();
+        symlink("a.txt", t.root.join("inner")).unwrap();
+        for name in ["dir/secret.txt", "file", "dangling", "dir/new.txt"] {
+            let read = t.run("read", &Ok(json!({ "path": name }))).await;
+            let args = json!({"path": name, "content": "x"});
+            let write = t.run("write", &Ok(args)).await;
+            assert!(
+                read.contains("outside") && write.contains("outside"),
+                "{name}"
+            );
+        }
+        for args in [
+            json!({"pattern": "geheim"}),
+            json!({"pattern": "geheim", "path": "dir"}),
+        ] {
+            assert!(!t.run("search", &Ok(args)).await.contains("secret.txt:1"));
+        }
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1);
+        assert_eq!(
+            t.run("read", &Ok(json!({"path": "inner"}))).await,
+            "1\tok\n"
+        );
+    }
+
+    /// Needs a container runtime, named in `AGENTO_TEST_RUNTIME`.
+    #[tokio::test]
+    #[ignore]
+    async fn commands_run_in_a_container() {
+        let root = temp_project("sandbox, \"real\"".trim_end_matches(if cfg!(windows) {
+            ", \"real\""
+        } else {
+            ""
+        }));
+        let config = match std::env::var("AGENTO_TEST_RUNTIME").as_deref() {
+            Ok("docker") => crate::config::Runtime::Docker,
+            _ => crate::config::Runtime::Podman,
+        };
+        let wanted = crate::config::Isolation {
+            runtime: Some(config),
+            image: std::env::var("AGENTO_TEST_IMAGE").ok(),
+            network: None,
+        };
+        let sandbox = Arc::new(Sandbox::find(&root, &wanted).unwrap().unwrap());
+        let t = Arc::new(Tools::new(
+            root.clone(),
+            &Limits::default(),
+            Some(sandbox.clone()),
+        ));
+        let shell = |line: &str| {
+            let (t, args) = (t.clone(), json!({"command": line, "timeout": 5}));
+            async move { t.run("shell", &Ok(args)).await }
+        };
+
+        std::fs::write(root.join("a.txt"), "ä\n").unwrap();
+        let out = shell("cat a.txt; pwd; echo \"$HOME\"; echo b > b.txt; exit 3").await;
+        assert_eq!(out, "exit code 3\nä\n/work\n/var/tmp/home\n");
+        // The file belongs to the user and not to root.
+        std::fs::write(root.join("b.txt"), "c\n").unwrap();
+        assert_eq!(
+            t.run("read", &Ok(json!({"path": "/work/b.txt"}))).await,
+            "1\tc\n"
+        );
+        std::fs::remove_file(root.join("b.txt")).unwrap();
+
+        for line in [
+            "echo x > .git/config",
+            "mkdir .git/hooks",
+            "echo x > /etc/x",
+            "rmdir .git",
+        ] {
+            let out = shell(line).await;
+            assert!(!out.starts_with("exit code 0"), "{line}: {out}");
+        }
+        let out = shell("cat /proc/net/route | wc -l; grep CapEff /proc/self/status").await;
+        assert!(
+            out.contains("\n1\n") && out.contains("0000000000000000"),
+            "{out}"
+        );
+
+        // Neither a timeout nor cancelling leaves anything behind.
+        let count =
+            "for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done | grep -c '^sleep'";
+        let out = shell("sleep 71 & echo started; sleep 72").await;
+        assert!(out.contains("timeout") && out.contains("started"), "{out}");
+        assert_eq!(shell(count).await, "exit code 1\n0\n");
+        let cancelled = shell("sleep 73 & sleep 74");
+        let _ = tokio::time::timeout(Duration::from_secs(2), cancelled).await;
+        assert_eq!(shell(count).await, "exit code 1\n0\n");
+        // What a finished command left running stays.
+        shell("sleep 75 > /dev/null 2>&1 &").await;
+        assert_eq!(shell(count).await, "exit code 0\n1\n");
+
+        shell("echo kept > ~/kept; echo lost > /tmp/lost").await;
+        sandbox.close().await;
+        assert!(!root.join(".git").exists());
+        let out = shell("cat ~/kept; ls /tmp").await;
+        assert_eq!(out, "exit code 0\nkept\n");
+        sandbox.close().await;
     }
 
     #[tokio::test]

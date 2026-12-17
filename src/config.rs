@@ -9,6 +9,43 @@ pub struct Config {
     #[serde(default, rename = "endpoint")]
     pub endpoints: Vec<Endpoint>,
     pub limits: Option<Limits>,
+    #[serde(default)]
+    pub sandbox: Isolation,
+}
+
+/// How shell commands are kept apart from the rest of the computer.
+#[derive(Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Isolation {
+    /// Missing: take what is installed.
+    pub runtime: Option<Runtime>,
+    /// Missing: choose one that fits the project.
+    pub image: Option<String>,
+    /// Whether commands may use the network. Missing: no.
+    pub network: Option<bool>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Runtime {
+    Podman,
+    Docker,
+    /// Run commands directly, with the rights of the user.
+    None,
+}
+
+impl Isolation {
+    /// Adds what a project wants to what the user allows. A project cannot
+    /// loosen the protection: it would protect from nothing but itself.
+    pub fn join(self, project: Isolation) -> std::result::Result<Isolation, &'static str> {
+        if project.runtime.is_some() || project.network.is_some() {
+            return Err("Ein Projekt darf unter [sandbox] nur `image` festlegen.");
+        }
+        Ok(Isolation {
+            image: project.image.or(self.image),
+            ..self
+        })
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -175,6 +212,32 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_cannot_loosen_the_sandbox() {
+        let parse = |text: &str| toml::from_str::<Config>(text).unwrap().sandbox;
+        let user = parse("[sandbox]\nruntime = \"docker\"\nnetwork = true\nimage = \"a\"");
+        let joined = user
+            .clone()
+            .join(parse("[sandbox]\nimage = \"b\""))
+            .unwrap();
+        assert_eq!(joined.runtime, Some(Runtime::Docker));
+        assert_eq!(
+            (joined.image.as_deref(), joined.network),
+            (Some("b"), Some(true))
+        );
+        assert_eq!(
+            user.clone().join(parse("")).unwrap().image.as_deref(),
+            Some("a")
+        );
+        for text in ["runtime = \"none\"", "network = true"] {
+            assert!(user
+                .clone()
+                .join(parse(&format!("[sandbox]\n{text}")))
+                .is_err());
+        }
+        assert!(toml::from_str::<Config>("[sandbox]\nnetwrok = false").is_err());
+    }
 
     #[test]
     fn start_commands_are_added_but_never_replaced() {
