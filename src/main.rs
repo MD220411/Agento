@@ -45,7 +45,7 @@ struct TaskArgs {
     /// Model name [default: the first one the server reports]
     #[arg(long)]
     model: Option<String>,
-    /// Context window in tokens
+    /// Context window per slot in tokens [default: as reported by the server]
     #[arg(long)]
     context: Option<usize>,
     /// How tool calls are exchanged with the model
@@ -95,7 +95,7 @@ async fn task(args: TaskArgs) -> Result<()> {
     }
 
     let model = model::Model::connect(endpoint).await?;
-    eprintln!("model: {}", model.name());
+    eprintln!("model: {}, context {}", model.name(), model.context());
     let tools = Arc::new(tools::Tools::new(root, &config.limits));
     let (result, stats) = worker::run(&model, tools, &args.task, &config.limits).await;
     eprintln!(

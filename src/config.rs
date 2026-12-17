@@ -19,8 +19,8 @@ pub struct Endpoint {
     pub model: String,
     #[serde(default = "default_slots")]
     pub slots: usize,
-    /// Context window in tokens.
-    #[serde(default = "default_context")]
+    /// Context window per slot in tokens. 0: ask the server.
+    #[serde(default)]
     pub context: usize,
     #[serde(default)]
     pub tools: ToolMode,
@@ -34,7 +34,7 @@ impl Endpoint {
             url,
             model: String::new(),
             slots: default_slots(),
-            context: default_context(),
+            context: 0,
             tools: ToolMode::default(),
             api_key: String::new(),
         }
@@ -43,10 +43,6 @@ impl Endpoint {
 
 fn default_slots() -> usize {
     1
-}
-
-fn default_context() -> usize {
-    16384
 }
 
 /// How tool calls travel: `native` uses the server's structured `tool_calls`,

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::fmt::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -43,8 +44,17 @@ pub fn definitions() -> Value {
             &["path"],
         ),
         tool(
+            "write",
+            "Create a file or replace its whole content.",
+            json!({
+                "path": string("File path relative to the project root"),
+                "content": string("Complete file content"),
+            }),
+            &["path", "content"],
+        ),
+        tool(
             "edit",
-            "Replace text in a file. `old` must match exactly once. With empty `old` the file is created or overwritten with `new`.",
+            "Replace text in an existing file. `old` must match exactly once.",
             json!({
                 "path": string("File path relative to the project root"),
                 "old": string("Exact text to replace"),
@@ -64,7 +74,10 @@ pub fn definitions() -> Value {
         ),
         tool(
             "shell",
-            "Run a shell command in the project root. Returns exit code and output.",
+            &format!(
+                "Run a command with {} in the project root. Returns exit code and output.",
+                shell().1
+            ),
             json!({
                 "command": string("Command line"),
                 "timeout": integer("Seconds before the command is stopped"),
@@ -94,11 +107,12 @@ impl Tools {
         let result = match (name, args) {
             (_, Err(e)) => Err(e.clone()),
             ("read", Ok(a)) => self.read(a),
+            ("write", Ok(a)) => self.write(a),
             ("edit", Ok(a)) => self.edit(a),
             ("search", Ok(a)) => self.search(a),
             ("shell", Ok(a)) => self.shell(a).await,
             (other, Ok(_)) => Err(format!(
-                "unknown tool '{other}'; available: read, edit, search, shell, done"
+                "unknown tool '{other}'; available: read, write, edit, search, shell, done"
             )),
         };
         match result {
@@ -159,16 +173,27 @@ impl Tools {
         Ok(out)
     }
 
+    fn write(&self, args: &Value) -> ToolResult {
+        let name = text(args, "path")?;
+        let mut content = text(args, "content")?.to_string();
+        // Call markup swallows the final newline of a file.
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        let path = self.resolve(name)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
+        }
+        std::fs::write(&path, content).map_err(|e| format!("{name}: {e}"))?;
+        Ok(format!("wrote {name}"))
+    }
+
     fn edit(&self, args: &Value) -> ToolResult {
         let name = text(args, "path")?;
         let (old, new) = (text(args, "old")?, text(args, "new")?);
         let path = self.resolve(name)?;
         if old.is_empty() {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
-            }
-            std::fs::write(&path, new).map_err(|e| format!("{name}: {e}"))?;
-            return Ok(format!("wrote {name}"));
+            return Err("`old` is empty; use `write` to create or replace a whole file".into());
         }
         let content = std::fs::read_to_string(&path).map_err(|e| format!("{name}: {e}"))?;
         // Models write LF; match against LF and restore CRLF afterwards.
@@ -199,7 +224,7 @@ impl Tools {
     fn search(&self, args: &Value) -> ToolResult {
         let re = Regex::new(text(args, "pattern")?).map_err(|e| format!("invalid regex: {e}"))?;
         let dir = self.resolve(args["path"].as_str().unwrap_or("."))?;
-        let names = args["names"].as_bool().unwrap_or(false);
+        let names = matches!(&args["names"], Value::Bool(true)) || args["names"] == "true";
         let mut out = String::new();
         let mut hits = 0;
         let walk = WalkBuilder::new(&dir)
@@ -294,19 +319,44 @@ impl Tools {
     }
 }
 
-#[cfg(windows)]
-fn shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("cmd");
-    // /S with outer quotes makes cmd take the command line verbatim.
-    cmd.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
-    cmd
+/// The shell and its name for the model. Models write POSIX commands, so on
+/// Windows the Bash that ships with Git is preferred over cmd.
+fn shell() -> &'static (PathBuf, &'static str) {
+    static SHELL: OnceLock<(PathBuf, &str)> = OnceLock::new();
+    SHELL.get_or_init(|| {
+        if !cfg!(windows) {
+            ("sh".into(), "sh")
+        } else if let Some(bash) = git_bash() {
+            (bash, "bash (Git for Windows)")
+        } else {
+            ("cmd".into(), "Windows cmd.exe, not a POSIX shell,")
+        }
+    })
 }
 
-#[cfg(not(windows))]
+fn git_bash() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.join("git.exe").is_file())
+        .find_map(|dir| {
+            dir.ancestors()
+                .map(|d| d.join("bin").join("bash.exe"))
+                .find(|bash| bash.is_file())
+        })
+}
+
 fn shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("sh");
+    let program = &shell().0;
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    if program.as_os_str() == "cmd" {
+        // /S with outer quotes makes cmd take the command line verbatim.
+        cmd.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
+        return cmd;
+    }
     // Own process group, so a timeout can stop everything it started.
-    cmd.arg("-c").arg(command).process_group(0);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.arg("-c").arg(command);
     cmd
 }
 
@@ -416,16 +466,22 @@ mod tests {
             "x = 2\r\ny = 1\r\n"
         );
 
-        let created = t
-            .run(
-                "edit",
-                &Ok(json!({"path": "sub/b.txt", "old": "", "new": "hi"})),
-            )
+        let empty = t
+            .run("edit", &Ok(json!({"path": "a.txt", "old": "", "new": "x"})))
             .await;
-        assert_eq!(created, "wrote sub/b.txt");
+        assert!(empty.contains("use `write`"), "{empty}");
+    }
+
+    #[tokio::test]
+    async fn write_creates_directories_and_ends_with_a_newline() {
+        let t = tools("write");
+        let out = t
+            .run("write", &Ok(json!({"path": "sub/b.txt", "content": "hi"})))
+            .await;
+        assert_eq!(out, "wrote sub/b.txt");
         assert_eq!(
             std::fs::read_to_string(t.root.join("sub/b.txt")).unwrap(),
-            "hi"
+            "hi\n"
         );
     }
 
@@ -469,7 +525,7 @@ mod tests {
         );
         assert!(t.root.join("out.txt").exists());
 
-        let sleep = if cfg!(windows) {
+        let sleep = if shell().1.contains("cmd") {
             "echo started&& ping -n 6 127.0.0.1"
         } else {
             "echo started; sleep 5"

@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    # Builds the programs for a trial without publishing them.
+    branches: ["test/**"]
 
 permissions:
   contents: read
@@ -25,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -42,6 +45,7 @@ jobs:
 
   publish:
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write

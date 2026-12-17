@@ -256,6 +256,7 @@ mod tests {
         let (url, seen) = mock(replies).await;
         let mut ep = Endpoint::new(url);
         ep.model = "test".into();
+        ep.context = 16384;
         ep.tools = mode;
         let model = Model::connect(ep).await.unwrap();
         let limits = Limits::default();
@@ -329,8 +330,8 @@ mod tests {
                 // Arguments as a JSON string, as the OpenAI format specifies.
                 call(
                     "a1",
-                    "edit",
-                    json!("{\"path\":\"new.txt\",\"old\":\"\",\"new\":\"hi\"}"),
+                    "write",
+                    json!("{\"path\":\"new.txt\",\"content\":\"hi\"}"),
                 ),
                 call("a2", "done", json!({ "summary": "created" })),
             ],
@@ -339,7 +340,7 @@ mod tests {
         assert_eq!(run.result.unwrap(), "created");
         assert_eq!(
             std::fs::read_to_string(run.root.join("new.txt")).unwrap(),
-            "hi"
+            "hi\n"
         );
         assert!(run.requests[0].contains("\"tools\""));
         assert!(run.requests[1].contains("\"tool_call_id\":\"a1\""));
@@ -352,6 +353,7 @@ mod tests {
         let (url, _) = mock(vec![text_call("search", json!({ "pattern": "x" })); 2]).await;
         let mut ep = Endpoint::new(url);
         ep.model = "test".into();
+        ep.context = 16384;
         let model = Model::connect(ep).await.unwrap();
         let limits = Limits {
             steps: 2,
