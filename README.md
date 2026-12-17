@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="Agento – KI-Agent im Terminal für lokale Modelle" width="100%">
+<img src="assets/logo.png" alt="Agento" width="420">
 
 <br>
 
