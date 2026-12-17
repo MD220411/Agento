@@ -1,19 +1,94 @@
-# Agento
+<div align="center">
 
-[![CI](https://github.com/MD220411/Agento/actions/workflows/ci.yml/badge.svg)](https://github.com/MD220411/Agento/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/MD220411/Agento)](https://github.com/MD220411/Agento/releases/latest)
+<img src="assets/banner.svg" alt="Agento – KI-Agent im Terminal für lokale Modelle" width="100%">
 
-**Ein KI-Agent im Terminal, der mit lokalen Modellen Software entwickelt.** Du beschreibst eine Aufgabe, Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis. Das Modell läuft auf deinem Rechner.
+<br>
 
-- **Lokal:** arbeitet mit llama.cpp oder jedem Server mit OpenAI-kompatibler Schnittstelle.
-- **Ohne Einrichtung:** findet `llama-server` und GGUF-Modelle, startet den Server selbst und beendet ihn wieder.
-- **Übersichtlich:** Oberfläche im Terminal mit Verlauf, Git-Diffs der Änderungen und Warteschlange für weitere Aufgaben.
-- **Abgeschirmt:** Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur das Projekt sieht und kein Netzwerk hat.
-- **Rücknehmbar:** `/undo` nimmt die Dateiänderungen der letzten Aufgabe zurück.
-- **Ein Programm:** eine einzelne Datei für Linux und Windows, die sich selbst aktualisiert.
-- **Skriptfähig:** `agento task "…"` bearbeitet eine Aufgabe ohne Oberfläche.
+[![CI](https://img.shields.io/github/actions/workflow/status/MD220411/Agento/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=05070c)](https://github.com/MD220411/Agento/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MD220411/Agento?style=for-the-badge&color=00afff&labelColor=05070c)](https://github.com/MD220411/Agento/releases/latest)
+![Rust](https://img.shields.io/badge/Rust-ff8700?style=for-the-badge&logo=rust&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux-00ff00?style=for-the-badge&logo=linux&logoColor=black)
+![Windows](https://img.shields.io/badge/Windows-00ffff?style=for-the-badge&logoColor=black)
 
-**Inhalt:** [Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
+**Du beschreibst eine Aufgabe. Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis.**<br>
+Das Modell läuft auf deinem Rechner.
+
+[Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
+
+</div>
+
+<br>
+
+<div align="center">
+<img src="assets/terminal.svg" alt="Die Oberfläche von Agento mit einer fertigen, einer laufenden und einer wartenden Aufgabe" width="860">
+<br>
+<sub>Darstellung der Oberfläche</sub>
+</div>
+
+<br>
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**🏠 Lokal**
+
+Arbeitet mit llama.cpp oder jedem Server mit OpenAI-kompatibler Schnittstelle.
+
+</td>
+<td width="33%" valign="top">
+
+**⚡ Ohne Einrichtung**
+
+Findet `llama-server` und GGUF-Modelle, startet den Server selbst und beendet ihn wieder.
+
+</td>
+<td width="33%" valign="top">
+
+**🖥️ Übersichtlich**
+
+Oberfläche im Terminal mit Verlauf, Git-Diffs der Änderungen und Warteschlange für weitere Aufgaben.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🛡️ Abgeschirmt**
+
+Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur das Projekt sieht und kein Netzwerk hat.
+
+</td>
+<td valign="top">
+
+**↩️ Rücknehmbar**
+
+`/undo` nimmt die Dateiänderungen der letzten Aufgabe zurück.
+
+</td>
+<td valign="top">
+
+**📦 Ein Programm**
+
+Eine einzelne Datei für Linux und Windows, die sich selbst aktualisiert. Für Skripte: `agento task "…"`.
+
+</td>
+</tr>
+</table>
+
+## So arbeitet Agento
+
+```mermaid
+flowchart LR
+    A([Deine Aufgabe]) --> B{{Agento}}
+    B <--> M[(Lokales Modell)]
+    B --> R[lesen · suchen]
+    B --> W[schreiben · ändern]
+    B --> S[Befehle im Container]
+    R --> E([Ergebnis und Diff])
+    W --> E
+    S --> E
+```
 
 Stand: Ein einzelner Agent bearbeitet Aufgaben nacheinander, seine Befehle laufen in einem Container. Parallele Agenten und Planung folgen; der Gesamtplan steht in [PLAN.md](PLAN.md).
 
