@@ -50,8 +50,8 @@ fn default_slots() -> usize {
 #[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolMode {
-    Native,
     #[default]
+    Native,
     Text,
 }
 

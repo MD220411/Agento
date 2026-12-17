@@ -51,6 +51,9 @@ struct TaskArgs {
     /// How tool calls are exchanged with the model
     #[arg(long, value_enum)]
     tools: Option<ToolMode>,
+    /// Model turns per task (replaces `limits.steps` from the config)
+    #[arg(long)]
+    steps: Option<usize>,
 }
 
 #[tokio::main]
@@ -74,7 +77,10 @@ async fn task(args: TaskArgs) -> Result<()> {
     }
     let root = std::path::absolute(&args.dir)?;
     let path = args.config.unwrap_or_else(|| root.join("agento.toml"));
-    let config = config::load(&path)?;
+    let mut config = config::load(&path)?;
+    if let Some(steps) = args.steps {
+        config.limits.steps = steps;
+    }
 
     let mut endpoint = match args.url {
         Some(url) => Endpoint::new(url),

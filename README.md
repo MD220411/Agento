@@ -36,8 +36,9 @@ Dauerhaft in `agento.toml` im Projektverzeichnis:
 ```toml
 [[endpoint]]
 url = "http://localhost:8080/v1"
-context = 32768         # Kontext je Slot in Tokens, Standard 16384
-tools = "text"          # oder "native", wenn der Server tool_calls liefert
+# model = "qwen4"       # Standard: das erste Modell, das der Server meldet
+# context = 32768       # Kontext je Slot in Tokens, Standard: Angabe des Servers
+# tools = "text"        # nur nötig, wenn der Server keine Tool-Aufrufe unterstützt
 
 [limits]                # optional, hier die Standardwerte
 steps = 40
@@ -45,8 +46,9 @@ shell_timeout = 120
 output_chars = 8000
 ```
 
-- `text` funktioniert mit jedem Server. `native` braucht bei llama.cpp den Start mit `--jinja`.
-- `context` muss zum Server passen: Bei llama.cpp teilt sich der Wert von `-c` in der Regel auf die Slots (`-np`) auf.
+- Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange.
+- `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento task "..." --steps 5`.
+- Unter Windows führt Agento Befehle mit der Bash aus Git for Windows aus, falls Git installiert ist, sonst mit `cmd`.
 
 ## Entwicklung
 

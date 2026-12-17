@@ -75,7 +75,7 @@ pub fn definitions() -> Value {
         tool(
             "shell",
             &format!(
-                "Run a command with {} in the project root. Returns exit code and output.",
+                "Run a command with {}. It starts in the project root, no cd needed. Returns exit code and output.",
                 shell().1
             ),
             json!({

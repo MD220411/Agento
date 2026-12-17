@@ -41,8 +41,8 @@ Lokale Modelle sind der wichtigste Einflussfaktor auf die Architektur.
 - **Prefix-Caching nutzen.** System-Prompt und Tool-Beschreibungen bleiben pro Rolle bytegleich und stehen am Anfang, damit der Server seinen Cache wiederverwenden kann.
 - **Mehrere Endpunkte.** Mehrere Server mit unterschiedlichen Modellen auf verschiedenen GPUs oder Rechnern arbeiten als ein gemeinsamer Verbund. Welches Modell welche Rolle übernimmt, ermittelt Agento selbst (Abschnitt 4.10).
 - **VRAM ist die knappe Ressource.** Auf einer einzelnen GPU teilen sich alle Slots den Speicher für ihren Kontext. Mehr Slots bedeuten also weniger Kontext je Slot oder ein kleineres Modell. Das sinnvolle Verhältnis wird gemessen.
-- **Serverunterschiede liegen in der Konfiguration.** Server unterscheiden sich darin, ob sie Tool-Aufrufe strukturiert zurückgeben oder als Text im Antwortinhalt. Pro Endpunkt gilt deshalb ein Tool-Modus, den `agento probe` ermittelt: `native` (Server liefert `tool_calls`) oder `text` (Agento parst die Aufrufe selbst aus der Antwort). Der Textmodus funktioniert mit jedem Server.
-- **Qwen 4 als Referenzmodell.** Prompts, Tool-Format und Aufgabengröße werden in Phase 1 auf dem Testrechner an Qwen 4 erprobt und eingestellt. Welches Tool-Format das Modell am zuverlässigsten erzeugt, ist ein Messergebnis aus Phase 1, keine Annahme.
+- **Serverunterschiede liegen in der Konfiguration.** Server unterscheiden sich darin, ob sie Tool-Aufrufe strukturiert zurückgeben oder als Text im Antwortinhalt. Pro Endpunkt gilt deshalb ein Tool-Modus, den `agento probe` ermittelt: `native` (Server liefert `tool_calls`) oder `text` (Agento parst die Aufrufe selbst aus der Antwort). Der Textmodus funktioniert mit jedem Server. Standard ist `native`: Im Test mit Qwen 4 (2026-12-17) löste er dieselben Aufgaben zwei- bis dreimal schneller.
+- **Qwen 4 als Referenzmodell.** Prompts, Tool-Format und Aufgabengröße werden in Phase 1 auf dem Testrechner an Qwen 4 erprobt und eingestellt. Ergebnis der ersten Messung: Qwen 4 ist auf `<function=…><parameter=…>` trainiert. JSON-Vorgaben vermischt es mit diesem Format, deshalb nutzt auch der Textmodus dieses Format.
 
 ## 4. Architektur
 
@@ -92,7 +92,8 @@ Ein Worker ist ein Loop: Kontext zusammenstellen, Modell anfragen, Tool ausführ
 Der Tool-Satz bleibt bewusst minimal, weil jede Tool-Beschreibung in jeder Anfrage Kontext kostet:
 
 - `read` – Datei oder Ausschnitt lesen
-- `edit` – Suchen/Ersetzen oder Datei neu schreiben
+- `write` – Datei anlegen oder ganz ersetzen. Eigenes Tool, weil ein leerer Suchtext im Tool-Format von Qwen 4 beim Parsen verloren geht
+- `edit` – Suchen/Ersetzen in einer bestehenden Datei
 - `search` – Inhalts- und Dateinamensuche
 - `shell` – Befehl im Worktree ausführen, mit Zeitlimit und gekürzter Ausgabe
 - `done` – Aufgabe mit Kurzbericht abschließen

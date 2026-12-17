@@ -97,7 +97,12 @@ impl Model {
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
-            return Err(format!("model server returned {status}: {text}").into());
+            let hint = if self.ep.tools == ToolMode::Native && text.contains("tools") {
+                "\nThe server may lack tool support; try `--tools text`."
+            } else {
+                ""
+            };
+            return Err(format!("model server returned {status}: {text}{hint}").into());
         }
         let v: Value = serde_json::from_str(&text)?;
         let msg = &v["choices"][0]["message"];
