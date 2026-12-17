@@ -1,0 +1,437 @@
+use crate::config::Limits;
+use ignore::WalkBuilder;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::fmt::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+
+const MAX_MATCHES: usize = 50;
+const MAX_SEARCH_FILE: u64 = 1_000_000;
+
+type ToolResult = Result<String, String>;
+
+/// The tools an agent can call, bound to one project directory.
+pub struct Tools {
+    root: PathBuf,
+    shell_timeout: u64,
+    max_out: usize,
+}
+
+/// Tool list in OpenAI format. Kept short: it is part of every request.
+pub fn definitions() -> Value {
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({ "type": "function", "function": {
+            "name": name,
+            "description": description,
+            "parameters": { "type": "object", "properties": properties, "required": required },
+        }})
+    };
+    let string = |d: &str| json!({ "type": "string", "description": d });
+    let integer = |d: &str| json!({ "type": "integer", "description": d });
+    json!([
+        tool(
+            "read",
+            "Read a text file with line numbers.",
+            json!({
+                "path": string("File path relative to the project root"),
+                "start": integer("First line, default 1"),
+                "limit": integer("Number of lines, default 200"),
+            }),
+            &["path"],
+        ),
+        tool(
+            "edit",
+            "Replace text in a file. `old` must match exactly once. With empty `old` the file is created or overwritten with `new`.",
+            json!({
+                "path": string("File path relative to the project root"),
+                "old": string("Exact text to replace"),
+                "new": string("Replacement text"),
+            }),
+            &["path", "old", "new"],
+        ),
+        tool(
+            "search",
+            "Search file contents by regex. Returns path:line: text. Honors .gitignore.",
+            json!({
+                "pattern": string("Regular expression"),
+                "path": string("Directory or file to search, default project root"),
+                "names": { "type": "boolean", "description": "Match file paths instead of contents" },
+            }),
+            &["pattern"],
+        ),
+        tool(
+            "shell",
+            "Run a shell command in the project root. Returns exit code and output.",
+            json!({
+                "command": string("Command line"),
+                "timeout": integer("Seconds before the command is stopped"),
+            }),
+            &["command"],
+        ),
+        tool(
+            "done",
+            "Finish the task.",
+            json!({ "summary": string("What you changed and how you verified it") }),
+            &["summary"],
+        ),
+    ])
+}
+
+impl Tools {
+    pub fn new(root: PathBuf, limits: &Limits) -> Self {
+        Tools {
+            root,
+            shell_timeout: limits.shell_timeout,
+            max_out: limits.output_chars,
+        }
+    }
+
+    /// Never fails: errors come back as text so the model can correct itself.
+    pub async fn run(&self, name: &str, args: &Result<Value, String>) -> String {
+        let result = match (name, args) {
+            (_, Err(e)) => Err(e.clone()),
+            ("read", Ok(a)) => self.read(a),
+            ("edit", Ok(a)) => self.edit(a),
+            ("search", Ok(a)) => self.search(a),
+            ("shell", Ok(a)) => self.shell(a).await,
+            (other, Ok(_)) => Err(format!(
+                "unknown tool '{other}'; available: read, edit, search, shell, done"
+            )),
+        };
+        match result {
+            Ok(out) => truncate(&out, self.max_out),
+            Err(e) => format!("error: {e}"),
+        }
+    }
+
+    /// Maps a model-supplied path into the project, rejecting escapes.
+    fn resolve(&self, path: &str) -> Result<PathBuf, String> {
+        let outside = || format!("path '{path}' is outside the project");
+        let path = Path::new(path);
+        let rel = if path.is_absolute() {
+            path.strip_prefix(&self.root).map_err(|_| outside())?
+        } else {
+            path
+        };
+        let mut out = self.root.clone();
+        let mut depth = 0;
+        for part in rel.components() {
+            match part {
+                Component::Normal(p) => {
+                    out.push(p);
+                    depth += 1;
+                }
+                Component::CurDir => {}
+                Component::ParentDir if depth > 0 => {
+                    out.pop();
+                    depth -= 1;
+                }
+                _ => return Err(outside()),
+            }
+        }
+        Ok(out)
+    }
+
+    fn read(&self, args: &Value) -> ToolResult {
+        let name = text(args, "path")?;
+        let content =
+            std::fs::read_to_string(self.resolve(name)?).map_err(|e| format!("{name}: {e}"))?;
+        let start = number(args, "start").unwrap_or(1).max(1) as usize;
+        let limit = number(args, "limit").unwrap_or(200).max(1) as usize;
+        let total = content.lines().count();
+        let mut out = String::new();
+        for (i, line) in content.lines().enumerate().skip(start - 1).take(limit) {
+            let _ = writeln!(out, "{}\t{line}", i + 1);
+        }
+        let end = (start - 1 + limit).min(total);
+        if end < total {
+            let _ = writeln!(
+                out,
+                "[lines {start}-{end} of {total}; pass start={} to continue]",
+                end + 1
+            );
+        } else if out.is_empty() {
+            let _ = writeln!(out, "[no lines from {start}; the file has {total} lines]");
+        }
+        Ok(out)
+    }
+
+    fn edit(&self, args: &Value) -> ToolResult {
+        let name = text(args, "path")?;
+        let (old, new) = (text(args, "old")?, text(args, "new")?);
+        let path = self.resolve(name)?;
+        if old.is_empty() {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
+            }
+            std::fs::write(&path, new).map_err(|e| format!("{name}: {e}"))?;
+            return Ok(format!("wrote {name}"));
+        }
+        let content = std::fs::read_to_string(&path).map_err(|e| format!("{name}: {e}"))?;
+        // Models write LF; match against LF and restore CRLF afterwards.
+        let crlf = content.contains("\r\n");
+        let (old, new) = (old.replace("\r\n", "\n"), new.replace("\r\n", "\n"));
+        let content = content.replace("\r\n", "\n");
+        match content.matches(&old).count() {
+            0 => return Err(format!("`old` not found in {name}; read the file and copy the text exactly")),
+            1 => {}
+            n => return Err(format!("`old` matches {n} times in {name}; add surrounding lines to make it unique")),
+        }
+        let mut updated = content.replacen(&old, &new, 1);
+        if crlf {
+            updated = updated.replace('\n', "\r\n");
+        }
+        std::fs::write(&path, updated).map_err(|e| format!("{name}: {e}"))?;
+        Ok(format!("edited {name}"))
+    }
+
+    fn search(&self, args: &Value) -> ToolResult {
+        let re = Regex::new(text(args, "pattern")?).map_err(|e| format!("invalid regex: {e}"))?;
+        let dir = self.resolve(args["path"].as_str().unwrap_or("."))?;
+        let names = args["names"].as_bool().unwrap_or(false);
+        let mut out = String::new();
+        let mut hits = 0;
+        let walk = WalkBuilder::new(&dir)
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .build();
+        for entry in walk.flatten() {
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(&self.root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if names {
+                if re.is_match(&rel) {
+                    let _ = writeln!(out, "{rel}");
+                    hits += 1;
+                }
+            } else {
+                if !entry.metadata().is_ok_and(|m| m.len() <= MAX_SEARCH_FILE) {
+                    continue;
+                }
+                // Unreadable or binary files are skipped.
+                let Ok(content) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                for (i, line) in content.lines().enumerate() {
+                    if re.is_match(line) {
+                        let line: String = line.trim().chars().take(200).collect();
+                        let _ = writeln!(out, "{rel}:{}: {line}", i + 1);
+                        hits += 1;
+                        if hits >= MAX_MATCHES {
+                            break;
+                        }
+                    }
+                }
+            }
+            if hits >= MAX_MATCHES {
+                let _ = writeln!(out, "[more matches omitted; narrow the pattern or path]");
+                break;
+            }
+        }
+        if hits == 0 {
+            out.push_str("no matches\n");
+        }
+        Ok(out)
+    }
+
+    async fn shell(&self, args: &Value) -> ToolResult {
+        let command = text(args, "command")?;
+        let secs = number(args, "timeout")
+            .unwrap_or(self.shell_timeout)
+            .clamp(1, self.shell_timeout.max(600));
+        let mut cmd = shell_command(command);
+        cmd.current_dir(&self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().map_err(|e| format!("cannot start shell: {e}"))?;
+        let pid = child.id();
+        let wait = child.wait_with_output();
+        tokio::pin!(wait);
+        let output = match tokio::time::timeout(Duration::from_secs(secs), &mut wait).await {
+            Ok(result) => result.map_err(|e| format!("shell failed: {e}"))?,
+            Err(_) => {
+                if let Some(pid) = pid {
+                    kill_tree(pid).await;
+                }
+                return Err(format!("command stopped after the {secs}s timeout"));
+            }
+        };
+        Ok(format!(
+            "exit code {}\n{}{}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn shell_command(command: &str) -> Command {
+    let mut cmd = Command::new("cmd");
+    // /S with outer quotes makes cmd take the command line verbatim.
+    cmd.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
+    cmd
+}
+
+#[cfg(not(windows))]
+fn shell_command(command: &str) -> Command {
+    let mut cmd = Command::new("sh");
+    // Own process group, so a timeout can stop everything it started.
+    cmd.arg("-c").arg(command).process_group(0);
+    cmd
+}
+
+/// Stops a timed-out shell including the processes it started.
+async fn kill_tree(pid: u32) {
+    let mut cmd = if cfg!(windows) {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/T", "/F", "/PID", &pid.to_string()]);
+        cmd
+    } else {
+        let mut cmd = Command::new("kill");
+        cmd.args(["-KILL", "--", &format!("-{pid}")]);
+        cmd
+    };
+    let _ = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args[key]
+        .as_str()
+        .ok_or_else(|| format!("missing string argument '{key}'"))
+}
+
+/// Models sometimes send numbers as strings.
+fn number(args: &Value, key: &str) -> Option<u64> {
+    let v = &args[key];
+    v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+/// Keeps the start and end of long output, where errors usually are.
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut head = max / 2;
+    while !s.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = s.len() - max / 2;
+    while !s.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}\n[... {} characters omitted ...]\n{}",
+        &s[..head],
+        tail - head,
+        &s[tail..]
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn temp_project(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("agento-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tools(name: &str) -> Tools {
+        Tools::new(temp_project(name), &Limits::default())
+    }
+
+    #[tokio::test]
+    async fn read_pages_through_a_file() {
+        let t = tools("read");
+        std::fs::write(t.root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let out = t.run("read", &Ok(json!({"path": "a.txt", "start": "2", "limit": 1}))).await;
+        assert_eq!(out, "2\ttwo\n[lines 2-2 of 3; pass start=3 to continue]\n");
+    }
+
+    #[tokio::test]
+    async fn edit_requires_a_unique_match_and_keeps_crlf() {
+        let t = tools("edit");
+        let file = t.root.join("a.txt");
+        std::fs::write(&file, "x = 1\r\ny = 1\r\n").unwrap();
+
+        let twice = t.run("edit", &Ok(json!({"path": "a.txt", "old": "= 1", "new": "= 2"}))).await;
+        assert!(twice.starts_with("error: `old` matches 2 times"), "{twice}");
+
+        let ok = t.run("edit", &Ok(json!({"path": "a.txt", "old": "x = 1\ny", "new": "x = 2\ny"}))).await;
+        assert_eq!(ok, "edited a.txt");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x = 2\r\ny = 1\r\n");
+
+        let created = t.run("edit", &Ok(json!({"path": "sub/b.txt", "old": "", "new": "hi"}))).await;
+        assert_eq!(created, "wrote sub/b.txt");
+        assert_eq!(std::fs::read_to_string(t.root.join("sub/b.txt")).unwrap(), "hi");
+    }
+
+    #[tokio::test]
+    async fn paths_cannot_leave_the_project() {
+        let t = tools("escape");
+        for path in ["../x", "a/../../x", "/etc/passwd", "C:\\Windows\\win.ini"] {
+            let out = t.run("read", &Ok(json!({ "path": path }))).await;
+            assert!(out.starts_with("error:"), "{path}: {out}");
+            assert!(!out.contains("[lines"), "{path}: {out}");
+        }
+        assert!(t.resolve("a/../b").unwrap().ends_with("b"));
+    }
+
+    #[tokio::test]
+    async fn search_finds_contents_and_names() {
+        let t = tools("search");
+        std::fs::create_dir_all(t.root.join("src")).unwrap();
+        std::fs::write(t.root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(t.root.join("notes.md"), "nothing\n").unwrap();
+        let out = t.run("search", &Ok(json!({"pattern": "fn \\w+"}))).await;
+        assert_eq!(out, "src/main.rs:1: fn main() {}\n");
+        let out = t.run("search", &Ok(json!({"pattern": "\\.md$", "names": true}))).await;
+        assert_eq!(out, "notes.md\n");
+    }
+
+    #[tokio::test]
+    async fn shell_runs_in_the_project_and_times_out() {
+        let t = tools("shell");
+        let out = t.run("shell", &Ok(json!({"command": "echo \"a b\" > out.txt && echo ok"}))).await;
+        assert!(out.starts_with("exit code 0\n") && out.contains("ok"), "{out}");
+        assert!(t.root.join("out.txt").exists());
+
+        let sleep = if cfg!(windows) { "ping -n 6 127.0.0.1" } else { "sleep 5" };
+        let out = t.run("shell", &Ok(json!({"command": sleep, "timeout": 1}))).await;
+        assert!(out.contains("timeout"), "{out}");
+    }
+
+    #[test]
+    fn truncate_keeps_both_ends() {
+        let out = truncate(&"ä".repeat(100), 20);
+        assert!(out.starts_with("äääää\n[... "), "{out}");
+        assert!(out.ends_with("\näääää"), "{out}");
+        assert_eq!(truncate("short", 20), "short");
+    }
+
+    #[tokio::test]
+    async fn bad_calls_come_back_as_text() {
+        let t = tools("bad");
+        assert!(t.run("fly", &Ok(json!({}))).await.contains("unknown tool"));
+        assert!(t.run("read", &Ok(json!({}))).await.contains("missing string argument 'path'"));
+        assert_eq!(t.run("read", &Err("broken".into())).await, "error: broken");
+    }
+}

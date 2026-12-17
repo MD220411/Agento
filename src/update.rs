@@ -1,0 +1,120 @@
+use crate::config::Result;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+const REPO: &str = "MD220411/Agento";
+const ASSET: &str = if cfg!(windows) {
+    "agento-x86_64-pc-windows-msvc.exe"
+} else {
+    "agento-x86_64-unknown-linux-musl"
+};
+
+/// Replaces the running program with the latest GitHub release.
+pub async fn run(check_only: bool) -> Result<()> {
+    if !cfg!(all(target_arch = "x86_64", any(windows, target_os = "linux"))) {
+        return Err("no prebuilt releases for this platform".into());
+    }
+    let http = reqwest::Client::builder().user_agent("agento").build()?;
+    let release: Value = http
+        .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let tag = release["tag_name"].as_str().ok_or("release has no tag")?;
+    let current = env!("CARGO_PKG_VERSION");
+    if parse(tag).ok_or("unexpected release tag")? <= parse(current).unwrap_or_default() {
+        println!("agento {current} is up to date");
+        return Ok(());
+    }
+    if check_only {
+        println!("agento {current} -> {tag} available; run `agento update`");
+        return Ok(());
+    }
+
+    let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+    let get = |file: &str| http.get(format!("{base}/{file}")).send();
+    let sums = get("SHA256SUMS").await?.error_for_status()?.text().await?;
+    let binary = get(ASSET).await?.error_for_status()?.bytes().await?;
+    let expected = checksum(&sums, ASSET).ok_or("release has no checksum for this platform")?;
+    let actual: String = Sha256::digest(&binary)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual != expected {
+        return Err("checksum mismatch; nothing was changed".into());
+    }
+    let exe = std::env::current_exe()?.canonicalize()?;
+    replace(&exe, &binary).map_err(|e| format!("cannot replace {}: {e}", exe.display()))?;
+    println!("agento {current} -> {tag}");
+    Ok(())
+}
+
+fn parse(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version
+        .trim_start_matches('v')
+        .split('.')
+        .map(|p| p.parse().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// Finds a file's hash in `sha256sum` output.
+fn checksum<'a>(sums: &'a str, file: &str) -> Option<&'a str> {
+    sums.lines().find_map(|line| {
+        let (hash, name) = line.split_once(char::is_whitespace)?;
+        (name.trim().trim_start_matches('*') == file).then_some(hash)
+    })
+}
+
+/// Writes next to the target and renames, so a failed write leaves the
+/// working program in place.
+fn replace(exe: &Path, binary: &[u8]) -> std::io::Result<()> {
+    let new = exe.with_extension("new");
+    std::fs::write(&new, binary)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // Windows cannot overwrite a running program, but it can rename it.
+    if cfg!(windows) {
+        let old = exe.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(exe, &old)?;
+        return std::fs::rename(&new, exe).inspect_err(|_| {
+            let _ = std::fs::rename(&old, exe);
+        });
+    }
+    std::fs::rename(&new, exe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_versions_numerically() {
+        assert!(parse("v0.10.0") > parse("0.9.9"));
+        assert_eq!(parse("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse("nightly"), None);
+    }
+
+    #[test]
+    fn finds_checksums() {
+        let sums = "aa  agento-other\nbb *agento.exe\n";
+        assert_eq!(checksum(sums, "agento-other"), Some("aa"));
+        assert_eq!(checksum(sums, "agento.exe"), Some("bb"));
+        assert_eq!(checksum(sums, "agento"), None);
+    }
+
+    #[test]
+    fn replaces_a_program() {
+        let exe = crate::tools::temp_project("replace").join("agento.exe");
+        std::fs::write(&exe, "old").unwrap();
+        replace(&exe, b"new").unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert!(!exe.with_extension("new").exists());
+    }
+}

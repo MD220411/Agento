@@ -1,0 +1,26 @@
+[package]
+name = "agento"
+version = "0.1.0"
+edition = "2021"
+description = "Harness for concurrent AI coding agents on local models"
+repository = "https://github.com/MD220411/Agento"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ignore = "0.4"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync"] }
+toml = "0.8"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
