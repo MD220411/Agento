@@ -25,8 +25,9 @@ Zwei Qualitätsziele gelten gleichermaßen für die erzeugte Software und für A
 | Sandbox | Shell-Befehle laufen in Containern. Standard ist Podman (ohne Daemon, ohne Root-Rechte, ohne Lizenzkosten), Docker wird über dieselbe Befehlsschnittstelle unterstützt. Agento nimmt, was installiert ist |
 | Modellzuteilung | Agento erkennt die Modelle aller verbundenen Endpunkte selbst, misst Geschwindigkeit und Qualität und teilt jedem Modell die passenden Rollen zu (Abschnitt 4.10) |
 | Plattformen | Windows und Linux aus einer gemeinsamen Codebasis, beide als fertige Programme veröffentlicht (Abschnitt 6.1) |
-| Repository | GitHub, Konto MD220411, ein Repository für beide Plattformen |
-| Erste Testumgebung | Intel 14900K, 128 GB RAM, RTX 5070 Ti (16 GB VRAM), Qwen 4 in 4-Bit-Quantisierung. Die Hardware variiert später, deshalb misst Agento, statt Werte anzunehmen |
+| Repository | GitHub, Konto MD220411, ein Repository für beide Plattformen, vorerst privat |
+| Testumgebung | Ein eigener Linux-Rechner mit fertig eingestelltem llama.cpp und Qwen 4 in 4-Bit-Quantisierung. Dort wird jede Version getestet. Die Einstellung des Servers ist nicht Aufgabe von Agento |
+| Auslieferung | Ab der ersten Version steht die Linux-Version als Download auf GitHub bereit und aktualisiert sich mit `agento update` (Abschnitt 6.1) |
 | Tool-Ausführung | Eigene Ausführungsschicht mit Warteschlangen, damit kein Agent unnötig wartet (Abschnitt 4.4) |
 
 ## 3. Was lokale Modelle für das Design bedeuten
@@ -41,7 +42,7 @@ Lokale Modelle sind der wichtigste Einflussfaktor auf die Architektur.
 - **Mehrere Endpunkte.** Mehrere Server mit unterschiedlichen Modellen auf verschiedenen GPUs oder Rechnern arbeiten als ein gemeinsamer Verbund. Welches Modell welche Rolle übernimmt, ermittelt Agento selbst (Abschnitt 4.10).
 - **VRAM ist die knappe Ressource.** Auf einer einzelnen GPU teilen sich alle Slots den Speicher für ihren Kontext. Mehr Slots bedeuten also weniger Kontext je Slot oder ein kleineres Modell. Das sinnvolle Verhältnis wird gemessen.
 - **Serverunterschiede liegen in der Konfiguration.** Server unterscheiden sich darin, ob sie Tool-Aufrufe strukturiert zurückgeben oder als Text im Antwortinhalt. Pro Endpunkt gilt deshalb ein Tool-Modus, den `agento probe` ermittelt: `native` (Server liefert `tool_calls`) oder `text` (Agento parst die Aufrufe selbst aus der Antwort). Der Textmodus funktioniert mit jedem Server.
-- **Qwen 4 als Referenzmodell.** Prompts, Tool-Format und Aufgabengröße werden in Phase 1 an Qwen 4 gemessen und eingestellt. Welches Tool-Format das Modell am zuverlässigsten erzeugt, ist ein Messergebnis aus Phase 1, keine Annahme.
+- **Qwen 4 als Referenzmodell.** Prompts, Tool-Format und Aufgabengröße werden in Phase 1 auf dem Testrechner an Qwen 4 erprobt und eingestellt. Welches Tool-Format das Modell am zuverlässigsten erzeugt, ist ein Messergebnis aus Phase 1, keine Annahme.
 
 ## 4. Architektur
 
@@ -231,6 +232,7 @@ agento run                  Scheduler starten, läuft bis fertig oder blockiert
 agento status               Aufgaben, laufende Worker, Kennzahlen
 agento log <task>           Verlauf eines Workers
 agento maintain             Maintainer-Durchlauf, erzeugt einen Plan zur Freigabe
+agento update               Auf die neueste Version von GitHub aktualisieren
 ```
 
 Der Freigabeschritt gilt für jeden Plan, auch für die Vorschläge des Maintainers. Später lässt er sich pro Rolle abschaltbar machen, um den Autonomiegrad zu erhöhen.
@@ -290,6 +292,7 @@ src/
   scheduler.rs   Auswahl und Start bereiter Aufgaben
   git.rs         Worktrees, Merge-Queue
   verify.rs      Checks, Budgets
+  update.rs      Selbstaktualisierung über GitHub-Releases
 ```
 
 Abhängigkeiten, jede muss ihren Platz rechtfertigen:
@@ -309,7 +312,11 @@ Abhängigkeiten, jede muss ihren Platz rechtfertigen:
 - **Container sind immer Linux-Container.** Unter Linux laufen sie direkt, unter Windows über WSL2 (Podman-Maschine oder Docker Desktop). Die Zielprojekte werden damit auf beiden Plattformen in derselben Umgebung gebaut und getestet.
 - **Ein Repository** auf GitHub unter dem Konto MD220411. Zwei getrennte Repositories würden jede Änderung verdoppeln.
 - **Automatische Prüfung:** GitHub Actions baut und testet jede Änderung auf Windows und Linux.
-- **Veröffentlichung:** Bei jeder Version entstehen zwei fertige Programme, `x86_64-pc-windows-msvc` und `x86_64-unknown-linux-gnu`, als Download im Repository.
+- **Veröffentlichung:** Ein Versions-Tag (`v0.1.0`, `v0.1.1`, …) löst den Bau aus. Dabei entstehen zwei fertige Programme, `x86_64-pc-windows-msvc` und `x86_64-unknown-linux-gnu`, als Download in den GitHub-Releases. Das gilt ab der ersten Version.
+- **Linux-Programm ohne Systemabhängigkeiten:** Die Linux-Version wird statisch gebaut (musl), damit sie auf jedem Linux-Rechner ohne weitere Installation läuft.
+- **Aktualisierung:** `agento update` fragt GitHub nach der neuesten Version, lädt das passende Programm, prüft die Prüfsumme und ersetzt sich selbst. `agento update --check` zeigt nur an, ob es eine neue Version gibt.
+- **Zugriff auf das private Repository:** Solange das Repository privat ist, brauchen Download und Aktualisierung ein GitHub-Token. Agento liest es aus der Umgebungsvariable `GITHUB_TOKEN`. Auf dem Testrechner genügt ein Token, das nur dieses Repository lesen darf.
+- **Erstinstallation:** ein Befehl mit der GitHub-CLI (`gh release download`) oder ein Download über die Release-Seite.
 
 Regeln für den Bau von Agento selbst:
 
@@ -321,7 +328,7 @@ Regeln für den Bau von Agento selbst:
 
 | Phase | Inhalt | Abnahmekriterium |
 |---|---|---|
-| 1 | Modell-Client mit beiden Tool-Modi, Tools, Worker-Loop, minimale CLI, automatische Prüfung auf Windows und Linux | Ein Agent löst eine kleine Aufgabe in einem Testrepo mit Qwen 4, auf mindestens zwei verschiedenen Inferenzservern |
+| 1 | Modell-Client mit beiden Tool-Modi, Tools, Worker-Loop, minimale CLI, automatische Prüfung auf Windows und Linux, Veröffentlichung über GitHub-Releases, `agento update` | Die Linux-Version wird von GitHub auf den Testrechner geladen, löst dort mit llama.cpp und Qwen 4 eine kleine Aufgabe in einem Testrepo und aktualisiert sich auf eine Folgeversion |
 | 2 | Store, Aufgabengraph, Scheduler, Worktrees, Container, Tool-Ausführung mit Warteschlangen und Zeitmessung, `agento probe` für Erkennung und Geschwindigkeit, mehrere Endpunkte | Mehrere unabhängige Aufgaben laufen parallel und landen konfliktfrei im Hauptbranch; die Modell-Slots sind dabei durchgehend ausgelastet |
 | 3 | Planer, Freigabe, Reviewer, Verifikation, Merge-Queue, Qualitätsmessung und automatische Rollenzuteilung | Ein Ziel wird geplant, freigegeben, umgesetzt, geprüft und integriert |
 | 4 | Projektprofil, Repo-Karte, Budgets, Maintainer | Agento arbeitet in einem fremden Repo und schlägt nachweisbare Vereinfachungen vor |
@@ -343,7 +350,6 @@ Regeln für den Bau von Agento selbst:
 
 ## 9. Offene Punkte
 
-- Welche Größe von Qwen 4 passt mit wie vielen Slots und wie viel Kontext in 16 GB VRAM? Wird in Phase 1 gemessen.
-- Strata: Schnittstelle prüfen. Solange der Server die OpenAI-kompatible Chat-Schnittstelle anbietet, ist keine Anpassung nötig.
+- Strata ist ein Inferenzserver wie llama.cpp. Getestet wird zuerst nur mit llama.cpp; Strata wird geprüft, sobald es auf einem Rechner bereitsteht. Solange es die OpenAI-kompatible Chat-Schnittstelle anbietet, ist keine Anpassung nötig.
 - Mindestqualität je Rolle: Die Schwellenwerte ergeben sich erst aus den ersten Messungen in Phase 3.
-- Lizenz des Repositories und ob es öffentlich oder privat ist.
+- Lizenz des Repositories, sobald es öffentlich werden soll.
