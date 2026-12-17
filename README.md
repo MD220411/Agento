@@ -4,11 +4,11 @@
 
 <br>
 
-[![CI](https://img.shields.io/github/actions/workflow/status/MD220411/Agento/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=05070c)](https://github.com/MD220411/Agento/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/MD220411/Agento?style=for-the-badge&color=00afff&labelColor=05070c)](https://github.com/MD220411/Agento/releases/latest)
-![Rust](https://img.shields.io/badge/Rust-ff8700?style=for-the-badge&logo=rust&logoColor=white)
-![Linux](https://img.shields.io/badge/Linux-00ff00?style=for-the-badge&logo=linux&logoColor=black)
-![Windows](https://img.shields.io/badge/Windows-00ffff?style=for-the-badge&logoColor=black)
+[![CI](https://img.shields.io/github/actions/workflow/status/MD220411/Agento/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=1c120a&color=afd787)](https://github.com/MD220411/Agento/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MD220411/Agento?style=for-the-badge&color=ff8700&labelColor=1c120a)](https://github.com/MD220411/Agento/releases/latest)
+![Rust](https://img.shields.io/badge/Rust-d7875f?style=for-the-badge&logo=rust&logoColor=1c120a)
+![Linux](https://img.shields.io/badge/Linux-ffd75f?style=for-the-badge&logo=linux&logoColor=1c120a)
+![Windows](https://img.shields.io/badge/Windows-ff87af?style=for-the-badge)
 
 **Du beschreibst eine Aufgabe. Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis.**<br>
 Das Modell läuft auf deinem Rechner.
@@ -20,9 +20,9 @@ Das Modell läuft auf deinem Rechner.
 <br>
 
 <div align="center">
-<img src="assets/terminal.svg" alt="Die Oberfläche von Agento mit einer fertigen, einer laufenden und einer wartenden Aufgabe" width="860">
+<img src="assets/screenshot.png" alt="Die Oberfläche von Agento mit einer fertigen, einer laufenden und einer wartenden Aufgabe, daneben die Maus" width="900">
 <br>
-<sub>Darstellung der Oberfläche</sub>
+<sub>Die Oberfläche bei der Arbeit, mit Beispieldaten</sub>
 </div>
 
 <br>
@@ -195,6 +195,14 @@ runtime = "docker"                      # nur in deiner eigenen: "podman", "dock
 
 Für einen einzelnen Lauf gibt es `--network` und `--no-container`, in der Oberfläche `/network` und `/container`. Ist Podman oder Docker installiert, funktioniert aber nicht, führt Agento keine Befehle aus, statt sie ungeschützt zu starten.
 
+### Die Maus
+
+Neben dem Verlauf sitzt die Maus aus dem Logo, sobald das Fenster breit genug ist. Sie raucht, blinzelt, schaut bei der Arbeit herüber und zwinkert, wenn eine Aufgabe fertig ist. Schlägt eine fehl, reißt sie die Augen auf. Ist die Zigarette aufgeraucht, holt sie eine neue Packung; unter ihr steht, wie viel noch übrig ist. `/mouse` blendet sie aus und wieder ein.
+
+<div align="center">
+<img src="assets/welcome.png" alt="Der Startbildschirm von Agento mit Schriftzug und Maus" width="900">
+</div>
+
 ### Tasten und Befehle
 
 | Taste | Wirkung |
@@ -216,6 +224,7 @@ Für einen einzelnen Lauf gibt es `--network` und `--no-container`, in der Oberf
 | `/steps`, `/tools` | Schrittlimit, Modus der Tool-Aufrufe |
 | `/network an`, `/network aus` | Netzwerk für Befehle im Container |
 | `/container an`, `/container aus` | Befehle im Container oder mit deinen Rechten ausführen |
+| `/mouse` | die Maus neben dem Verlauf zeigen oder verbergen |
 | `/save` | Server und Modell in `agento.toml` sichern |
 | `/export` | Verlauf in `.agento/verlauf.txt` sichern |
 | `/quit` | beenden |

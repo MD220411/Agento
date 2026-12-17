@@ -1,6 +1,7 @@
 //! The interactive interface: state, keys and commands.
 
 mod input;
+mod mascot;
 pub mod screen;
 pub mod view;
 
@@ -81,6 +82,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "export",
         "",
         "Verlauf mit allen Details als Textdatei sichern",
+    ),
+    (
+        "mouse",
+        "",
+        "die Maus neben dem Verlauf zeigen oder verbergen",
     ),
     ("quit", "", "beenden"),
 ];
@@ -243,6 +249,7 @@ pub struct App {
     used: u64,
     speed: f32,
     tx: UnboundedSender<Msg>,
+    mascot: mascot::Mascot,
     quit: bool,
 }
 
@@ -265,6 +272,9 @@ pub async fn run(setup: Setup) -> Result<()> {
     tokio::pin!(closing);
     let mut closed = false;
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The mouse moves all the time, but slowly.
+    let mut idle = tokio::time::interval(Duration::from_millis(200));
+    idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !app.quit {
         let (width, height) = crossterm::terminal::size()?;
         let (rows, cursor) = view::frame(&mut app, width.into(), height.into());
@@ -281,6 +291,7 @@ pub async fn run(setup: Setup) -> Result<()> {
                     }
                 }
                 _ = tick.tick(), if app.is_busy() => break,
+                _ = idle.tick(), if app.mascot.drawn && !app.is_busy() => break,
                 () = &mut closing => {
                     (app.quit, closed) = (true, true);
                     break;
@@ -394,6 +405,7 @@ impl App {
             used: 0,
             speed: 0.0,
             tx,
+            mascot: mascot::Mascot::new(),
             quit: false,
         }
     }
@@ -455,7 +467,7 @@ impl App {
             }
         };
         if new.is_none() && isolation.runtime != Some(Runtime::None) {
-            self.note("Dafür braucht Agento Podman oder Docker.", Ink::Orange);
+            self.note("Dafür braucht Agento Podman oder Docker.", Ink::Copper);
             return false;
         }
         let old = self.tools.sandbox();
@@ -488,7 +500,7 @@ impl App {
         let title = failure.text.lines().next().unwrap_or("").to_string();
         if title != failure.text {
             self.note(&failure.text, Ink::Red);
-            self.note("Mit /model startest du ein anderes Modell.", Ink::Cyan);
+            self.note("Mit /model startest du ein anderes Modell.", Ink::Orange);
         }
         self.link = Link::Lost(title);
         if failure.absent && self.endpoint.start.is_empty() && self.found.is_none() {
@@ -546,7 +558,7 @@ impl App {
             }
             Ok(false) => {
                 let text = "Gilt, bis du Agento beendest. Dauerhaft: `start` ändern in";
-                self.note(&format!("{text} {path}"), Ink::Cyan);
+                self.note(&format!("{text} {path}"), Ink::Orange);
             }
             Err(e) => self.note(&format!("Startbefehl nicht gespeichert: {e}"), Ink::Red),
         }
@@ -600,7 +612,7 @@ impl App {
                 self.note(
                     "Der Agent kann so keine Befehle ausführen. /container an versucht es \
                     noch einmal, /container aus führt sie mit deinen Rechten direkt aus.",
-                    Ink::Cyan,
+                    Ink::Orange,
                 );
             }
             Msg::Agent(event) => {
@@ -811,9 +823,10 @@ impl App {
             "quit" => self.quit = true,
             "export" => self.export(),
             "save" => self.save_config(),
+            "mouse" => self.mascot.on = !self.mascot.on,
             _ if busy => self.note(
                 "Das geht erst, wenn die laufende Aufgabe beendet ist.",
-                Ink::Orange,
+                Ink::Copper,
             ),
             "new" => {
                 self.session = None;
@@ -837,7 +850,7 @@ impl App {
                 if let Some(file) = file.filter(|_| !served) {
                     self.launch(&file);
                 } else {
-                    self.note(&format!("Modell: {arg}"), Ink::Cyan);
+                    self.note(&format!("Modell: {arg}"), Ink::Orange);
                     self.endpoint.model = arg.into();
                     self.connect();
                 }
@@ -849,12 +862,12 @@ impl App {
                     self.endpoint.start = config::start_for(&user, arg);
                 }
                 (self.untested, self.found) = (false, None);
-                self.note(&format!("Modellserver: {arg}"), Ink::Cyan);
+                self.note(&format!("Modellserver: {arg}"), Ink::Orange);
                 self.connect();
             }
             "steps" if arg.parse().is_ok_and(|n: usize| n > 0) => {
                 self.limits.steps = arg.parse().unwrap_or(self.limits.steps);
-                self.note(&format!("Schrittlimit: {arg}"), Ink::Cyan);
+                self.note(&format!("Schrittlimit: {arg}"), Ink::Orange);
             }
             "tools" if arg == "native" || arg == "text" => {
                 self.endpoint.tools = match arg {
@@ -866,7 +879,7 @@ impl App {
                 self.session = None;
                 self.note(
                     &format!("Tool-Aufrufe: {arg}. Ein neues Gespräch beginnt."),
-                    Ink::Cyan,
+                    Ink::Orange,
                 );
                 self.connect();
             }
@@ -877,9 +890,9 @@ impl App {
                 };
                 if self.tools.sandbox().is_none() {
                     let text = "Ohne Container gilt das nicht: Befehle haben deine Rechte.";
-                    self.note(text, Ink::Orange);
+                    self.note(text, Ink::Copper);
                 } else if self.isolate(wanted) {
-                    self.note(&format!("Netzwerk für Befehle: {arg}"), Ink::Cyan);
+                    self.note(&format!("Netzwerk für Befehle: {arg}"), Ink::Orange);
                 }
             }
             "container" if arg == "an" || arg == "aus" => {
@@ -892,7 +905,7 @@ impl App {
                     ..self.isolation.clone()
                 };
                 if self.isolate(wanted) {
-                    self.note(&format!("Container für Befehle: {arg}"), Ink::Cyan);
+                    self.note(&format!("Container für Befehle: {arg}"), Ink::Orange);
                 }
             }
             _ => {
@@ -901,7 +914,7 @@ impl App {
                     Some((name, args, about)) => format!("/{name} {args} – {about}"),
                     None => format!("Den Befehl /{name} gibt es nicht. / zeigt alle."),
                 };
-                self.note(&text, Ink::Orange);
+                self.note(&text, Ink::Copper);
             }
         }
     }
@@ -919,7 +932,7 @@ impl App {
         if undone.is_empty() && skipped.is_empty() {
             self.note(
                 "Die letzte Aufgabe hat keine Dateien geändert.",
-                Ink::Orange,
+                Ink::Copper,
             );
         }
         if !undone.is_empty() {
@@ -932,7 +945,7 @@ impl App {
         if !skipped.is_empty() {
             self.note(
                 &format!("Seitdem verändert, nicht angefasst: {}", skipped.join(", ")),
-                Ink::Orange,
+                Ink::Copper,
             );
         }
         self.load_changes();
@@ -959,7 +972,7 @@ impl App {
             Ok(()) => self.note(&format!("Gesichert: {path}"), Ink::Green),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.note(
                 &format!("{path} gibt es schon und bleibt unverändert. Trage dort ein:\n{text}"),
-                Ink::Orange,
+                Ink::Copper,
             ),
             Err(e) => self.note(&format!("{path}: {e}"), Ink::Red),
         }
@@ -1122,6 +1135,11 @@ impl App {
         self.session = Some(session);
         self.calls.clear();
         self.held = state != State::Done;
+        match state {
+            State::Done => self.mascot.feel(mascot::Mood::Wink),
+            State::Failed => self.mascot.feel(mascot::Mood::Startled),
+            _ => {}
+        }
         if state == State::Failed {
             // Finds out whether the server is still there.
             self.connect();
@@ -1145,7 +1163,7 @@ impl Changes {
         let Some(branch) = git(root, &["branch", "--show-current"]).await else {
             let text = " Kein Git-Repository. Mit `git init` werden Änderungen hier sichtbar.";
             return Changes {
-                rows: vec![vec![span(text, Ink::Orange)]],
+                rows: vec![vec![span(text, Ink::Copper)]],
                 ..Changes::default()
             };
         };
@@ -1175,10 +1193,10 @@ impl Changes {
             1 => return,
             n => format!(" {n} Dateien geändert"),
         };
-        let mut rows = vec![vec![span(title, Ink::White).bold()]];
+        let mut rows = vec![vec![span(title, Ink::Cream).bold()]];
         for title in &self.titles {
             let mut row = self.rows[*title].clone();
-            row.insert(0, span("  ", Ink::White));
+            row.insert(0, span("  ", Ink::Cream));
             rows.push(row);
         }
         rows.push(Row::new());
@@ -1192,7 +1210,7 @@ impl Changes {
         }
         self.files += 1;
         self.rows
-            .push(vec![span(format!(" {}", clean(name)), Ink::Orange).bold()]);
+            .push(vec![span(format!(" {}", clean(name)), Ink::Copper).bold()]);
         self.titles.push(self.rows.len() - 1);
         self.rows.len() - 1
     }
@@ -1217,12 +1235,12 @@ impl Changes {
                 title = self.add_file(names.rsplit_once(" b/").map_or(names, |(_, name)| name));
             } else if line.starts_with("@@") {
                 head = false;
-                self.add_line(line, Ink::Blue);
+                self.add_line(line, Ink::Tan);
             } else if head {
                 let word = match line.split(' ').next() {
                     Some("new") => ("  neu", Ink::Green),
                     Some("deleted") => ("  gelöscht", Ink::Red),
-                    Some("Binary") => ("  binär", Ink::Blue),
+                    Some("Binary") => ("  binär", Ink::Tan),
                     _ => continue,
                 };
                 self.rows[title].push(span(word.0, word.1));
@@ -1233,7 +1251,7 @@ impl Changes {
                 removed += 1;
                 self.add_line(line, Ink::Red);
             } else {
-                self.add_line(line, Ink::White);
+                self.add_line(line, Ink::Cream);
             }
         }
         self.add_counts(title, added, removed);
@@ -1245,7 +1263,7 @@ impl Changes {
         let content = match content {
             Ok(content) => content,
             Err(why) => {
-                self.rows[title].push(span(why, Ink::Blue));
+                self.rows[title].push(span(why, Ink::Tan));
                 return;
             }
         };

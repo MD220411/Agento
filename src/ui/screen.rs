@@ -4,20 +4,21 @@ use crossterm::terminal;
 use std::io::{self, IsTerminal, Write};
 use unicode_width::UnicodeWidthChar;
 
-/// The only colors in use. They come from the fixed part of the 256-color
-/// palette, so no terminal theme turns them into something else. There is
-/// deliberately no gray.
+/// The only colors in use, taken from the picture of the mouse: its fur and
+/// ears, the light behind it and the glow of its cigarette. They come from
+/// the fixed part of the 256-color palette, so no terminal theme turns them
+/// into something else. There is deliberately no gray.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ink {
     Black = 16,
-    Blue = 39,
-    Green = 46,
-    Cyan = 51,
-    Red = 196,
-    Magenta = 201,
+    Green = 150,
+    Copper = 173,
+    Tan = 180,
+    Red = 203,
     Orange = 208,
-    Yellow = 226,
-    White = 231,
+    Pink = 211,
+    Gold = 221,
+    Cream = 230,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -26,6 +27,8 @@ pub struct Span {
     pub ink: Ink,
     pub paper: Ink,
     pub bold: bool,
+    /// A color of its own in place of the ink, for pictures only.
+    pub tone: Option<[u8; 3]>,
 }
 
 pub type Row = Vec<Span>;
@@ -36,6 +39,7 @@ pub fn span(text: impl Into<String>, ink: Ink) -> Span {
         ink,
         paper: Ink::Black,
         bold: false,
+        tone: None,
     }
 }
 
@@ -132,9 +136,30 @@ fn paint(row: &[Span], paper: bool) -> String {
         } else {
             String::new()
         };
-        out += &format!("\x1b[0{bold};38;5;{}{back}m{}", s.ink as u8, s.text);
+        let fore = match s.tone {
+            Some([r, g, b]) if full_color() => format!("38;2;{r};{g};{b}"),
+            Some(rgb) => format!("38;5;{}", nearest(rgb)),
+            None => format!("38;5;{}", s.ink as u8),
+        };
+        out += &format!("\x1b[0{bold};{fore}{back}m{}", s.text);
     }
     out + "\x1b[0m"
+}
+
+/// Whether the terminal shows any color and not just the 256 of the palette.
+/// Windows does since its console understands color codes at all.
+fn full_color() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| {
+        let named = std::env::var("COLORTERM").unwrap_or_default();
+        cfg!(windows) || named.contains("truecolor") || named.contains("24bit")
+    })
+}
+
+/// The closest color in the fixed part of the palette.
+fn nearest(rgb: [u8; 3]) -> u8 {
+    let [r, g, b] = rgb.map(|c| (u16::from(c) * 5 + 127) / 255);
+    (16 + 36 * r + 6 * g + b) as u8
 }
 
 /// Prints rows to the normal terminal on stderr, without colors if it is
@@ -201,7 +226,7 @@ impl Screen {
             }
             let mut row = row.clone();
             let rest = width.saturating_sub(row_width(&row));
-            row.push(span(" ".repeat(rest), Ink::White));
+            row.push(span(" ".repeat(rest), Ink::Cream));
             out += &format!("\x1b[{};1H{}", y + 1, paint(&row, true));
         }
         if out.is_empty() && cursor == self.cursor {
@@ -254,7 +279,7 @@ mod tests {
         assert_eq!(fit("日本語", 5), "日本…");
         assert_eq!(fit("日本語", 4), "日…");
         assert_eq!(fit("x", 0), "");
-        let row = [span("abc", Ink::Red), span("def", Ink::Blue)];
+        let row = [span("abc", Ink::Red), span("def", Ink::Tan)];
         assert_eq!(plain(&fit_row(&row, 5)), "abcd…");
     }
 }
