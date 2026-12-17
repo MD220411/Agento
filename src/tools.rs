@@ -176,9 +176,17 @@ impl Tools {
         let (old, new) = (old.replace("\r\n", "\n"), new.replace("\r\n", "\n"));
         let content = content.replace("\r\n", "\n");
         match content.matches(&old).count() {
-            0 => return Err(format!("`old` not found in {name}; read the file and copy the text exactly")),
+            0 => {
+                return Err(format!(
+                    "`old` not found in {name}; read the file and copy the text exactly"
+                ))
+            }
             1 => {}
-            n => return Err(format!("`old` matches {n} times in {name}; add surrounding lines to make it unique")),
+            n => {
+                return Err(format!(
+                    "`old` matches {n} times in {name}; add surrounding lines to make it unique"
+                ))
+            }
         }
         let mut updated = content.replacen(&old, &new, 1);
         if crlf {
@@ -253,7 +261,9 @@ impl Tools {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd.spawn().map_err(|e| format!("cannot start shell: {e}"))?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("cannot start shell: {e}"))?;
         let pid = child.id();
         let wait = child.wait_with_output();
         tokio::pin!(wait);
@@ -362,7 +372,12 @@ mod tests {
     async fn read_pages_through_a_file() {
         let t = tools("read");
         std::fs::write(t.root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
-        let out = t.run("read", &Ok(json!({"path": "a.txt", "start": "2", "limit": 1}))).await;
+        let out = t
+            .run(
+                "read",
+                &Ok(json!({"path": "a.txt", "start": "2", "limit": 1})),
+            )
+            .await;
         assert_eq!(out, "2\ttwo\n[lines 2-2 of 3; pass start=3 to continue]\n");
     }
 
@@ -372,16 +387,37 @@ mod tests {
         let file = t.root.join("a.txt");
         std::fs::write(&file, "x = 1\r\ny = 1\r\n").unwrap();
 
-        let twice = t.run("edit", &Ok(json!({"path": "a.txt", "old": "= 1", "new": "= 2"}))).await;
+        let twice = t
+            .run(
+                "edit",
+                &Ok(json!({"path": "a.txt", "old": "= 1", "new": "= 2"})),
+            )
+            .await;
         assert!(twice.starts_with("error: `old` matches 2 times"), "{twice}");
 
-        let ok = t.run("edit", &Ok(json!({"path": "a.txt", "old": "x = 1\ny", "new": "x = 2\ny"}))).await;
+        let ok = t
+            .run(
+                "edit",
+                &Ok(json!({"path": "a.txt", "old": "x = 1\ny", "new": "x = 2\ny"})),
+            )
+            .await;
         assert_eq!(ok, "edited a.txt");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x = 2\r\ny = 1\r\n");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "x = 2\r\ny = 1\r\n"
+        );
 
-        let created = t.run("edit", &Ok(json!({"path": "sub/b.txt", "old": "", "new": "hi"}))).await;
+        let created = t
+            .run(
+                "edit",
+                &Ok(json!({"path": "sub/b.txt", "old": "", "new": "hi"})),
+            )
+            .await;
         assert_eq!(created, "wrote sub/b.txt");
-        assert_eq!(std::fs::read_to_string(t.root.join("sub/b.txt")).unwrap(), "hi");
+        assert_eq!(
+            std::fs::read_to_string(t.root.join("sub/b.txt")).unwrap(),
+            "hi"
+        );
     }
 
     #[tokio::test]
@@ -403,19 +439,35 @@ mod tests {
         std::fs::write(t.root.join("notes.md"), "nothing\n").unwrap();
         let out = t.run("search", &Ok(json!({"pattern": "fn \\w+"}))).await;
         assert_eq!(out, "src/main.rs:1: fn main() {}\n");
-        let out = t.run("search", &Ok(json!({"pattern": "\\.md$", "names": true}))).await;
+        let out = t
+            .run("search", &Ok(json!({"pattern": "\\.md$", "names": true})))
+            .await;
         assert_eq!(out, "notes.md\n");
     }
 
     #[tokio::test]
     async fn shell_runs_in_the_project_and_times_out() {
         let t = tools("shell");
-        let out = t.run("shell", &Ok(json!({"command": "echo \"a b\" > out.txt && echo ok"}))).await;
-        assert!(out.starts_with("exit code 0\n") && out.contains("ok"), "{out}");
+        let out = t
+            .run(
+                "shell",
+                &Ok(json!({"command": "echo \"a b\" > out.txt && echo ok"})),
+            )
+            .await;
+        assert!(
+            out.starts_with("exit code 0\n") && out.contains("ok"),
+            "{out}"
+        );
         assert!(t.root.join("out.txt").exists());
 
-        let sleep = if cfg!(windows) { "ping -n 6 127.0.0.1" } else { "sleep 5" };
-        let out = t.run("shell", &Ok(json!({"command": sleep, "timeout": 1}))).await;
+        let sleep = if cfg!(windows) {
+            "ping -n 6 127.0.0.1"
+        } else {
+            "sleep 5"
+        };
+        let out = t
+            .run("shell", &Ok(json!({"command": sleep, "timeout": 1})))
+            .await;
         assert!(out.contains("timeout"), "{out}");
     }
 
@@ -431,7 +483,10 @@ mod tests {
     async fn bad_calls_come_back_as_text() {
         let t = tools("bad");
         assert!(t.run("fly", &Ok(json!({}))).await.contains("unknown tool"));
-        assert!(t.run("read", &Ok(json!({}))).await.contains("missing string argument 'path'"));
+        assert!(t
+            .run("read", &Ok(json!({})))
+            .await
+            .contains("missing string argument 'path'"));
         assert_eq!(t.run("read", &Err("broken".into())).await, "error: broken");
     }
 }

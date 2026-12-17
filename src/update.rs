@@ -12,12 +12,17 @@ const ASSET: &str = if cfg!(windows) {
 
 /// Replaces the running program with the latest GitHub release.
 pub async fn run(check_only: bool) -> Result<()> {
-    if !cfg!(all(target_arch = "x86_64", any(windows, target_os = "linux"))) {
+    if !cfg!(all(
+        target_arch = "x86_64",
+        any(windows, target_os = "linux")
+    )) {
         return Err("no prebuilt releases for this platform".into());
     }
     let http = reqwest::Client::builder().user_agent("agento").build()?;
     let release: Value = http
-        .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
+        .get(format!(
+            "https://api.github.com/repos/{REPO}/releases/latest"
+        ))
         .send()
         .await?
         .error_for_status()?

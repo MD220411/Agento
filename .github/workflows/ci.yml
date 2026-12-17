@@ -9,19 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  # Temporary: produces Cargo.lock and formatted sources for the first commit.
-  bootstrap:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: cargo generate-lockfile && cargo fmt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bootstrap
-          path: |
-            Cargo.lock
-            src
-
   test:
     strategy:
       fail-fast: false
@@ -29,6 +16,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - uses: actions/checkout@v7
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

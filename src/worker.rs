@@ -262,7 +262,12 @@ mod tests {
         let tools = Arc::new(Tools::new(root.clone(), &limits));
         let (result, stats) = run(&model, tools, "Replace world.", &limits).await;
         let requests = seen.lock().unwrap().clone();
-        AgentRun { root, result, stats, requests }
+        AgentRun {
+            root,
+            result,
+            stats,
+            requests,
+        }
     }
 
     struct AgentRun {
@@ -285,16 +290,25 @@ mod tests {
             vec![
                 text_call("read", json!({ "path": "hello.txt" })),
                 json!({ "role": "assistant", "content": "Let me think about it." }),
-                text_call("edit", json!({ "path": "hello.txt", "old": "world", "new": "agento" })),
+                text_call(
+                    "edit",
+                    json!({ "path": "hello.txt", "old": "world", "new": "agento" }),
+                ),
                 text_call("done", json!({ "summary": "replaced" })),
             ],
         )
         .await;
         assert_eq!(run.result.unwrap(), "replaced");
-        assert_eq!(std::fs::read_to_string(run.root.join("hello.txt")).unwrap(), "hello agento\n");
+        assert_eq!(
+            std::fs::read_to_string(run.root.join("hello.txt")).unwrap(),
+            "hello agento\n"
+        );
         assert_eq!(run.stats.steps, 4);
         assert_eq!(run.stats.prompt_tokens, 40);
-        assert!(run.requests[0].contains("<tool_call>"), "tool format is in the system prompt");
+        assert!(
+            run.requests[0].contains("<tool_call>"),
+            "tool format is in the system prompt"
+        );
         assert!(!run.requests[0].contains("\"tools\""));
         assert!(run.requests[1].contains("<tool_response>\\n1\\thello world"));
         assert!(run.requests[2].contains("No tool call found"));
@@ -313,13 +327,20 @@ mod tests {
             ToolMode::Native,
             vec![
                 // Arguments as a JSON string, as the OpenAI format specifies.
-                call("a1", "edit", json!("{\"path\":\"new.txt\",\"old\":\"\",\"new\":\"hi\"}")),
+                call(
+                    "a1",
+                    "edit",
+                    json!("{\"path\":\"new.txt\",\"old\":\"\",\"new\":\"hi\"}"),
+                ),
                 call("a2", "done", json!({ "summary": "created" })),
             ],
         )
         .await;
         assert_eq!(run.result.unwrap(), "created");
-        assert_eq!(std::fs::read_to_string(run.root.join("new.txt")).unwrap(), "hi");
+        assert_eq!(
+            std::fs::read_to_string(run.root.join("new.txt")).unwrap(),
+            "hi"
+        );
         assert!(run.requests[0].contains("\"tools\""));
         assert!(run.requests[1].contains("\"tool_call_id\":\"a1\""));
         assert!(run.requests[1].contains("wrote new.txt"));
@@ -332,7 +353,10 @@ mod tests {
         let mut ep = Endpoint::new(url);
         ep.model = "test".into();
         let model = Model::connect(ep).await.unwrap();
-        let limits = Limits { steps: 2, ..Limits::default() };
+        let limits = Limits {
+            steps: 2,
+            ..Limits::default()
+        };
         let tools = Arc::new(Tools::new(root, &limits));
         let (result, stats) = run(&model, tools, "Loop.", &limits).await;
         assert_eq!(result.unwrap_err().to_string(), "step limit of 2 reached");

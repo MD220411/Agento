@@ -96,7 +96,10 @@ impl Model {
                 if !raw.is_empty() {
                     message["tool_calls"] = Value::Array(raw.clone());
                 }
-                raw.iter().enumerate().map(|(i, c)| native_call(i, c)).collect()
+                raw.iter()
+                    .enumerate()
+                    .map(|(i, c)| native_call(i, c))
+                    .collect()
             }
         };
         Ok(Reply {
@@ -111,7 +114,9 @@ impl Model {
 fn native_call(i: usize, c: &Value) -> Call {
     let f = &c["function"];
     Call {
-        id: c["id"].as_str().map_or_else(|| format!("call_{i}"), String::from),
+        id: c["id"]
+            .as_str()
+            .map_or_else(|| format!("call_{i}"), String::from),
         name: f["name"].as_str().unwrap_or("").to_string(),
         args: object_or_json_string(&f["arguments"]),
     }

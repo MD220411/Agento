@@ -25,7 +25,7 @@ Zwei Qualitätsziele gelten gleichermaßen für die erzeugte Software und für A
 | Sandbox | Shell-Befehle laufen in Containern. Standard ist Podman (ohne Daemon, ohne Root-Rechte, ohne Lizenzkosten), Docker wird über dieselbe Befehlsschnittstelle unterstützt. Agento nimmt, was installiert ist |
 | Modellzuteilung | Agento erkennt die Modelle aller verbundenen Endpunkte selbst, misst Geschwindigkeit und Qualität und teilt jedem Modell die passenden Rollen zu (Abschnitt 4.10) |
 | Plattformen | Windows und Linux aus einer gemeinsamen Codebasis, beide als fertige Programme veröffentlicht (Abschnitt 6.1) |
-| Repository | GitHub, Konto MD220411, ein Repository für beide Plattformen, vorerst privat |
+| Repository | GitHub, Konto MD220411, ein öffentliches Repository für beide Plattformen |
 | Testumgebung | Ein eigener Linux-Rechner mit fertig eingestelltem llama.cpp und Qwen 4 in 4-Bit-Quantisierung. Dort wird jede Version getestet. Die Einstellung des Servers ist nicht Aufgabe von Agento |
 | Auslieferung | Ab der ersten Version steht die Linux-Version als Download auf GitHub bereit und aktualisiert sich mit `agento update` (Abschnitt 6.1) |
 | Tool-Ausführung | Eigene Ausführungsschicht mit Warteschlangen, damit kein Agent unnötig wartet (Abschnitt 4.4) |
@@ -226,6 +226,7 @@ Die Messwerte aus dem echten Betrieb fließen zurück: Erfolgsquote im ersten Ve
 ```
 agento init                 Projekt erkennen, Konfiguration anlegen
 agento probe                Endpunkte erkennen, Modelle messen, Rollen zuteilen
+agento task "<Aufgabe>"      Ein einzelner Agent bearbeitet eine Aufgabe, ohne Plan (ab Phase 1)
 agento plan "<Ziel>"        Planer erzeugt Aufgaben, Ausgabe als lesbarer Plan
 agento approve              Plan freigeben (oder: agento plan --edit zum Ändern)
 agento run                  Scheduler starten, läuft bis fertig oder blockiert
@@ -304,7 +305,8 @@ Abhängigkeiten, jede muss ihren Platz rechtfertigen:
 | `serde`, `serde_json`, `toml` | Datenformate |
 | `rusqlite` | Zustand |
 | `clap` | CLI |
-| `grep`, `ignore` | Suche im Prozess (die Bibliotheken hinter ripgrep) |
+| `ignore`, `regex` | Suche im Prozess (Verzeichnislauf und Regex-Bibliothek aus ripgrep) |
+| `sha2` | Prüfsumme bei der Selbstaktualisierung |
 
 ### 6.1 Plattformen und Repository
 
@@ -312,11 +314,10 @@ Abhängigkeiten, jede muss ihren Platz rechtfertigen:
 - **Container sind immer Linux-Container.** Unter Linux laufen sie direkt, unter Windows über WSL2 (Podman-Maschine oder Docker Desktop). Die Zielprojekte werden damit auf beiden Plattformen in derselben Umgebung gebaut und getestet.
 - **Ein Repository** auf GitHub unter dem Konto MD220411. Zwei getrennte Repositories würden jede Änderung verdoppeln.
 - **Automatische Prüfung:** GitHub Actions baut und testet jede Änderung auf Windows und Linux.
-- **Veröffentlichung:** Ein Versions-Tag (`v0.1.0`, `v0.1.1`, …) löst den Bau aus. Dabei entstehen zwei fertige Programme, `x86_64-pc-windows-msvc` und `x86_64-unknown-linux-gnu`, als Download in den GitHub-Releases. Das gilt ab der ersten Version.
+- **Veröffentlichung:** Ein Versions-Tag (`v0.1.0`, `v0.1.1`, …) löst den Bau aus. Dabei entstehen zwei fertige Programme, `x86_64-pc-windows-msvc` und `x86_64-unknown-linux-musl`, als Download in den GitHub-Releases. Das gilt ab der ersten Version.
 - **Linux-Programm ohne Systemabhängigkeiten:** Die Linux-Version wird statisch gebaut (musl), damit sie auf jedem Linux-Rechner ohne weitere Installation läuft.
 - **Aktualisierung:** `agento update` fragt GitHub nach der neuesten Version, lädt das passende Programm, prüft die Prüfsumme und ersetzt sich selbst. `agento update --check` zeigt nur an, ob es eine neue Version gibt.
-- **Zugriff auf das private Repository:** Solange das Repository privat ist, brauchen Download und Aktualisierung ein GitHub-Token. Agento liest es aus der Umgebungsvariable `GITHUB_TOKEN`. Auf dem Testrechner genügt ein Token, das nur dieses Repository lesen darf.
-- **Erstinstallation:** ein Befehl mit der GitHub-CLI (`gh release download`) oder ein Download über die Release-Seite.
+- **Erstinstallation:** ein `curl`-Befehl (siehe README) oder ein Download über die Release-Seite. Weil das Repository öffentlich ist, brauchen Download und Aktualisierung kein GitHub-Token.
 
 Regeln für den Bau von Agento selbst:
 
@@ -352,4 +353,4 @@ Regeln für den Bau von Agento selbst:
 
 - Strata ist ein Inferenzserver wie llama.cpp. Getestet wird zuerst nur mit llama.cpp; Strata wird geprüft, sobald es auf einem Rechner bereitsteht. Solange es die OpenAI-kompatible Chat-Schnittstelle anbietet, ist keine Anpassung nötig.
 - Mindestqualität je Rolle: Die Schwellenwerte ergeben sich erst aus den ersten Messungen in Phase 3.
-- Lizenz des Repositories, sobald es öffentlich werden soll.
+- Lizenz des Repositories: Es ist öffentlich, hat aber noch keine. Ohne Lizenz darf niemand den Code weiterverwenden.
