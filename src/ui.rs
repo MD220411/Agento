@@ -1048,7 +1048,7 @@ impl Changes {
         changes.add_diff(&diff);
         let new = git(root, &["ls-files", "--others", "--exclude-standard"]).await;
         for name in new.unwrap_or_default().lines() {
-            changes.add_new(name, std::fs::read_to_string(root.join(name)).ok());
+            changes.add_new(name, new_file(&root.join(name)));
         }
         changes.add_overview();
         changes
@@ -1125,18 +1125,33 @@ impl Changes {
         self.add_counts(title, added, removed);
     }
 
-    fn add_new(&mut self, name: &str, content: Option<String>) {
+    fn add_new(&mut self, name: &str, content: std::result::Result<String, &'static str>) {
         let title = self.add_file(name);
         self.rows[title].push(span("  neu", Ink::Green));
-        let Some(content) = content else {
-            self.rows[title].push(span("  binär", Ink::Blue));
-            return;
+        let content = match content {
+            Ok(content) => content,
+            Err(why) => {
+                self.rows[title].push(span(why, Ink::Blue));
+                return;
+            }
         };
         self.add_counts(title, content.lines().count(), 0);
         for line in content.lines().take(200) {
             self.add_line(&format!("+{line}"), Ink::Green);
         }
     }
+}
+
+/// New files above this size are listed without their content.
+const MAX_NEW_FILE: u64 = 1_000_000;
+
+/// The text of a new file, or the reason it is not shown. Large files are
+/// not even opened: a model or data set may lie in the project.
+fn new_file(path: &Path) -> std::result::Result<String, &'static str> {
+    if path.metadata().is_ok_and(|m| m.len() > MAX_NEW_FILE) {
+        return Err("  groß");
+    }
+    std::fs::read_to_string(path).map_err(|_| "  binär")
 }
 
 async fn git(root: &Path, args: &[&str]) -> Option<String> {

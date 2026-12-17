@@ -168,6 +168,9 @@ fn parse(json: &[u8]) -> Result<Value> {
         .map_err(|e| format!("Unverständliche Antwort vom Modellserver: {e}").into())
 }
 
+const CUT: &str = "the reply hit the output token limit before this call was complete; \
+    make smaller calls, for example write a short file first and extend it with `edit`";
+
 /// A reply while it is being received.
 #[derive(Default)]
 struct Draft {
@@ -176,6 +179,8 @@ struct Draft {
     /// Characters of tool call arguments so far.
     arguments: usize,
     started: Option<Instant>,
+    /// The server stopped the reply at its token limit.
+    cut: bool,
     prompt_tokens: u64,
     completion_tokens: u64,
 }
@@ -192,6 +197,7 @@ impl Draft {
             self.completion_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
         }
         let choice = &v["choices"][0];
+        self.cut |= choice["finish_reason"] == "length";
         let delta = if choice["delta"].is_null() {
             &choice["message"]
         } else {
@@ -253,10 +259,14 @@ impl Draft {
             speed: self.completion_tokens as f32 / seconds.max(0.001),
         });
         let mut message = json!({ "role": "assistant", "content": self.content });
-        let calls = match mode {
+        let mut calls: Vec<Call> = match mode {
             ToolMode::Text => parse_text_calls(&self.content),
             ToolMode::Native => self.calls.iter().map(native_call).collect(),
         };
+        // Otherwise the model sees a syntax error and writes the same again.
+        for call in calls.iter_mut().filter(|c| self.cut && c.args.is_err()) {
+            call.args = Err(CUT.into());
+        }
         if !self.calls.is_empty() && mode == ToolMode::Native {
             message["tool_calls"] = Value::Array(self.calls);
         }

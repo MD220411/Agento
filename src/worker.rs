@@ -256,16 +256,23 @@ fn tool_message(id: &Value, content: &str) -> Value {
 }
 
 /// Replaces the oldest tool outputs with a placeholder once the conversation
-/// outgrows the budget. The task and the latest messages are never touched.
+/// outgrows the budget, until it takes half of it. The task and the latest
+/// messages are never touched.
 fn trim_context(messages: &mut [Value], budget: usize) {
     let size = |m: &Value| {
         m["content"].as_str().map_or(0, str::len)
             + m.get("tool_calls").map_or(0, |t| t.to_string().len())
     };
     let mut total: usize = messages.iter().map(size).sum();
+    if total <= budget {
+        return;
+    }
+    // Well below the budget: every cut changes the start of the conversation,
+    // after which the server has to read all of it again.
+    let target = budget / 2;
     let recent = messages.len().saturating_sub(4);
     for m in messages[..recent].iter_mut().skip(2) {
-        if total <= budget {
+        if total <= target {
             break;
         }
         let is_output = m["role"] == "tool"

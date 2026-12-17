@@ -3,12 +3,13 @@ use crate::tree::Tree;
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 const MAX_MATCHES: usize = 50;
@@ -210,11 +211,18 @@ impl Tools {
         let start = number(args, "start").unwrap_or(1).max(1) as usize;
         let limit = number(args, "limit").unwrap_or(200).max(1) as usize;
         let total = content.lines().count();
+        // Only whole lines, and room for the note below: output that is cut
+        // later loses its middle, and the model could not tell which lines.
+        let room = self.max_out.saturating_sub(100);
         let mut out = String::new();
+        let mut end = start - 1;
         for (i, line) in content.lines().enumerate().skip(start - 1).take(limit) {
+            if !out.is_empty() && out.len() + line.len() > room {
+                break;
+            }
             let _ = writeln!(out, "{}\t{line}", i + 1);
+            end = i + 1;
         }
-        let end = (start - 1 + limit).min(total);
         if end < total {
             let _ = writeln!(
                 out,
@@ -336,11 +344,17 @@ impl Tools {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot start shell: {e}"))?;
         let tree = Tree::new(&child);
-        let wait = child.wait_with_output();
+        let keep = self.max_out;
+        let wait = async move {
+            let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+            let (status, stdout, stderr) =
+                tokio::join!(child.wait(), collect(stdout, keep), collect(stderr, keep));
+            status.map(|status| (status, stdout, stderr))
+        };
         tokio::pin!(wait);
         // Declared after `wait` to be dropped first, while the shell still
         // exists and its process group cannot belong to anyone else.
@@ -357,18 +371,45 @@ impl Tools {
         let Ok(result) = finished else {
             return Err(stopped);
         };
-        let output = result.map_err(|e| format!("shell failed: {e}"))?;
+        let (status, stdout, stderr) = result.map_err(|e| format!("shell failed: {e}"))?;
         let status = if timed_out {
             format!("error: {stopped}; output so far:")
         } else {
-            format!("exit code {}", output.status.code().unwrap_or(-1))
+            format!("exit code {}", status.code().unwrap_or(-1))
         };
         Ok(format!(
             "{status}\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
         ))
     }
+}
+
+/// Reads a pipe to its end, but keeps only the first and last `keep` bytes:
+/// a command may print without end.
+async fn collect(pipe: Option<impl AsyncRead + Unpin>, keep: usize) -> Vec<u8> {
+    let Some(mut pipe) = pipe else {
+        return Vec::new();
+    };
+    let (mut head, mut tail) = (Vec::new(), VecDeque::<u8>::new());
+    let mut omitted = 0;
+    let mut chunk = vec![0u8; 8192];
+    while let Ok(n) = pipe.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        let first = n.min(keep - head.len());
+        head.extend_from_slice(&chunk[..first]);
+        tail.extend(&chunk[first..n]);
+        let extra = tail.len().saturating_sub(keep);
+        tail.drain(..extra);
+        omitted += extra;
+    }
+    if omitted > 0 {
+        head.extend_from_slice(format!("\n[... {omitted} bytes omitted ...]\n").as_bytes());
+    }
+    head.extend(tail);
+    head
 }
 
 /// The shell and its name for the model. Models write POSIX commands, so on
