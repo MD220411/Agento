@@ -1,12 +1,30 @@
 # Agento
 
-Harness für KI-Agenten, die mit lokalen Modellen Software entwickeln. Der Gesamtplan steht in [PLAN.md](PLAN.md).
+[![CI](https://github.com/MD220411/Agento/actions/workflows/ci.yml/badge.svg)](https://github.com/MD220411/Agento/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MD220411/Agento)](https://github.com/MD220411/Agento/releases/latest)
 
-Stand: Ein einzelner Agent bearbeitet Aufgaben nacheinander, seine Befehle laufen in einem Container. Parallele Agenten und Planung folgen.
+**Ein KI-Agent im Terminal, der mit lokalen Modellen Software entwickelt.** Du beschreibst eine Aufgabe, Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis. Das Modell läuft auf deinem Rechner.
 
-> **Achtung:** Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers. In jedem Fall gilt: Der Agent ändert Dateien in deinem Projekt. Sichere den Stand vorher in Git.
+- **Lokal:** arbeitet mit llama.cpp oder jedem Server mit OpenAI-kompatibler Schnittstelle.
+- **Ohne Einrichtung:** findet `llama-server` und GGUF-Modelle, startet den Server selbst und beendet ihn wieder.
+- **Übersichtlich:** Oberfläche im Terminal mit Verlauf, Git-Diffs der Änderungen und Warteschlange für weitere Aufgaben.
+- **Abgeschirmt:** Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur das Projekt sieht und kein Netzwerk hat.
+- **Rücknehmbar:** `/undo` nimmt die Dateiänderungen der letzten Aufgabe zurück.
+- **Ein Programm:** eine einzelne Datei für Linux und Windows, die sich selbst aktualisiert.
+- **Skriptfähig:** `agento task "…"` bearbeitet eine Aufgabe ohne Oberfläche.
 
-## Installation (Linux, x86_64)
+**Inhalt:** [Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
+
+Stand: Ein einzelner Agent bearbeitet Aufgaben nacheinander, seine Befehle laufen in einem Container. Parallele Agenten und Planung folgen; der Gesamtplan steht in [PLAN.md](PLAN.md).
+
+> [!WARNING]
+> Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers. In jedem Fall gilt: Der Agent ändert Dateien in deinem Projekt. Sichere den Stand vorher in Git.
+
+## Installation
+
+Agento braucht ein Modell: [llama.cpp](https://github.com/ggml-org/llama.cpp) mit einem GGUF-Modell auf diesem Rechner oder einen erreichbaren Server mit OpenAI-kompatibler Schnittstelle. Git ist empfohlen, weil es die Änderungen anzeigt. Mit [Podman oder Docker](#container) laufen die Befehle des Agenten abgeschirmt.
+
+**Linux (x86_64)**
 
 ```sh
 mkdir -p ~/.local/bin
@@ -14,7 +32,17 @@ curl -fL -o ~/.local/bin/agento https://github.com/MD220411/Agento/releases/late
 chmod +x ~/.local/bin/agento
 ```
 
-`~/.local/bin` muss im `PATH` liegen. Die Windows-Version liegt unter [Releases](https://github.com/MD220411/Agento/releases).
+`~/.local/bin` muss im `PATH` liegen.
+
+**Windows (x86_64)**, in der PowerShell:
+
+```powershell
+$dir = "$env:LOCALAPPDATA\Programs\agento"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Invoke-WebRequest https://github.com/MD220411/Agento/releases/latest/download/agento-x86_64-pc-windows-msvc.exe -OutFile "$dir\agento.exe"
+```
+
+Der Ordner muss im `PATH` liegen. Alle Versionen stehen unter [Releases](https://github.com/MD220411/Agento/releases).
 
 Aktualisieren:
 
