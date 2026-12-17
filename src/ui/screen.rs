@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthChar;
 /// ears, the light behind it and the glow of its cigarette. They come from
 /// the fixed part of the 256-color palette, so no terminal theme turns them
 /// into something else. There is deliberately no gray.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Ink {
     Black = 16,
     Green = 150,

@@ -10,10 +10,12 @@ use super::screen::{char_width, clean, fit, fit_row, row_width, span, width, Ink
 use super::{App, Item, Link, Phase, State, Task, View, COMMANDS};
 use crate::model::{prose, Args};
 use crate::worker::Stats;
+use crate::workspace::FileChange;
 use crate::{sandbox, server};
 use std::time::Duration;
 
 /// A tool call as shown in the history.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Call {
     pub name: String,
     pub args: Args,
@@ -278,6 +280,7 @@ fn activity(app: &App) -> Option<Row> {
 
 fn phase(phase: &Phase) -> String {
     match phase {
+        Phase::Copying => "kopiert das Projekt".into(),
         Phase::Reading => "liest den Kontext".into(),
         Phase::Thinking => "denkt".into(),
         Phase::Answering => "antwortet".into(),
@@ -466,10 +469,10 @@ fn welcome(app: &App, columns: usize) -> Vec<Row> {
     let root = clean(&app.root.display().to_string());
     let text = "   Beschreibe eine Aufgabe oder stelle eine Frage zum Projekt.";
     let mut rows = vec![Row::new()];
-    let indent = || vec![span("   ", Ink::Cream)];
     let mark = wordmark(columns.saturating_sub(6), app.mascot.seconds());
     if !mark.is_empty() {
-        rows.extend(mark.into_iter().map(|row| [indent(), row].concat()));
+        let space = || span("   ", Ink::Cream);
+        rows.extend(indent(mark, space(), space()));
         rows.push(Row::new());
     }
     rows.extend([
@@ -495,16 +498,26 @@ fn welcome(app: &App, columns: usize) -> Vec<Row> {
             span(about, Ink::Tan),
         ]);
     }
+    let mut notes = Vec::new();
     // Whoever has switched it off knows.
     if app.tools.sandbox().is_none() && app.isolation.runtime.is_none() {
         let text = "Befehle laufen mit deinen Rechten. Ist Podman oder Docker installiert, \
             sperrt Agento sie in einen Container.";
+        notes.push((text.to_string(), Ink::Copper));
+    } else if let Some(why) = &app.no_space {
+        let text = format!("Der Agent ändert das Projekt direkt, ohne Arbeitskopie. {why}");
+        notes.push((clean(&text), Ink::Copper));
+    }
+    if app.can_resume {
+        notes.push((
+            "/resume holt das letzte Gespräch zurück.".into(),
+            Ink::Orange,
+        ));
+    }
+    for (text, ink) in notes {
         rows.push(Row::new());
-        rows.extend(
-            wrap(&[span(text, Ink::Copper)], columns - 4)
-                .into_iter()
-                .map(|row| [vec![span("   ", Ink::Copper)], row].concat()),
-        );
+        let lines = wrap(&[span(text, ink)], columns - 4);
+        rows.extend(indent(lines, span("   ", ink), span("   ", ink)));
     }
     rows
 }
@@ -702,6 +715,7 @@ fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
             text,
             stats,
             elapsed,
+            files,
         } => {
             let (title, ink) = match state {
                 State::Done => ("✓ Fertig", Ink::Green),
@@ -717,7 +731,7 @@ fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
                 span(format!("  {figures}"), ink),
             ];
             let text = indent(markdown(text.trim(), columns - 4), space(), space());
-            let mut files = files(&items[..at], columns);
+            let mut files = self::files(files, columns);
             let mut rows = Vec::new();
             if *state == State::Done {
                 files.push(title);
@@ -845,30 +859,17 @@ fn reading(calls: &[&Call], columns: usize) -> Row {
     vec![head(verb, ink), span(fit(&text, free), Ink::Cream)]
 }
 
-/// The files a task has changed.
-fn files(items: &[Item], columns: usize) -> Vec<Row> {
-    let mut files: Vec<(String, usize, usize)> = Vec::new();
-    for item in items {
-        let Item::Call(call) = item else { continue };
-        let Some(name) = call.file().map(line) else {
-            continue;
-        };
-        let (added, removed) = call.size();
-        match files.iter_mut().find(|(known, ..)| *known == name) {
-            Some(file) => *file = (name, file.1 + added, file.2 + removed),
-            None => files.push((name, added, removed)),
-        }
-    }
-    let longest = files.iter().map(|(name, ..)| width(name)).max();
+fn files(files: &[FileChange], columns: usize) -> Vec<Row> {
+    let longest = files.iter().map(|f| width(&clean(&f.name))).max();
     let longest = longest.unwrap_or(0).min(columns / 2);
-    let row = |(name, added, removed): (String, usize, usize)| {
-        let name = fit(&name, longest);
+    let row = |file: &FileChange| {
+        let name = fit(&clean(&file.name), longest);
         let pad = " ".repeat(longest - width(&name));
         let mut row = vec![span(format!("   {name}{pad}"), Ink::Copper)];
-        row.extend(counts(added, removed));
+        row.extend(counts(file.added, file.removed));
         row
     };
-    files.into_iter().map(row).collect()
+    files.iter().map(row).collect()
 }
 
 /// Numbers of added and removed lines, if there are any.
@@ -1291,7 +1292,13 @@ mod tests {
 
     #[test]
     fn finished_tasks_are_folded() {
+        let file = |name: &str, added| FileChange {
+            name: name.into(),
+            added,
+            removed: 0,
+        };
         let end = |state| Item::End {
+            files: vec![file("a.txt", 2), file("lang.txt", 1)],
             state,
             text: "Ist **da**.".into(),
             stats: Stats {

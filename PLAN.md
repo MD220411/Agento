@@ -55,7 +55,7 @@ Ziel ──> Planer ──> Aufgabengraph ──> [Freigabe durch den Menschen]
                      Scheduler ──────────────┐
                          │                   │ begrenzt durch Slots je Endpunkt
           ┌──────────────┼──────────────┐    │
-      Worker A       Worker B       Worker C      (je eigener Git-Worktree)
+      Worker A       Worker B       Worker C      (je eigene Arbeitskopie)
           │              │              │
           └────────> Verifikation <─────┘         (Checks + Reviewer)
                          │
@@ -64,7 +64,9 @@ Ziel ──> Planer ──> Aufgabengraph ──> [Freigabe durch den Menschen]
 
 ### 4.1 Aufgabengraph
 
-Der gesamte Zustand liegt in einer SQLite-Datei unter `.agento/` im Zielprojekt. Kein Zustand lebt nur im Kontext eines Modells, deshalb ist jeder Lauf unterbrechbar und fortsetzbar.
+Der gesamte Zustand liegt auf der Platte, je Projekt in einem Ordner außerhalb davon (`~/.local/share/agento`, unter Windows `%LOCALAPPDATA%\agento`). Kein Zustand lebt nur im Kontext eines Modells, deshalb ist jeder Lauf unterbrechbar und fortsetzbar.
+
+Es sind JSON-Dateien, die am Stück ersetzt werden, keine Datenbank: Ein Gespräch wird immer ganz gelesen und geschrieben, und SQLite wäre die größte Abhängigkeit des Programms. Das gilt, bis der Aufgabengraph Abfragen braucht, die sich so nicht beantworten lassen.
 
 Eine Aufgabe enthält:
 
@@ -96,7 +98,7 @@ Der Tool-Satz bleibt bewusst minimal, weil jede Tool-Beschreibung in jeder Anfra
 - `write` – Datei anlegen oder ganz ersetzen. Eigenes Tool, weil ein leerer Suchtext im Tool-Format von Qwen 4 beim Parsen verloren geht
 - `edit` – Suchen/Ersetzen in einer bestehenden Datei
 - `search` – Inhalts- und Dateinamensuche
-- `shell` – Befehl im Worktree ausführen, mit Zeitlimit und gekürzter Ausgabe
+- `shell` – Befehl in der Arbeitskopie ausführen, mit Zeitlimit und gekürzter Ausgabe
 - `done` – Aufgabe mit Kurzbericht abschließen
 
 Tool-Ausgaben werden hart gekürzt, bevor sie in den Kontext gehen.
@@ -123,7 +125,7 @@ In der schweren Warteschlange gilt eine Reihenfolge: Checks der Merge-Queue zuer
 **Keine doppelte Arbeit**
 
 - **Ergebnis-Cache für Checks:** Schlüssel ist der Git-Tree-Hash plus der Befehl. Wurde derselbe Check auf demselben Stand schon ausgeführt, kommt das Ergebnis aus dem Cache. Das spart vor allem in der Merge-Queue und bei Wiederholungsversuchen.
-- **Geteilter Build-Cache:** Worktrees teilen sich einen Compiler-Cache, damit nicht jeder Worker das Projekt von null baut. Die Umsetzung hängt von der Sprache ab und wird in der Konfiguration als Cache-Verzeichnis angegeben.
+- **Geteilter Build-Cache:** Arbeitskopien teilen sich einen Compiler-Cache, damit nicht jeder Worker das Projekt von null baut. Die Umsetzung hängt von der Sprache ab und wird in der Konfiguration als Cache-Verzeichnis angegeben.
 - **Gezielte Checks:** Während der Arbeit führt ein Worker nur die Tests der betroffenen Teile aus, sofern das Projekt einen Befehl dafür konfiguriert. Die vollständigen Checks laufen einmal in der Merge-Queue.
 
 **Effiziente Tools**
@@ -136,23 +138,26 @@ In der schweren Warteschlange gilt eine Reihenfolge: Checks der Merge-Queue zuer
 
 ### 4.5 Isolation und Integration
 
-- Jeder schreibende Worker erhält einen eigenen Git-Worktree und Branch.
+- Jeder schreibende Worker erhält eine eigene Arbeitskopie. Das Projekt ändert sich erst, wenn seine Aufgabe fertig ist.
+- Die Kopien verwaltet ein eigenes Git-Repository neben ihnen, nicht das des Projekts. Damit bleibt dessen `.git` unberührt, nicht committete Änderungen des Menschen sind in der Kopie enthalten, und es geht auch ohne Git im Projekt. Echte Worktrees begännen beim letzten Commit.
+- Übernommen wird je Datei mit einem Dreiwege-Vergleich gegen den Stand bei Beginn der Aufgabe. Bei einem Konflikt ändert sich im Projekt nichts; die Kopie enthält dann beide Fassungen, und der Agent führt sie auf Wunsch zusammen. `/undo` ist derselbe Vergleich in Gegenrichtung.
+- Läuft kein Container, arbeitet der Agent direkt im Projekt, weil Befehle außerhalb eines Containers ohnehin alles erreichen. Dasselbe gilt für Projekte mit weiteren Repositorys und für sehr große.
 - Jeder Worker erhält einen eigenen Container, der für die Dauer der Aufgabe lebt. Shell-Befehle werden in den laufenden Container hineingereicht, statt pro Befehl einen neuen zu starten.
-- Im Container sind nur der Worktree (unter `/work`) und ein Volume je Projekt für Caches, Pakete und Bauergebnisse eingebunden. Der Rest ist schreibgeschützt, der Container hat keine besonderen Rechte. Netzwerkzugriff ist standardmäßig aus; nur der Mensch schaltet ihn frei.
+- Im Container sind nur die Arbeitskopie (unter `/work`) und ein Volume je Projekt für Caches, Pakete und Bauergebnisse eingebunden. Der Rest ist schreibgeschützt, der Container hat keine besonderen Rechte. Netzwerkzugriff ist standardmäßig aus; nur der Mensch schaltet ihn frei.
 - Agento ruft das Programm der Container-Laufzeit auf (Podman oder Docker, konfigurierbar) und bindet keine Container-Bibliothek ein. Das Image wählt Agento nach dem Projekt, oder das Projekt legt es in der Konfiguration fest.
 - Der Container startet im Hintergrund, bevor der erste Befehl kommt. Gemessen unter Windows: 0,4 s für den Start, 0,35 s zusätzlich je Befehl. Ein Vorrat an Containern ist deshalb nicht nötig.
 - Der Container hängt an der Eingabe, die Agento ihm offen hält. Endet Agento, auch durch einen Absturz, endet der Container von selbst.
 - **Was ein Container allein nicht abdeckt:** Dateien, die außerhalb wirken. `.git` ist nur lesbar, im Container und für `write` und `edit`, weil Git dort eingetragene Programme später mit den Rechten des Benutzers startet. Die Werkzeuge im Agento-Prozess folgen keinen Links aus dem Projekt hinaus. Ein Projekt darf in seiner `agento.toml` nur das Image wählen, nicht den Schutz lockern.
 - Ist eine Laufzeit installiert, aber nicht benutzbar, laufen keine Befehle. Ohne jede Laufzeit laufen sie direkt, und die Statuszeile zeigt dauerhaft „ohne Container“.
 - Agento ruft das `git`-Programm auf, statt eine Git-Bibliothek einzubinden.
-- Die Merge-Queue integriert Branches einzeln: rebasen, Checks ausführen, mergen. Bei einem Konflikt entsteht eine neue Aufgabe zur Auflösung.
+- Die Merge-Queue integriert Ergebnisse einzeln: auf den neuen Stand bringen, Checks ausführen, übernehmen. Bei einem Konflikt entsteht eine neue Aufgabe zur Auflösung.
 
 ### 4.6 Rollen
 
 | Rolle | Aufgabe | Darf schreiben |
 |---|---|---|
 | Planer | Zerlegt ein Ziel in Aufgaben mit Akzeptanzkriterien | Nein |
-| Implementierer | Setzt genau eine Aufgabe um | Ja, im eigenen Worktree |
+| Implementierer | Setzt genau eine Aufgabe um | Ja, in der eigenen Arbeitskopie |
 | Reviewer | Prüft den Diff gegen Aufgabe und Budgets, ohne die Begründung des Implementierers zu kennen | Nein |
 | Maintainer | Sucht ohne Auftrag nach totem Code, Duplikaten, unnötigen Abhängigkeiten und Vereinfachungen und erzeugt daraus Aufgaben | Nein, erzeugt nur Aufgaben |
 
@@ -303,7 +308,9 @@ Der Freigabeschritt gilt für jeden Plan, auch für die Vorschläge des Maintain
 - Esc bricht sofort ab, einschließlich laufender Befehle. Das Gespräch bleibt erhalten und lässt sich fortsetzen.
 - Eingaben während der Arbeit kommen in eine Warteschlange. Nach Abbruch oder Fehler hält sie an, bis der Mensch weitermacht; eine Korrektur kommt dann vor den wartenden Aufgaben dran.
 - Folgeaufgaben kennen das bisherige Gespräch, `/new` beginnt ein neues.
-- `/undo` nimmt die Dateiänderungen der letzten Aufgabe zurück, aber nur bei Dateien, die seitdem niemand verändert hat.
+- `/undo` nimmt die letzte Aufgabe zurück. Hat der Mensch seitdem dieselben Stellen verändert, bleibt alles, wie es ist.
+- Nach Abbruch oder Fehler bleiben die Änderungen in der Arbeitskopie: „weiter“ setzt sie fort, `/apply` übernimmt sie, `/undo` verwirft sie.
+- War beim Beenden etwas unfertig, geht es beim nächsten Start dort weiter. Sonst beginnt ein neues Gespräch, `/resume` holt das letzte zurück.
 - Ist der Modellserver nicht erreichbar, versucht Agento es von selbst weiter.
 - Strg+O schaltet zwischen knapper Darstellung und allen Details um (Ausgaben, Gedanken des Modells).
 
@@ -375,7 +382,6 @@ Ein einzelnes Crate mit Modulen. Ein Workspace kommt erst, wenn es einen konkret
 src/
   main.rs        CLI
   config.rs      agento.toml
-  store.rs       SQLite: Aufgaben, Läufe, Kennzahlen
   server.rs      llama.cpp finden, starten und beenden
   model.rs       OpenAI-kompatibler Client, Slot-Begrenzung, Tool-Call-Parser
   probe.rs       Modellerkennung, Messung, Zuteilung der Rollen
@@ -386,11 +392,11 @@ src/
   worker.rs      Agenten-Loop
   roles.rs       Prompts und Tool-Sätze je Rolle
   scheduler.rs   Auswahl und Start bereiter Aufgaben
-  git.rs         Worktrees, Merge-Queue
+  workspace.rs   Arbeitskopie, Übernehmen, Zurücknehmen; später Merge-Queue
   verify.rs      Checks, Budgets
   update.rs      Selbstaktualisierung über GitHub-Releases
   ui.rs          Oberfläche: Zustand, Tasten, Befehle
-  ui/            screen.rs (Farben, Zeichner), view.rs (Darstellung), input.rs (Eingabezeile)
+  ui/            screen.rs (Farben, Zeichner), view.rs (Darstellung), input.rs (Eingabezeile), saved.rs (gespeichertes Gespräch)
 ```
 
 Abhängigkeiten, jede muss ihren Platz rechtfertigen:
@@ -401,7 +407,6 @@ Abhängigkeiten, jede muss ihren Platz rechtfertigen:
 | `reqwest` | HTTP zum Inferenzserver |
 | `serde`, `serde_json`, `toml` | Datenformate |
 | `toml_edit` | Startbefehl in die Konfiguration eintragen, ohne Kommentare zu verlieren; steckt ohnehin in `toml` |
-| `rusqlite` | Zustand |
 | `clap` | CLI |
 | `windows-sys` | nur Windows: Job-Objekt zum Beenden von Befehlen, kommt mit tokio ohnehin mit |
 | `crossterm`, `unicode-width` | Oberfläche: Tastatur, Terminal, Zeichenbreiten |
@@ -430,7 +435,7 @@ Regeln für den Bau von Agento selbst:
 | Phase | Inhalt | Abnahmekriterium |
 |---|---|---|
 | 1 | Modell-Client mit beiden Tool-Modi, Tools, Worker-Loop, minimale CLI, automatische Prüfung auf Windows und Linux, Veröffentlichung über GitHub-Releases, `agento update` | Die Linux-Version wird von GitHub auf den Testrechner geladen, löst dort mit llama.cpp und Qwen 4 eine kleine Aufgabe in einem Testrepo und aktualisiert sich auf eine Folgeversion |
-| 2 | Store, Aufgabengraph, Scheduler, Worktrees, Container, Tool-Ausführung mit Warteschlangen und Zeitmessung, `agento probe` für Erkennung und Geschwindigkeit, mehrere Endpunkte | Mehrere unabhängige Aufgaben laufen parallel und landen konfliktfrei im Hauptbranch; die Modell-Slots sind dabei durchgehend ausgelastet |
+| 2 | Gespeicherter Zustand, Aufgabengraph, Scheduler, Arbeitskopien, Container, Tool-Ausführung mit Warteschlangen und Zeitmessung, `agento probe` für Erkennung und Geschwindigkeit, mehrere Endpunkte | Mehrere unabhängige Aufgaben laufen parallel und landen konfliktfrei im Hauptbranch; die Modell-Slots sind dabei durchgehend ausgelastet |
 | 3 | Planer, Freigabe, Reviewer, Verifikation, Merge-Queue, Qualitätsmessung und automatische Rollenzuteilung | Ein Ziel wird geplant, freigegeben, umgesetzt, geprüft und integriert |
 | 4 | Projektprofil, Repo-Karte, Budgets, Maintainer | Agento arbeitet in einem fremden Repo und schlägt nachweisbare Vereinfachungen vor |
 | 5 | Self-Hosting, einstellbarer Autonomiegrad | Agento setzt eine eigene Erweiterung an sich selbst um |
@@ -443,8 +448,8 @@ Regeln für den Bau von Agento selbst:
 | Planer zerlegt schlecht, Aufgaben sind zu groß | Freigabe durch den Menschen, Rückgabe gescheiterter Aufgaben an den Planer, Obergrenze für betroffene Dateien |
 | Parallele Änderungen erzeugen Merge-Konflikte | Dateiüberlappung im Scheduler vermeiden, Merge-Queue, Konfliktaufgaben |
 | Agenten laufen endlos | Schrittlimit, Versuchslimit, Zeitlimit je Shell-Befehl |
-| Shell-Befehle richten Schaden an | Container je Worker, nur Worktree und Cache eingebunden, Netzwerk standardmäßig aus, `.git` nur lesbar |
-| Container bremsen unter Windows (eingebundene Windows-Pfade sind in WSL2-Containern langsam) | Gemessen: Viele kleine Dateien im Projekt sind langsam (eine Python-Umgebung anlegen dauert 18 s). Caches und Bauergebnisse liegen deshalb in einem Volume im Linux-Dateisystem; Worktrees folgen dorthin, falls nötig |
+| Shell-Befehle richten Schaden an | Container je Worker, nur Arbeitskopie und Cache eingebunden, Netzwerk standardmäßig aus, `.git` nur lesbar |
+| Container bremsen unter Windows (eingebundene Windows-Pfade sind in WSL2-Containern langsam) | Gemessen: Viele kleine Dateien im Projekt sind langsam (eine Python-Umgebung anlegen dauert 18 s). Caches und Bauergebnisse liegen deshalb in einem Volume im Linux-Dateisystem; Arbeitskopien folgen dorthin, falls nötig |
 | Geteilter Build-Cache führt zu Sperren oder falschen Ergebnissen | Nur Caches verwenden, die für parallelen Zugriff gebaut sind; pro Sprache in Phase 2 prüfen |
 | Parallele Builds überlasten die Maschine, die auch das Modell ausführt | Obergrenze für schwere Befehle, Messung der Wartezeiten |
 | Agento selbst wird zu groß | Eigene Budgets, Maintainer läuft auf dem eigenen Repo |

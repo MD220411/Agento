@@ -4,7 +4,7 @@ use crate::tree::Tree;
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -16,20 +16,17 @@ use tokio::process::Command;
 const MAX_MATCHES: usize = 50;
 const MAX_SEARCH_FILE: u64 = 1_000_000;
 
-/// A file's content before and after; nothing before if it is new.
-type Change = (Option<Vec<u8>>, Vec<u8>);
-
 type ToolResult = Result<String, String>;
 
-/// The tools an agent can call, bound to one project directory.
+/// The tools an agent can call, bound to one directory.
 pub struct Tools {
-    root: PathBuf,
+    project: PathBuf,
+    /// Where the agent works: the project or a copy.
+    root: Mutex<PathBuf>,
     /// Without one, shell commands run directly on this computer.
     sandbox: Mutex<Option<Arc<Sandbox>>>,
     shell_timeout: u64,
     max_out: usize,
-    /// Files changed by the current task.
-    changed: Mutex<BTreeMap<PathBuf, Change>>,
 }
 
 /// Tool list in OpenAI format. Kept short: it is part of every request.
@@ -106,12 +103,20 @@ fn definitions(shell: &str) -> Value {
 impl Tools {
     pub fn new(root: PathBuf, limits: &Limits, sandbox: Option<Arc<Sandbox>>) -> Self {
         Tools {
-            root,
+            project: root.clone(),
+            root: Mutex::new(root),
             sandbox: Mutex::new(sandbox),
             shell_timeout: limits.shell_timeout,
             max_out: limits.output_chars,
-            changed: Mutex::default(),
         }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.root.lock().unwrap().clone()
+    }
+
+    pub fn set_root(&self, root: PathBuf) {
+        *self.root.lock().unwrap() = root;
     }
 
     pub fn sandbox(&self) -> Option<Arc<Sandbox>> {
@@ -133,60 +138,24 @@ impl Tools {
         };
         let image = sandbox.image();
         definitions(&format!(
-            "bash in a Linux container, image {image}, {network}. .git is read-only there"
+            "bash in a Linux container, image {image}, {network}. There, .git is read-only, and folders that Git ignores may be missing"
         ))
     }
 
-    /// Starts a new task; `undo` then covers only its changes.
-    pub fn begin(&self) {
-        self.changed.lock().unwrap().clear();
-    }
-
-    /// Takes back the file changes of the latest task. Files that changed
-    /// since are left alone and returned second. Shell commands are not covered.
-    pub fn undo(&self) -> (Vec<String>, Vec<String>) {
-        let (mut undone, mut skipped) = (Vec::new(), Vec::new());
-        let changed = std::mem::take(&mut *self.changed.lock().unwrap());
-        for (path, (before, after)) in changed {
-            let name = self.relative(&path);
-            let untouched =
-                self.is_inside(&path) && std::fs::read(&path).is_ok_and(|now| now == after);
-            let restored = untouched
-                && match before {
-                    Some(content) => std::fs::write(&path, content).is_ok(),
-                    None => std::fs::remove_file(&path).is_ok(),
-                };
-            if restored {
-                undone.push(name);
-            } else {
-                skipped.push(name);
-            }
-        }
-        (undone, skipped)
-    }
-
     fn relative(&self, path: &Path) -> String {
-        path.strip_prefix(&self.root)
+        path.strip_prefix(self.root())
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/")
     }
 
-    /// Writes a file and remembers its previous content for `undo`.
-    fn save(&self, path: &Path, name: &str, content: String) -> Result<(), String> {
+    fn save(&self, path: &Path, name: &str, content: &str) -> Result<(), String> {
         // Checked again now that its folder exists, whatever that is called.
         let folder = path.parent().and_then(|dir| dir.canonicalize().ok());
         if folder.is_some_and(|dir| dir.components().any(|c| is_git(c.as_os_str()))) {
             return Err(format!("{name}: .git is read-only"));
         }
-        let before = std::fs::read(path).ok();
-        std::fs::write(path, &content).map_err(|e| format!("{name}: {e}"))?;
-        let mut changed = self.changed.lock().unwrap();
-        let entry = changed
-            .entry(path.to_path_buf())
-            .or_insert((before, Vec::new()));
-        entry.1 = content.into_bytes();
-        Ok(())
+        std::fs::write(path, content).map_err(|e| format!("{name}: {e}"))
     }
 
     /// Never fails: errors come back as text so the model can correct itself.
@@ -222,12 +191,16 @@ impl Tools {
             };
         }
         let path = Path::new(path);
+        let root = self.root();
         let rel = if path.is_absolute() {
-            path.strip_prefix(&self.root).map_err(|_| outside())?
+            let inner = path.strip_prefix(&root);
+            inner
+                .or_else(|_| path.strip_prefix(&self.project))
+                .map_err(|_| outside())?
         } else {
             path
         };
-        let mut out = self.root.clone();
+        let mut out = root;
         let mut depth = 0;
         for part in rel.components() {
             match part {
@@ -259,7 +232,7 @@ impl Tools {
                 None => return false,
             }
         }
-        match (existing.canonicalize(), self.root.canonicalize()) {
+        match (existing.canonicalize(), self.root().canonicalize()) {
             (Ok(path), Ok(root)) => path.starts_with(root),
             _ => false,
         }
@@ -269,7 +242,8 @@ impl Tools {
     /// that are named in its folder, so nothing may be changed there.
     fn writable(&self, name: &str) -> Result<PathBuf, String> {
         let path = self.resolve(name)?;
-        let inner = path.strip_prefix(&self.root).unwrap_or(&path);
+        let root = self.root();
+        let inner = path.strip_prefix(&root).unwrap_or(&path);
         if inner.components().any(|c| is_git(c.as_os_str())) {
             return Err(format!("{name}: .git is read-only"));
         }
@@ -318,7 +292,7 @@ impl Tools {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
         }
-        self.save(&path, name, content)?;
+        self.save(&path, name, &content)?;
         Ok(format!("wrote {name}"))
     }
 
@@ -351,7 +325,7 @@ impl Tools {
         if crlf {
             updated = updated.replace('\n', "\r\n");
         }
-        self.save(&path, name, updated)?;
+        self.save(&path, name, &updated)?;
         Ok(format!("edited {name}"))
     }
 
@@ -418,7 +392,7 @@ impl Tools {
             })?,
             None => shell_command(command),
         };
-        cmd.current_dir(&self.root)
+        cmd.current_dir(self.root())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -597,7 +571,7 @@ mod tests {
     #[tokio::test]
     async fn read_pages_through_a_file() {
         let t = tools("read");
-        std::fs::write(t.root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(t.root().join("a.txt"), "one\ntwo\nthree\n").unwrap();
         let out = t
             .run(
                 "read",
@@ -610,7 +584,7 @@ mod tests {
     #[tokio::test]
     async fn edit_requires_a_unique_match_and_keeps_crlf() {
         let t = tools("edit");
-        let file = t.root.join("a.txt");
+        let file = t.root().join("a.txt");
         std::fs::write(&file, "x = 1\r\ny = 1\r\n").unwrap();
 
         let twice = t
@@ -647,32 +621,9 @@ mod tests {
             .await;
         assert_eq!(out, "wrote sub/b.txt");
         assert_eq!(
-            std::fs::read_to_string(t.root.join("sub/b.txt")).unwrap(),
+            std::fs::read_to_string(t.root().join("sub/b.txt")).unwrap(),
             "hi\n"
         );
-    }
-
-    #[tokio::test]
-    async fn undo_restores_files_unless_they_changed_again() {
-        let t = tools("undo");
-        let write = |path: &str, content: &str| Ok(json!({"path": path, "content": content}));
-        std::fs::write(t.root.join("a.txt"), "old\n").unwrap();
-        std::fs::write(t.root.join("b.txt"), "old\n").unwrap();
-        t.begin();
-        t.run("write", &write("a.txt", "one")).await;
-        t.run("write", &write("a.txt", "two")).await;
-        t.run("write", &write("b.txt", "two")).await;
-        t.run("write", &write("new.txt", "two")).await;
-        std::fs::write(t.root.join("b.txt"), "mine\n").unwrap();
-
-        let (undone, skipped) = t.undo();
-        assert_eq!(undone, ["a.txt", "new.txt"]);
-        assert_eq!(skipped, ["b.txt"]);
-        let read = |name: &str| std::fs::read_to_string(t.root.join(name));
-        assert_eq!(read("a.txt").unwrap(), "old\n");
-        assert_eq!(read("b.txt").unwrap(), "mine\n");
-        assert!(read("new.txt").is_err());
-        assert_eq!(t.undo(), (vec![], vec![]));
     }
 
     #[tokio::test]
@@ -684,13 +635,22 @@ mod tests {
             assert!(!out.contains("[lines"), "{path}: {out}");
         }
         assert!(t.resolve("a/../b").unwrap().ends_with("b"));
+        // In a copy, names of files in the project mean those of the copy.
+        let (name, copy) = (t.root().join("x.txt"), t.root().join("copy"));
+        std::fs::create_dir(&copy).unwrap();
+        t.set_root(copy.clone());
+        assert_eq!(
+            t.resolve(&name.to_string_lossy()).unwrap(),
+            copy.join("x.txt")
+        );
+        assert!(t.resolve("../x.txt").is_err());
     }
 
     #[tokio::test]
     async fn nothing_in_git_can_be_changed() {
         let t = tools("git-folder");
-        std::fs::create_dir(t.root.join(".git")).unwrap();
-        std::fs::write(t.root.join(".git/config"), "a\n").unwrap();
+        std::fs::create_dir(t.root().join(".git")).unwrap();
+        std::fs::write(t.root().join(".git/config"), "a\n").unwrap();
         let mut names = vec![
             ".git/config",
             ".git/hooks/x",
@@ -715,7 +675,7 @@ mod tests {
         assert!(t.run("edit", &Ok(args)).await.contains("read-only"));
         let args = json!({"path": ".gitignore", "content": "x"});
         assert_eq!(t.run("write", &Ok(args)).await, "wrote .gitignore");
-        let config = std::fs::read_to_string(t.root.join(".git/config"));
+        let config = std::fs::read_to_string(t.root().join(".git/config"));
         assert_eq!(config.unwrap(), "a\n");
     }
 
@@ -725,11 +685,11 @@ mod tests {
         use std::os::unix::fs::symlink;
         let (t, other) = (tools("links"), temp_project("links-other"));
         std::fs::write(other.join("secret.txt"), "geheim\n").unwrap();
-        std::fs::write(t.root.join("a.txt"), "ok\n").unwrap();
-        symlink(&other, t.root.join("dir")).unwrap();
-        symlink(other.join("secret.txt"), t.root.join("file")).unwrap();
-        symlink(other.join("new.txt"), t.root.join("dangling")).unwrap();
-        symlink("a.txt", t.root.join("inner")).unwrap();
+        std::fs::write(t.root().join("a.txt"), "ok\n").unwrap();
+        symlink(&other, t.root().join("dir")).unwrap();
+        symlink(other.join("secret.txt"), t.root().join("file")).unwrap();
+        symlink(other.join("new.txt"), t.root().join("dangling")).unwrap();
+        symlink("a.txt", t.root().join("inner")).unwrap();
         for name in ["dir/secret.txt", "file", "dangling", "dir/new.txt"] {
             let read = t.run("read", &Ok(json!({ "path": name }))).await;
             let args = json!({"path": name, "content": "x"});
@@ -752,6 +712,53 @@ mod tests {
         );
     }
 
+    fn container(project: &Path, work: &Path) -> Arc<Sandbox> {
+        let runtime = match std::env::var("AGENTO_TEST_RUNTIME").as_deref() {
+            Ok("docker") => crate::config::Runtime::Docker,
+            _ => crate::config::Runtime::Podman,
+        };
+        let wanted = crate::config::Isolation {
+            runtime: Some(runtime),
+            image: std::env::var("AGENTO_TEST_IMAGE").ok(),
+            network: None,
+        };
+        Arc::new(Sandbox::find(project, work, &wanted).unwrap().unwrap())
+    }
+
+    /// Needs Podman or Docker, like the test below.
+    #[tokio::test]
+    #[ignore]
+    async fn commands_work_in_the_copy() {
+        use crate::workspace::{Place, Workspace};
+        let root = temp_project("sandbox-copy");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(project.join(".git/config"), "mine\n").unwrap();
+        std::fs::write(project.join("a.txt"), "a\n").unwrap();
+        let mut space = Workspace::open(&project, &root.join("data"), false).unwrap();
+        let sandbox = container(&project, &space.copy());
+        let t = Tools::new(project.clone(), &Limits::default(), Some(sandbox.clone()));
+        for round in ["1", "2"] {
+            t.set_root(space.begin(true).await.unwrap());
+            let line = format!(
+                "cat .git/config; echo x > .git/config; mkdir -p dir; echo {round} > dir/b.txt; \
+                chmod 600 dir/b.txt; rm -f a.txt; pwd"
+            );
+            let out = t.run("shell", &Ok(json!({ "command": line }))).await;
+            assert!(out.contains("mine\n") && out.contains("/work\n"), "{out}");
+            let outcome = space.finish().await.unwrap();
+            assert_eq!(outcome.place, Place::Project);
+            let read = |name: &str| std::fs::read_to_string(project.join(name)).ok();
+            assert_eq!(read("dir/b.txt"), Some(format!("{round}\n")));
+            assert_eq!(read(".git/config"), Some("mine\n".into()));
+            assert_eq!(read("a.txt"), None);
+        }
+        space.undo().await.unwrap().unwrap();
+        space.undo().await.unwrap().unwrap();
+        assert!(project.join("a.txt").exists() && !project.join("dir").exists());
+        sandbox.close().await;
+    }
+
     /// Needs a container runtime, named in `AGENTO_TEST_RUNTIME`.
     #[tokio::test]
     #[ignore]
@@ -761,16 +768,7 @@ mod tests {
         } else {
             ""
         }));
-        let config = match std::env::var("AGENTO_TEST_RUNTIME").as_deref() {
-            Ok("docker") => crate::config::Runtime::Docker,
-            _ => crate::config::Runtime::Podman,
-        };
-        let wanted = crate::config::Isolation {
-            runtime: Some(config),
-            image: std::env::var("AGENTO_TEST_IMAGE").ok(),
-            network: None,
-        };
-        let sandbox = Arc::new(Sandbox::find(&root, &wanted).unwrap().unwrap());
+        let sandbox = container(&root, &root);
         let t = Arc::new(Tools::new(
             root.clone(),
             &Limits::default(),
@@ -831,9 +829,9 @@ mod tests {
     #[tokio::test]
     async fn search_finds_contents_and_names() {
         let t = tools("search");
-        std::fs::create_dir_all(t.root.join("src")).unwrap();
-        std::fs::write(t.root.join("src/main.rs"), "fn main() {}\n").unwrap();
-        std::fs::write(t.root.join("notes.md"), "nothing\n").unwrap();
+        std::fs::create_dir_all(t.root().join("src")).unwrap();
+        std::fs::write(t.root().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(t.root().join("notes.md"), "nothing\n").unwrap();
         let out = t.run("search", &Ok(json!({"pattern": "fn \\w+"}))).await;
         assert_eq!(out, "src/main.rs:1: fn main() {}\n");
         let out = t
@@ -855,7 +853,7 @@ mod tests {
             out.starts_with("exit code 0\n") && out.contains("ok"),
             "{out}"
         );
-        assert!(t.root.join("out.txt").exists());
+        assert!(t.root().join("out.txt").exists());
 
         let sleep = if shell().1.contains("cmd") {
             "echo started&& ping -n 30 127.0.0.1"

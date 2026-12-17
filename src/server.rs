@@ -640,7 +640,10 @@ mod tests {
         // A copy of the shell plays the server.
         let dir = temp_project("running");
         let program = dir.join("llama-server");
-        std::fs::copy("/bin/sh", &program).unwrap();
+        // Copied by another process: one that a test starts at this moment
+        // could inherit the open file, which then cannot run.
+        let mut copy = std::process::Command::new("cp");
+        copy.arg("/bin/sh").arg(&program).status().unwrap();
         let port = CLOSED.to_string();
         let mut child = std::process::Command::new(&program)
             .args(["-c", "read line", "--port", &port])
@@ -650,7 +653,11 @@ mod tests {
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        let command = running(CLOSED);
+        // Its arguments are visible a moment after it has started.
+        let command = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            running(CLOSED)
+        });
         child.kill().unwrap();
         child.wait().unwrap();
         let command = command.unwrap();

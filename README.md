@@ -13,7 +13,7 @@
 **Du beschreibst eine Aufgabe. Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis.**<br>
 Das Modell läuft auf deinem Rechner.
 
-[Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
+[Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Arbeitskopie](#arbeitskopie) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
 
 </div>
 
@@ -63,7 +63,7 @@ Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur da
 
 **↩️ Rücknehmbar**
 
-`/undo` nimmt die Dateiänderungen der letzten Aufgabe zurück.
+Der Agent arbeitet in einer Kopie. Erst fertige Aufgaben kommen ins Projekt, `/undo` nimmt sie zurück.
 
 </td>
 <td valign="top">
@@ -85,19 +85,20 @@ flowchart LR
     B --> R[lesen · suchen]
     B --> W[schreiben · ändern]
     B --> S[Befehle im Container]
-    R --> E([Ergebnis und Diff])
-    W --> E
-    S --> E
+    R --> K[(Arbeitskopie)]
+    W --> K
+    S --> K
+    K -- fertig --> E([Dein Projekt])
 ```
 
-Stand: Ein einzelner Agent bearbeitet Aufgaben nacheinander, seine Befehle laufen in einem Container. Parallele Agenten und Planung folgen; der Gesamtplan steht in [PLAN.md](PLAN.md).
+Stand: Ein einzelner Agent bearbeitet Aufgaben nacheinander, in einer Kopie des Projekts und mit Befehlen im Container. Parallele Agenten und Planung folgen; der Gesamtplan steht in [PLAN.md](PLAN.md).
 
 > [!WARNING]
-> Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers. In jedem Fall gilt: Der Agent ändert Dateien in deinem Projekt. Sichere den Stand vorher in Git.
+> Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers, und er ändert dein Projekt direkt statt in einer [Arbeitskopie](#arbeitskopie). Sichere den Stand dann vorher in Git.
 
 ## Installation
 
-Agento braucht ein Modell: [llama.cpp](https://github.com/ggml-org/llama.cpp) mit einem GGUF-Modell auf diesem Rechner oder einen erreichbaren Server mit OpenAI-kompatibler Schnittstelle. Git ist empfohlen, weil es die Änderungen anzeigt. Mit [Podman oder Docker](#container) laufen die Befehle des Agenten abgeschirmt.
+Agento braucht ein Modell: [llama.cpp](https://github.com/ggml-org/llama.cpp) mit einem GGUF-Modell auf diesem Rechner oder einen erreichbaren Server mit OpenAI-kompatibler Schnittstelle. Dazu gehört [Git](https://git-scm.com) ab Version 2.26: Ohne Git gibt es keine Arbeitskopie, kein `/undo` und keine Anzeige der Änderungen. Mit [Podman oder Docker](#container) laufen die Befehle des Agenten abgeschirmt.
 
 **Linux (x86_64)**
 
@@ -162,11 +163,27 @@ Ein Server auf einem anderen Rechner oder mit anderer Software (OpenAI-kompatibl
 agento --url http://192.168.0.20:8080/v1
 ```
 
+### Arbeitskopie
+
+Mit Podman oder Docker arbeitet der Agent nicht in deinem Projekt, sondern in einer Kopie davon. Du kannst währenddessen weiterarbeiten.
+
+- **Fertig:** Die Änderungen kommen ins Projekt, uncommittet wie von Hand. Hast du dieselbe Datei an anderer Stelle geändert, bleibt beides erhalten. `/undo` nimmt die Aufgabe zurück, auch was Befehle geändert haben.
+- **Abgebrochen oder gescheitert:** Dein Projekt bleibt, wie es ist. „weiter“ setzt die Arbeit fort, `/apply` übernimmt den Zwischenstand, `/undo` verwirft ihn.
+- **Dieselbe Stelle geändert:** Dein Projekt bleibt, wie es ist. „weiter“ lässt den Agenten beide Fassungen zusammenführen.
+
+Auch das Gespräch liegt auf der Platte. War beim Beenden etwas unfertig, geht es beim nächsten Start dort weiter. Ein abgeschlossenes Gespräch holt `/resume` zurück.
+
+Ignorierte Ordner wie `node_modules` oder `build` gehören nicht zum Ergebnis: Was der Agent dort anlegt, bleibt in der Kopie. Unter Linux bekommt er vorhandene Paketordner mit, unter Windows muss er sie neu installieren. Ignorierte Einzeldateien bis 1 MB, etwa `.env`, sind in der Kopie enthalten.
+
+Ohne Kopie, also direkt im Projekt, arbeitet der Agent ohne Container oder Git, bei Submodulen und weiteren Repositorys im Projekt sowie ab 50.000 Dateien oder 1 GB. Agento weist beim Start darauf hin.
+
+Kopien und Gespräche liegen unter `~/.local/share/agento`, unter Windows in `%LOCALAPPDATA%\agento`. Sie lassen sich jederzeit löschen, solange Agento nicht läuft; offene Änderungen und Gespräche gehen dabei verloren.
+
 ### Container
 
 Ist Podman oder Docker installiert, führt Agento Befehle des Agenten in einem Container aus. Dort gilt:
 
-- Sichtbar ist nur das Projekt, unter `/work`. Deine übrigen Dateien, Umgebungsvariablen und Programme gibt es dort nicht.
+- Sichtbar ist nur die Arbeitskopie des Projekts, unter `/work`. Deine übrigen Dateien, Umgebungsvariablen und Programme gibt es dort nicht.
 - Das Netzwerk ist aus. `/network an` schaltet es ein, zum Beispiel um Pakete zu laden.
 - `.git` ist nur lesbar, weil Git dort hinterlegte Programme später außerhalb ausführt. Committen musst du deshalb selbst.
 - Pakete, Caches und Bauergebnisse liegen je Projekt in einem eigenen Volume, nicht im Projektordner, und bleiben erhalten.
@@ -218,7 +235,9 @@ Neben dem Verlauf sitzt die Maus aus dem Logo, sobald das Fenster breit genug is
 | Befehl | Wirkung |
 |---|---|
 | `/new` | neues Gespräch: Verlauf, Kontext und Warteschlange leeren |
-| `/undo` | Änderungen der letzten Aufgabe zurücknehmen, soweit sie mit `write` und `edit` entstanden |
+| `/undo` | Änderungen der letzten Aufgabe zurücknehmen oder, wenn sie unfertig ist, verwerfen |
+| `/apply` | Änderungen einer unfertigen Aufgabe ins Projekt übernehmen |
+| `/resume` | letztes Gespräch zurückholen |
 | `/model` | Modell wechseln; startet auch Modelle, die auf diesem Rechner liegen |
 | `/server` | Modellserver wechseln |
 | `/steps`, `/tools` | Schrittlimit, Modus der Tool-Aufrufe |
@@ -264,4 +283,4 @@ cargo clippy --all-targets -- -D warnings
 AGENTO_TEST_RUNTIME=podman cargo test -- --ignored   # mit echten Containern, auch: docker
 ```
 
-Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.4.0`.
+Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.5.0`.
