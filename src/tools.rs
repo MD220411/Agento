@@ -267,18 +267,27 @@ impl Tools {
         let pid = child.id();
         let wait = child.wait_with_output();
         tokio::pin!(wait);
-        let output = match tokio::time::timeout(Duration::from_secs(secs), &mut wait).await {
-            Ok(result) => result.map_err(|e| format!("shell failed: {e}"))?,
-            Err(_) => {
-                if let Some(pid) = pid {
-                    kill_tree(pid).await;
-                }
-                return Err(format!("command stopped after the {secs}s timeout"));
+        let mut finished = tokio::time::timeout(Duration::from_secs(secs), &mut wait).await;
+        let timed_out = finished.is_err();
+        if timed_out {
+            if let Some(pid) = pid {
+                kill_tree(pid).await;
             }
+            // Collect what the command printed before it was stopped.
+            finished = tokio::time::timeout(Duration::from_secs(2), &mut wait).await;
+        }
+        let stopped = format!("command stopped after the {secs}s timeout");
+        let Ok(result) = finished else {
+            return Err(stopped);
+        };
+        let output = result.map_err(|e| format!("shell failed: {e}"))?;
+        let status = if timed_out {
+            format!("error: {stopped}; output so far:")
+        } else {
+            format!("exit code {}", output.status.code().unwrap_or(-1))
         };
         Ok(format!(
-            "exit code {}\n{}{}",
-            output.status.code().unwrap_or(-1),
+            "{status}\n{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ))
@@ -461,14 +470,17 @@ mod tests {
         assert!(t.root.join("out.txt").exists());
 
         let sleep = if cfg!(windows) {
-            "ping -n 6 127.0.0.1"
+            "echo started&& ping -n 6 127.0.0.1"
         } else {
-            "sleep 5"
+            "echo started; sleep 5"
         };
         let out = t
             .run("shell", &Ok(json!({"command": sleep, "timeout": 1})))
             .await;
-        assert!(out.contains("timeout"), "{out}");
+        assert!(
+            out.contains("timeout") && out.contains("started"),
+            "{out}"
+        );
     }
 
     #[test]
