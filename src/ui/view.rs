@@ -6,8 +6,9 @@
 //! work in progress, green success, red failure.
 
 use super::screen::{char_width, clean, fit, fit_row, row_width, span, width, Ink, Row, Span};
-use super::{App, Item, Link, Phase, State, View, COMMANDS};
+use super::{App, Item, Link, Phase, State, Task, View, COMMANDS};
 use crate::model::{prose, Args};
+use crate::server;
 use crate::worker::Stats;
 use std::time::Duration;
 
@@ -20,11 +21,37 @@ pub struct Call {
 
 const MAX_INPUT: usize = 6;
 const MAX_MENU: usize = 10;
-/// Rows of a change or output shown without details.
-const BRIEF: usize = 8;
+const MAX_QUEUE: usize = 3;
+/// Rows of a change or output shown with details.
 const DETAILED: usize = 400;
+/// Text in wider rows is hard to read.
+const READABLE: usize = 110;
 
-static BLANK: Row = Vec::new();
+/// Rows of the tasks before the current one. They are kept until the width
+/// or the level of detail changes.
+#[derive(Default)]
+pub struct Past {
+    key: (usize, bool),
+    items: usize,
+    rows: Vec<Row>,
+}
+
+impl Past {
+    fn update(&mut self, items: &[Item], current: usize, columns: usize, detail: bool) {
+        if self.key != (columns, detail) || self.items > current {
+            *self = Past {
+                key: (columns, detail),
+                ..Past::default()
+            };
+        }
+        if self.items < current {
+            let more = &items[self.items..current];
+            self.rows.extend(transcript(more, columns, detail));
+            self.rows.push(Row::new());
+            self.items = current;
+        }
+    }
+}
 
 /// All rows of the screen and the cursor position.
 pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, usize)) {
@@ -39,18 +66,20 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
     let (input, (x, y)) = app.input.layout(width - 3);
     let shown = input.len().min(MAX_INPUT).min(height - 8);
     let skipped = (y + 1).saturating_sub(shown);
-    let menu = menu(app, width, (height - 8 - shown).min(MAX_MENU));
-    // Air above the status line, unless every row counts.
+    // Air below the body, unless every row counts.
     let gap = usize::from(height >= 16);
-    let body_height = height - 5 - gap - shown - menu.len();
+    let room = height - 5 - gap - shown;
+    let menu = menu(app, width, (room - 2).min(MAX_MENU));
+    let queue = queue(app, width, (room - menu.len() - 2).min(MAX_QUEUE));
+    let body_height = room - menu.len() - queue.len();
 
     let body = body(app, width, body_height);
     let below = app.pane().below();
     let mut rows = vec![header(app, width), rule(width, 0)];
     rows.extend(body);
     rows.resize(rows.len() + gap, Row::new());
+    rows.extend(queue);
     rows.extend(menu);
-    rows.push(status(app, width));
     rows.push(rule(width, below));
     let cursor = (3 + x, rows.len() + y - skipped);
     if app.input.is_empty() {
@@ -68,12 +97,13 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
             ]);
         }
     }
-    rows.push(hints(app, width));
+    rows.push(rule(width, 0));
+    rows.push(spread(status(app), hints(app), width));
     (rows, cursor)
 }
 
 fn header(app: &App, columns: usize) -> Row {
-    let mut left = vec![span(" AGENTO ", Ink::Cyan).bold()];
+    let mut left = vec![span(" ", Ink::White)];
     for view in View::ALL {
         let count = match view {
             View::Changes => app.changes.files,
@@ -90,30 +120,28 @@ fn header(app: &App, columns: usize) -> Row {
         } else {
             span(label, Ink::White)
         });
+        left.push(span(" ", Ink::White));
     }
-    let mut right = vec![span(format!("{}  ", app.project), Ink::White).bold()];
+    let mut right = vec![vec![span(format!("{}  ", app.project), Ink::White).bold()]];
     if !app.changes.branch.is_empty() {
-        right.push(span(format!("{}  ", app.changes.branch), Ink::Blue));
-    }
-    if let Link::Ready(model) = &app.link {
-        right.push(span(format!("{} ", model.name()), Ink::Cyan));
+        right.push(vec![span(format!("{}  ", app.changes.branch), Ink::Blue)]);
     }
     spread(left, right, columns)
 }
 
-/// Places one row at the left edge and one at the right. The right one loses
-/// its leading parts if space is short.
-fn spread(left: Row, mut right: Row, columns: usize) -> Row {
+/// Places one row at the left edge and others at the right. If space is
+/// short, the first ones at the right are left out.
+fn spread(left: Row, right: Vec<Row>, columns: usize) -> Row {
     let mut row = fit_row(&left, columns);
     let free = columns - row_width(&row);
-    while !right.is_empty() && row_width(&right) + 2 > free {
-        right.remove(0);
+    let mut first = 0;
+    let mut used: usize = right.iter().map(|r| row_width(r)).sum();
+    while first < right.len() && used + 2 > free {
+        used -= row_width(&right[first]);
+        first += 1;
     }
-    row.push(span(
-        " ".repeat(free - row_width(&right).min(free)),
-        Ink::White,
-    ));
-    row.extend(right);
+    row.push(span(" ".repeat(free - used), Ink::White));
+    row.extend(right.into_iter().skip(first).flatten());
     row
 }
 
@@ -130,72 +158,66 @@ fn rule(columns: usize, below: usize) -> Row {
     ]
 }
 
-fn status(app: &App, columns: usize) -> Row {
-    let waiting = app.waiting();
-    let mut left = match (&app.running, &app.link) {
-        (Some(run), _) => {
-            // One bright dot wanders while work is going on.
-            let frame = (run.started.elapsed().as_millis() / 250 % 3) as usize;
-            let dots: String = (0..3).map(|i| if i == frame { '●' } else { '○' }).collect();
-            vec![
-                span(format!(" {dots} "), Ink::Yellow).bold(),
-                span(
-                    format!(
-                        "Schritt {}/{}  {}  ",
-                        run.step,
-                        app.limits.steps,
-                        seconds(run.started.elapsed())
-                    ),
-                    Ink::White,
-                ),
-                span(phase(&run.phase), Ink::Yellow),
-            ]
+/// What Agento is doing, the model and how full its context window is.
+fn status(app: &App) -> Row {
+    let (text, ink) = state(app);
+    let mut row = vec![span(format!(" ● {text}"), ink)];
+    if let Link::Ready(model) = &app.link {
+        let name = clean(server::title(model.name()));
+        row.push(span(format!("  {name}"), Ink::White));
+        if app.used > 0 {
+            let percent = (app.used as usize * 100 / model.context().max(1)).min(100);
+            let ink = match percent {
+                0..=74 => Ink::Cyan,
+                75..=89 => Ink::Orange,
+                _ => Ink::Red,
+            };
+            row.push(span("  Kontext ", Ink::White));
+            row.push(span(format!("{percent} %"), ink));
         }
-        (None, Link::Connecting) => vec![span(
-            format!(" ○ verbinde mit {}", app.endpoint.url),
-            Ink::Yellow,
-        )],
-        (None, Link::Lost(error)) => vec![span(
-            format!(" ● {} – Agento versucht es weiter", clean(error)),
-            Ink::Red,
-        )],
-        (None, Link::Ready(_)) if app.held && waiting > 0 => {
-            vec![span(" ● angehalten – Enter setzt fort", Ink::Orange)]
-        }
-        (None, Link::Ready(_)) => vec![span(" ● bereit", Ink::Green)],
-    };
-    if waiting > 0 {
-        left.insert(1, span(format!("  {waiting} wartend  "), Ink::Blue));
     }
-
-    let mut right = Row::new();
-    if app.speed > 0.0 {
-        right.push(span(format!("{:.0} Tok/s  ", app.speed), Ink::White));
-    }
-    if let (Link::Ready(model), true) = (&app.link, app.used > 0) {
-        right.extend(gauge(app.used as usize, model.context()));
-    }
-    // The state matters more than the figures.
-    let mut row = spread(fit_row(&left, columns), right, columns);
-    row.retain(|s| !s.text.is_empty());
     row
 }
 
-/// How full the context window is.
-fn gauge(used: usize, total: usize) -> Row {
-    let percent = (used * 100 / total.max(1)).min(100);
-    let filled = percent.div_ceil(10);
-    let ink = match percent {
-        0..=74 => Ink::Cyan,
-        75..=89 => Ink::Orange,
-        _ => Ink::Red,
-    };
-    vec![
-        span("Kontext ", Ink::White),
-        span("━".repeat(filled), ink),
-        span("─".repeat(10 - filled), Ink::Blue),
-        span(format!(" {percent} % "), ink),
-    ]
+fn state(app: &App) -> (String, Ink) {
+    match &app.link {
+        _ if app.running.is_some() => ("arbeitet".into(), Ink::Yellow),
+        Link::Connecting => ("verbindet".into(), Ink::Yellow),
+        Link::Starting(since) => {
+            let mut text = format!("llama.cpp startet  {}", seconds(since.elapsed()));
+            // Takes so long that something may be wrong.
+            if let Some(log) = app.host.log().filter(|_| since.elapsed().as_secs() >= 60) {
+                text += &format!("  Protokoll: {}", log.display());
+            }
+            (text, Ink::Yellow)
+        }
+        Link::Lost(_) if !app.startable().is_empty() && app.endpoint.start.is_empty() => {
+            ("noch kein Modell".into(), Ink::Orange)
+        }
+        Link::Lost(error) => (format!("{} – versucht es weiter", clean(error)), Ink::Red),
+        Link::Ready(_) if app.held && app.waiting().next().is_some() => {
+            ("angehalten".into(), Ink::Orange)
+        }
+        Link::Ready(_) => ("bereit".into(), Ink::Green),
+    }
+}
+
+/// What happens at the moment, shown below the latest step.
+fn activity(app: &App) -> Option<Row> {
+    let run = app.running.as_ref()?;
+    let elapsed = run.started.elapsed();
+    // One bright dot wanders while work is going on.
+    let frame = (elapsed.as_millis() / 250 % 3) as usize;
+    let dots: String = (0..3).map(|i| if i == frame { '●' } else { '○' }).collect();
+    let mut figures = format!("  Schritt {} · {}", run.step, seconds(elapsed));
+    if app.detail && app.speed > 0.0 {
+        figures += &format!(" · {:.0} Tok/s", app.speed);
+    }
+    Some(vec![
+        span(format!("   {dots} "), Ink::Yellow).bold(),
+        span(phase(&run.phase), Ink::Yellow),
+        span(figures, Ink::White),
+    ])
 }
 
 fn phase(phase: &Phase) -> String {
@@ -204,45 +226,61 @@ fn phase(phase: &Phase) -> String {
         Phase::Thinking => "denkt".into(),
         Phase::Answering => "antwortet".into(),
         Phase::Drafting(name, size) => match &**name {
-            "write" | "edit" => format!("schreibt Code  {} Zeichen", number(*size as u64)),
+            "write" | "edit" => format!("schreibt Code, {} Zeichen", number(*size as u64)),
             "done" => "fasst zusammen".into(),
-            _ => "wählt das nächste Werkzeug".into(),
+            _ => "wählt den nächsten Schritt".into(),
         },
-        Phase::Tool(text) => text.clone(),
+        Phase::Tool => "führt aus".into(),
     }
 }
 
-fn hints(app: &App, columns: usize) -> Row {
-    let enter = if app.running.is_some() {
-        "einreihen"
+/// The keys that matter right now, the most important one last.
+fn hints(app: &App) -> Vec<Row> {
+    let detail = ("Strg+O", if app.detail { "weniger" } else { "Details" });
+    let view = ("Tab", "Ansicht");
+    let commands = ("/", "Befehle");
+    let keys = if !app.menu().is_empty() {
+        [("Esc", "schließen"), ("↑↓", "wählen"), ("Enter", "nehmen")]
+    } else if app.running.is_some() {
+        [view, detail, ("Esc", "abbrechen")]
+    } else if app.held && app.waiting().next().is_some() {
+        [view, commands, ("Enter", "fortsetzen")]
     } else {
-        "senden"
+        [detail, view, commands]
     };
-    let mut pairs = vec![("Enter", enter)];
-    if app.running.is_some() {
-        pairs.push(("Esc", "abbrechen"));
-    }
-    pairs.extend([
-        ("/", "Befehle"),
-        ("Tab", "Ansicht"),
-        ("↑↓", "blättern"),
-        ("Strg+O", if app.detail { "weniger" } else { "Details" }),
-    ]);
-    if app.running.is_none() {
-        pairs.push(("Strg+C", "beenden"));
-    }
-    let mut row = vec![span(" ", Ink::White)];
-    for (key, about) in pairs {
-        let part = [
+    keys.map(|(key, about)| {
+        vec![
             span(key, Ink::Cyan).bold(),
             span(format!(" {about}  "), Ink::White),
+        ]
+    })
+    .to_vec()
+}
+
+/// Tasks that wait for the current one or for the model.
+fn queue(app: &App, columns: usize, height: usize) -> Vec<Row> {
+    let waiting: Vec<&Task> = app.waiting().collect();
+    let all = waiting.len() <= height;
+    let shown = if all {
+        waiting.len()
+    } else {
+        height.saturating_sub(1)
+    };
+    let row = |text: String| {
+        let row = [
+            span("   wartet  ", Ink::Blue).bold(),
+            span(text, Ink::White),
         ];
-        if row_width(&row) + row_width(&part) > columns {
-            break;
-        }
-        row.extend(part);
+        fit_row(&row, columns)
+    };
+    let mut rows: Vec<Row> = waiting[..shown]
+        .iter()
+        .map(|task| row(clean(task.text.lines().next().unwrap_or(""))))
+        .collect();
+    if !all && height > 0 {
+        rows.push(row(format!("+{} weitere", waiting.len() - shown)));
     }
-    row
+    rows
 }
 
 fn menu(app: &App, columns: usize, height: usize) -> Vec<Row> {
@@ -273,44 +311,25 @@ fn menu(app: &App, columns: usize, height: usize) -> Vec<Row> {
 }
 
 fn body(app: &mut App, columns: usize, height: usize) -> Vec<Row> {
-    if app.view == View::History {
-        for entry in &mut app.items {
-            let key = (columns, app.detail);
-            if entry.rows.as_ref().is_none_or(|(k, _)| *k != key) {
-                entry.rows = Some((key, item(&entry.item, columns, app.detail)));
-            }
-        }
-    }
-    let welcome;
+    let fresh;
     let all: Vec<&Row> = match app.view {
-        View::History if app.items.is_empty() => {
-            welcome = start(app);
-            welcome.iter().collect()
-        }
         View::History => {
-            let mut all: Vec<&Row> = Vec::new();
-            let mut after_call = false;
-            for entry in &app.items {
-                let rows = entry.rows.as_ref().map_or(&[][..], |(_, rows)| rows);
-                let is_call = matches!(entry.item, Item::Call(_));
-                if !all.is_empty() && !rows.is_empty() && !(after_call && is_call) {
-                    all.push(&BLANK);
-                }
-                if !rows.is_empty() {
-                    after_call = is_call;
-                }
-                all.extend(rows);
-            }
-            all
+            let is_task = |item: &Item| matches!(item, Item::User(_));
+            let current = app.items.iter().rposition(is_task);
+            let columns = columns.min(READABLE);
+            app.past
+                .update(&app.items, current.unwrap_or(0), columns, app.detail);
+            fresh = latest(app, current, columns);
+            app.past.rows.iter().chain(&fresh).collect()
         }
         View::Changes => app.changes.rows.iter().collect(),
         View::Tasks => {
-            welcome = tasks(app, columns);
-            welcome.iter().collect()
+            fresh = tasks(app, columns);
+            fresh.iter().collect()
         }
         View::Help => {
-            welcome = help();
-            welcome.iter().collect()
+            fresh = help();
+            fresh.iter().collect()
         }
     };
     let total = all.len();
@@ -326,36 +345,78 @@ fn body(app: &mut App, columns: usize, height: usize) -> Vec<Row> {
     rows
 }
 
-fn start(app: &App) -> Vec<Row> {
-    let line = |key: &str, about: &str| {
-        vec![
-            span(format!("   {key:<8}"), Ink::Cyan).bold(),
-            span(about, Ink::White),
-        ]
+/// The current task, or the welcome before the first one.
+fn latest(app: &App, current: Option<usize>, columns: usize) -> Vec<Row> {
+    let items = &app.items[current.unwrap_or(0)..];
+    let mut rows = match current {
+        Some(_) => Vec::new(),
+        None => welcome(app),
     };
+    add_block(&mut rows, transcript(items, columns, app.detail));
+    if let Some((text, ink)) = advice(app) {
+        let lines = text.lines();
+        let lines = lines.flat_map(|l| wrap(&[span(l, ink)], columns - 4));
+        let mark = span(" ● ", ink);
+        add_block(&mut rows, indent(lines.collect(), mark, span("   ", ink)));
+    }
+    if let Some(activity) = activity(app) {
+        let step = |item: &&Item| !matches!(item, Item::Thought(_));
+        if matches!(items.iter().rev().find(step), Some(Item::Call(_))) {
+            rows.push(activity);
+        } else {
+            add_block(&mut rows, vec![activity]);
+        }
+    }
+    rows
+}
+
+/// Appends rows below an empty one.
+fn add_block(rows: &mut Vec<Row>, block: Vec<Row>) {
+    if !rows.is_empty() && !block.is_empty() {
+        rows.push(Row::new());
+    }
+    rows.extend(block);
+}
+
+fn welcome(app: &App) -> Vec<Row> {
+    let root = clean(&app.root.display().to_string());
+    let text = "   Beschreibe eine Aufgabe oder stelle eine Frage zum Projekt.";
     vec![
         Row::new(),
         vec![
             span("   Agento ", Ink::Cyan).bold(),
             span(env!("CARGO_PKG_VERSION"), Ink::White),
         ],
-        vec![span(
-            format!("   {}", clean(&app.root.display().to_string())),
-            Ink::Blue,
-        )],
+        vec![span(format!("   {root}"), Ink::Blue)],
         Row::new(),
-        vec![span(
-            "   Beschreibe eine Aufgabe oder stelle eine Frage zum Projekt.",
-            Ink::White,
-        )],
-        Row::new(),
-        line("/", "Befehle anzeigen"),
-        line(
-            "Tab",
-            "zwischen Verlauf, Änderungen, Aufgaben und Hilfe wechseln",
-        ),
-        line("Esc", "laufende Arbeit abbrechen"),
+        vec![span(text, Ink::White)],
     ]
+}
+
+/// What to know or do as long as there is no model.
+fn advice(app: &App) -> Option<(String, Ink)> {
+    let model = server::model_in(&app.endpoint.start).unwrap_or("das Modell");
+    match (&app.link, &app.found) {
+        (Link::Starting(_), _) => {
+            let text = "Du kannst schon schreiben, die Aufgabe beginnt danach.";
+            Some((format!("llama.cpp lädt {model}.\n{text}"), Ink::Yellow))
+        }
+        (Link::Lost(_), Some(found)) if app.endpoint.start.is_empty() => {
+            let (text, ink) = if found.models.is_empty() {
+                let text = "Es läuft kein Modellserver, und Agento findet kein llama.cpp mit \
+                    Modell.\nStarte llama.cpp einmal wie gewohnt. Agento merkt sich den Befehl \
+                    und startet es ab dann selbst.";
+                (text, Ink::Orange)
+            } else {
+                let text = "Welches Modell soll Agento starten? /model zeigt die Auswahl.\n\
+                    Hast du llama.cpp schon eingerichtet? Dann starte es einmal wie gewohnt, \
+                    und Agento übernimmt deine Einstellungen.";
+                (text, Ink::Cyan)
+            };
+            Some((text.into(), ink))
+        }
+        _ => None,
+    }
 }
 
 fn tasks(app: &App, columns: usize) -> Vec<Row> {
@@ -409,7 +470,10 @@ fn help() -> Vec<Row> {
             ("Bild↑ Bild↓", "seitenweise blättern"),
             ("Strg+Pos1, +Ende", "zum Anfang, zum Ende"),
             ("Strg+P, Strg+N", "frühere und spätere Eingaben"),
-            ("Strg+O", "alle Details: Ausgaben, Gedanken des Modells"),
+            (
+                "Strg+O",
+                "alle Details: jeder Schritt, Diffs, Ausgaben, Gedanken",
+            ),
             (
                 "Strg+W, Strg+U",
                 "Wort löschen, Zeile bis zum Cursor löschen",
@@ -445,8 +509,57 @@ fn help() -> Vec<Row> {
     rows
 }
 
-pub fn item(item: &Item, columns: usize, detail: bool) -> Vec<Row> {
-    match item {
+/// The rows of several tasks.
+pub fn transcript(items: &[Item], columns: usize, detail: bool) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut rest = items;
+    while !rest.is_empty() {
+        let next = rest[1..].iter().position(|i| matches!(i, Item::User(_)));
+        let (task, others) = rest.split_at(next.map_or(rest.len(), |n| n + 1));
+        add_block(&mut rows, self::task(task, columns, detail));
+        rest = others;
+    }
+    rows
+}
+
+/// A question and everything that followed. Without details, a finished task
+/// shows only its result, and similar steps in a row share a line.
+fn task(items: &[Item], columns: usize, detail: bool) -> Vec<Row> {
+    let is_done = |i: &Item| matches!(i, Item::End { state, .. } if *state == State::Done);
+    let end = items.iter().position(is_done).filter(|_| !detail);
+    let mut rows = Vec::new();
+    let mut after_call = false;
+    let mut next = 0;
+    while next < items.len() {
+        let at = next;
+        next += 1;
+        let is_call = matches!(items[at], Item::Call(_));
+        let is_task = matches!(items[at], Item::User(_));
+        if !is_task && end.is_some_and(|end| at < end) {
+            continue;
+        }
+        let block = if is_call && !detail {
+            while let Some(Item::Call(_) | Item::Thought(_)) = items.get(next) {
+                next += 1;
+            }
+            steps(&items[at..next], columns)
+        } else {
+            item(items, at, columns, detail)
+        };
+        if after_call && is_call {
+            rows.extend(block);
+        } else {
+            add_block(&mut rows, block);
+        }
+        after_call = is_call;
+    }
+    rows
+}
+
+/// One item of a task. The result also depends on the items before it.
+fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
+    let space = || span("   ", Ink::White);
+    match &items[at] {
         Item::User(text) => {
             let bar = || span(" ▌ ", Ink::Magenta);
             let lines = clean(text);
@@ -466,14 +579,7 @@ pub fn item(item: &Item, columns: usize, detail: bool) -> Vec<Row> {
             indent(rows, bar(), bar())
         }
         Item::Thought(_) => Vec::new(),
-        Item::Text(text) => {
-            let text = prose(text);
-            if text.is_empty() {
-                return Vec::new();
-            }
-            let space = || span("   ", Ink::White);
-            indent(markdown(text, columns - 4), space(), space())
-        }
+        Item::Text(text) => indent(markdown(prose(text), columns - 4), space(), space()),
         Item::Call(call) => self::call(call, columns, detail),
         Item::End {
             state,
@@ -482,18 +588,29 @@ pub fn item(item: &Item, columns: usize, detail: bool) -> Vec<Row> {
             elapsed,
         } => {
             let (title, ink) = match state {
-                State::Done => (" ✓ Fertig", Ink::Green),
-                State::Cancelled => (" ✗ Abgebrochen", Ink::Orange),
-                _ => (" ✗ Fehler", Ink::Red),
+                State::Done => ("✓ Fertig", Ink::Green),
+                State::Cancelled => ("✗ Abgebrochen", Ink::Orange),
+                _ => ("✗ Fehler", Ink::Red),
             };
-            let mut rows = vec![vec![
-                span(title, ink).bold(),
-                span(format!("  {}", figures(stats, *elapsed)), ink),
-            ]];
-            if !text.trim().is_empty() {
-                let space = || span("   ", Ink::White);
-                rows.extend(indent(markdown(text.trim(), columns - 4), space(), space()));
+            let mut figures = figures(stats, *elapsed);
+            if detail {
+                figures += &format!(" · {} Tokens", number(stats.completion_tokens));
             }
+            let title = vec![
+                span(format!("   {title}"), ink).bold(),
+                span(format!("  {figures}"), ink),
+            ];
+            let text = indent(markdown(text.trim(), columns - 4), space(), space());
+            let mut files = files(&items[..at], columns);
+            let mut rows = Vec::new();
+            if *state == State::Done {
+                files.push(title);
+                add_block(&mut rows, text);
+            } else {
+                rows.push(title);
+                rows.extend(text);
+            }
+            add_block(&mut rows, files);
             rows
         }
         Item::Note(text, ink) => {
@@ -504,6 +621,147 @@ pub fn item(item: &Item, columns: usize, detail: bool) -> Vec<Row> {
             indent(rows, span(" ● ", *ink), span("   ", *ink))
         }
     }
+}
+
+impl Call {
+    fn failed(&self) -> bool {
+        let output = self.result.as_ref().map_or("", |(output, _)| output);
+        self.args.is_err() || output.starts_with("error:")
+    }
+
+    fn reads(&self) -> bool {
+        !self.failed() && matches!(&*self.name, "read" | "search")
+    }
+
+    fn argument(&self, key: &str) -> &str {
+        let args = self.args.as_ref().ok();
+        args.and_then(|args| args[key].as_str()).unwrap_or("")
+    }
+
+    /// The file this call has changed.
+    fn file(&self) -> Option<&str> {
+        let changes = !self.failed() && matches!(&*self.name, "write" | "edit");
+        changes.then(|| self.argument("path"))
+    }
+
+    /// Removed and added lines.
+    fn diff(&self) -> Vec<(char, &str)> {
+        match &*self.name {
+            _ if self.failed() => Vec::new(),
+            "edit" => changes(self.argument("old"), self.argument("new")),
+            "write" => changes("", self.argument("content")),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Numbers of added and removed lines, as Git would count them: lines
+    /// that were only replaced by themselves do not matter.
+    fn size(&self) -> (usize, usize) {
+        let (mut added, mut removed) = (0, Vec::new());
+        for (sign, line) in self.diff() {
+            if sign == '−' {
+                removed.push(line);
+            } else if let Some(same) = removed.iter().position(|old| *old == line) {
+                removed.swap_remove(same);
+            } else {
+                added += 1;
+            }
+        }
+        (added, removed.len())
+    }
+
+    /// Whether the next call is more of the same and fits into one row.
+    fn joins(&self, next: &Call) -> bool {
+        let same_file = self.file().is_some() && self.file() == next.file();
+        self.reads() && next.reads() || same_file
+    }
+}
+
+/// One row for each step of a task, errors aside.
+fn steps(items: &[Item], columns: usize) -> Vec<Row> {
+    let calls: Vec<&Call> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Call(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    let groups = calls.chunk_by(|a, b| a.joins(b));
+    let rows = groups.flat_map(|group| match group {
+        [first, ..] if first.reads() => vec![reading(group, columns)],
+        [first, ..] if first.file().is_some() => {
+            let sizes = group.iter().map(|call| call.size());
+            let (added, removed) = sizes.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            vec![step(first, counts(added, removed), columns)]
+        }
+        _ => group
+            .iter()
+            .flat_map(|c| self::call(c, columns, false))
+            .collect(),
+    });
+    rows.collect()
+}
+
+/// Everything that was read in one go, as far as it fits.
+fn reading(calls: &[&Call], columns: usize) -> Row {
+    let searches = calls.iter().all(|call| call.name == "search");
+    let (verb, ink) = verb(if searches { "search" } else { "read" });
+    let mut names: Vec<String> = Vec::new();
+    for call in calls {
+        let name = match &*call.name {
+            "search" => format!("„{}“", line(call.argument("pattern"))),
+            _ => line(call.argument("path")),
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let free = columns.saturating_sub(VERB + 1);
+    let mut text = String::new();
+    for (i, name) in names.iter().enumerate() {
+        let comma = if i == 0 { "" } else { ", " };
+        if i > 0 && width(&text) + width(name) + 7 > free {
+            text += &format!(" +{}", names.len() - i);
+            break;
+        }
+        text += &format!("{comma}{name}");
+    }
+    vec![head(verb, ink), span(fit(&text, free), Ink::White)]
+}
+
+/// The files a task has changed.
+fn files(items: &[Item], columns: usize) -> Vec<Row> {
+    let mut files: Vec<(String, usize, usize)> = Vec::new();
+    for item in items {
+        let Item::Call(call) = item else { continue };
+        let Some(name) = call.file().map(line) else {
+            continue;
+        };
+        let (added, removed) = call.size();
+        match files.iter_mut().find(|(known, ..)| *known == name) {
+            Some(file) => *file = (name, file.1 + added, file.2 + removed),
+            None => files.push((name, added, removed)),
+        }
+    }
+    let longest = files.iter().map(|(name, ..)| width(name)).max();
+    let longest = longest.unwrap_or(0).min(columns / 2);
+    let row = |(name, added, removed): (String, usize, usize)| {
+        let name = fit(&name, longest);
+        let pad = " ".repeat(longest - width(&name));
+        let mut row = vec![span(format!("   {name}{pad}"), Ink::Orange)];
+        row.extend(counts(added, removed));
+        row
+    };
+    files.into_iter().map(row).collect()
+}
+
+/// Numbers of added and removed lines, if there are any.
+pub fn counts(added: usize, removed: usize) -> Row {
+    [('+', added, Ink::Green), ('−', removed, Ink::Red)]
+        .into_iter()
+        .filter(|(_, count, _)| *count > 0)
+        .map(|(sign, count, ink)| span(format!("  {sign}{count}"), ink))
+        .collect()
 }
 
 fn verb(name: &str) -> (&str, Ink) {
@@ -517,9 +775,22 @@ fn verb(name: &str) -> (&str, Ink) {
     }
 }
 
-/// A call in a few words, for the status line.
-pub fn describe(name: &str, args: &Args) -> String {
-    format!("{} {}", verb(name).0, target(name, args))
+/// Width of the column with the verbs.
+const VERB: usize = 14;
+
+fn head(verb: &str, ink: Ink) -> Span {
+    span(format!("   {verb:<10} "), ink).bold()
+}
+
+/// What a call does to what, with remarks behind it.
+fn step(call: &Call, tail: Row, columns: usize) -> Row {
+    let (verb, ink) = verb(&call.name);
+    let head = head(verb, ink);
+    let free = columns.saturating_sub(width(&head.text) + row_width(&tail) + 1);
+    let target = span(fit(&target(&call.name, &call.args), free), Ink::White);
+    let mut row = vec![head, target];
+    row.extend(tail);
+    row
 }
 
 fn target(name: &str, args: &Args) -> String {
@@ -542,35 +813,25 @@ fn target(name: &str, args: &Args) -> String {
         }
         _ => get("path").to_string(),
     };
-    clean(&text).replace('\n', " ")
+    line(&text)
+}
+
+/// Foreign text as a single line.
+fn line(text: &str) -> String {
+    clean(text).replace('\n', " ")
 }
 
 pub fn call(call: &Call, columns: usize, detail: bool) -> Vec<Row> {
-    let (verb, ink) = verb(&call.name);
-    let head = span(format!("   {verb:<10} "), ink).bold();
-    let empty = serde_json::Value::Null;
-    let args = call.args.as_ref().unwrap_or(&empty);
-    let get = |key: &str| args[key].as_str().unwrap_or("");
+    let ink = verb(&call.name).1;
     let output = call.result.as_ref().map_or("", |(output, _)| output);
-    let failed = output.starts_with("error:");
+    let failed = call.failed();
     let code = output
         .strip_prefix("exit code ")
         .and_then(|rest| rest.lines().next())
         .filter(|code| *code != "0");
 
-    let diff = match &*call.name {
-        _ if failed => Vec::new(),
-        "edit" => changes(get("old"), get("new")),
-        "write" => changes("", get("content")),
-        _ => Vec::new(),
-    };
-    let mut tail = Row::new();
-    for (sign, ink) in [('+', Ink::Green), ('−', Ink::Red)] {
-        let count = diff.iter().filter(|(s, _)| *s == sign).count();
-        if count > 0 {
-            tail.push(span(format!("  {sign}{count}"), ink));
-        }
-    }
+    let (added, removed) = call.size();
+    let mut tail = counts(added, removed);
     if let Some((_, elapsed)) = call.result.as_ref().filter(|(_, d)| d.as_secs() >= 1) {
         tail.push(span(format!("  {}", seconds(*elapsed)), Ink::Yellow));
     }
@@ -579,40 +840,35 @@ pub fn call(call: &Call, columns: usize, detail: bool) -> Vec<Row> {
     } else if let Some(code) = code {
         tail.push(span(format!("  ✗ Code {code}"), Ink::Red).bold());
     }
-    let free = columns.saturating_sub(width(&head.text) + row_width(&tail) + 1);
-    let target = span(fit(&target(&call.name, &call.args), free), Ink::White);
-    let mut rows = vec![vec![head, target]];
-    rows[0].extend(tail);
+    let mut rows = vec![step(call, tail, columns)];
 
-    let limit = if detail { DETAILED } else { BRIEF };
-    if call.name == "edit" || (call.name == "write" && detail) {
-        let diff = diff.iter().map(|(sign, line)| {
-            let ink = if *sign == '+' { Ink::Green } else { Ink::Red };
+    let changes = matches!(&*call.name, "write" | "edit");
+    if changes && detail {
+        let diff = call.diff().into_iter().map(|(sign, line)| {
+            let ink = if sign == '+' { Ink::Green } else { Ink::Red };
             vec![span(format!("     {sign} {}", clean(line)), ink)]
         });
-        push_limited(&mut rows, diff.collect(), limit, false);
+        push_limited(&mut rows, diff.collect(), DETAILED, false);
     }
     let bar = |ink| span("   │ ", ink);
     if failed {
         let text = clean(output.trim_start_matches("error:").trim());
         let lines = text.lines().map(|l| vec![bar(Ink::Red), span(l, Ink::Red)]);
-        push_limited(
-            &mut rows,
-            lines.collect(),
-            if detail { limit } else { 3 },
-            false,
-        );
-    } else if detail && call.name != "write" && call.name != "edit" {
-        if call.name == "shell" && get("command").trim().contains('\n') {
-            let command = clean(get("command").trim());
+        // The model corrects itself; the reason is enough.
+        let limit = if detail { DETAILED } else { 1 };
+        rows.extend(lines.take(limit));
+    } else if detail && !changes {
+        let command = call.argument("command").trim();
+        if command.contains('\n') {
+            let command = clean(command);
             let lines = command
                 .lines()
                 .map(|l| vec![bar(Ink::Yellow), span(l, Ink::Yellow)]);
-            push_limited(&mut rows, lines.collect(), limit, false);
+            push_limited(&mut rows, lines.collect(), DETAILED, false);
         }
         let text = clean(output);
         let lines = text.lines().map(|l| vec![bar(ink), span(l, Ink::White)]);
-        push_limited(&mut rows, lines.collect(), limit, false);
+        push_limited(&mut rows, lines.collect(), DETAILED, false);
     } else if code.is_some() {
         // The last lines usually say what went wrong.
         let text = clean(output);
@@ -795,12 +1051,7 @@ fn figures(stats: &Stats, elapsed: Duration) -> String {
     } else {
         "Schritte"
     };
-    format!(
-        "{} {steps} · {} · {} Tokens",
-        stats.steps,
-        seconds(elapsed),
-        number(stats.completion_tokens)
-    )
+    format!("{} {steps} · {}", stats.steps, seconds(elapsed))
 }
 
 fn seconds(d: Duration) -> String {
@@ -866,14 +1117,97 @@ mod tests {
             args: Ok(json!({ "path": "a.rs", "old": "a\nb\nc", "new": "a\nx\ny\nc" })),
             result: Some(("edited a.rs".into(), Duration::ZERO)),
         };
-        let rows = text(&call(&edit, 60, false));
-        assert_eq!(rows[0], "   ändern     a.rs  +2  −1");
+        assert_eq!(
+            text(&call(&edit, 60, false)),
+            ["   ändern     a.rs  +2  −1"]
+        );
+        let rows = text(&call(&edit, 60, true));
         assert_eq!(rows[1..], ["     − b", "     + x", "     + y"]);
 
-        edit.result = Some(("error: `old` not found".into(), Duration::ZERO));
+        edit.args = Ok(json!({ "path": "a.rs", "old": "a\nb", "new": "x\na\nb\ny" }));
+        assert_eq!(edit.size(), (2, 0));
+
+        edit.result = Some(("error: `old` not found\nmore".into(), Duration::ZERO));
         let rows = text(&call(&edit, 60, false));
-        assert_eq!(rows[0], "   ändern     a.rs  ✗");
-        assert_eq!(rows[1], "   │ `old` not found");
+        assert_eq!(rows, ["   ändern     a.rs  ✗", "   │ `old` not found"]);
+    }
+
+    fn done(name: &str, args: serde_json::Value) -> Item {
+        Item::Call(Call {
+            name: name.into(),
+            args: Ok(args),
+            result: Some(("ok".into(), Duration::ZERO)),
+        })
+    }
+
+    #[test]
+    fn similar_steps_share_a_row() {
+        let edit = |path: &str| done("edit", json!({ "path": path, "old": "a", "new": "b\nc" }));
+        let items = [
+            done("read", json!({ "path": "a.rs" })),
+            done("read", json!({ "path": "a.rs", "start": 200 })),
+            Item::Thought("hm".into()),
+            done("search", json!({ "pattern": "fn\nx" })),
+            edit("a.rs"),
+            edit("a.rs"),
+            edit("b.rs"),
+            done("search", json!({ "pattern": "y" })),
+        ];
+        let expected = [
+            "   lesen      a.rs, „fn x“",
+            "   ändern     a.rs  +4  −2",
+            "   ändern     b.rs  +2  −1",
+            "   suchen     „y“",
+        ];
+        assert_eq!(text(&transcript(&items, 60, false)), expected);
+        assert!(transcript(&items, 60, true).len() > 12);
+
+        let many: Vec<Item> = (0..30)
+            .map(|i| done("read", json!({ "path": format!("src/{i}.rs") })))
+            .collect();
+        let rows = text(&transcript(&many, 40, false));
+        assert_eq!(rows, ["   lesen      src/0.rs, src/1.rs +28"]);
+    }
+
+    #[test]
+    fn finished_tasks_are_folded() {
+        let end = |state| Item::End {
+            state,
+            text: "Ist **da**.".into(),
+            stats: Stats {
+                steps: 2,
+                ..Stats::default()
+            },
+            elapsed: Duration::from_secs(12),
+        };
+        let mut items = vec![
+            Item::User("Baue".into()),
+            Item::Text("Ich beginne.".into()),
+            done("write", json!({ "path": "a.txt", "content": "1\n2\n" })),
+            done("write", json!({ "path": "lang.txt", "content": "1\n" })),
+            end(State::Done),
+            Item::Note("Hinweis".into(), Ink::Cyan),
+        ];
+        let expected = [
+            " ▌ Baue",
+            "",
+            "   Ist da.",
+            "",
+            "   a.txt     +2",
+            "   lang.txt  +1",
+            "   ✓ Fertig  2 Schritte · 12 s",
+            "",
+            " ● Hinweis",
+        ];
+        assert_eq!(text(&transcript(&items, 60, false)), expected);
+        let all = text(&transcript(&items, 60, true));
+        assert!(all.contains(&"   Ich beginne.".to_string()));
+
+        // What went wrong stays visible.
+        items[4] = end(State::Failed);
+        let rows = text(&transcript(&items, 60, false));
+        assert!(rows.contains(&"   schreiben  a.txt  +2".to_string()));
+        assert!(rows.contains(&"   ✗ Fehler  2 Schritte · 12 s".to_string()));
     }
 
     #[test]
@@ -897,6 +1231,5 @@ mod tests {
         assert_eq!(number(12), "12");
         assert_eq!(seconds(Duration::from_millis(1260)), "1,3 s");
         assert_eq!(seconds(Duration::from_secs(95)), "1:35 min");
-        assert_eq!(text(&[gauge(330, 1000)]), ["Kontext ━━━━────── 33 % "]);
     }
 }

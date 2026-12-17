@@ -25,14 +25,41 @@ agento update --check   # nur nachsehen
 
 ## Benutzung
 
-Im Projektverzeichnis, mit laufendem llama.cpp-Server (oder einem anderen Server mit OpenAI-kompatibler Schnittstelle):
+Im Projektverzeichnis:
 
 ```sh
-agento                                        # Server unter http://localhost:8080/v1
-agento --url http://192.168.0.20:8080/v1      # anderer Server
+agento
 ```
 
-Das öffnet die Oberfläche. Dort eine Aufgabe oder Frage eintippen und mit Enter senden. Weitere Eingaben reihen sich ein, solange der Agent arbeitet.
+Das öffnet die Oberfläche und startet llama.cpp, falls es noch nicht läuft. Dort eine Aufgabe oder Frage eintippen und mit Enter senden. Das geht schon, während das Modell lädt. Weitere Eingaben reihen sich ein, solange der Agent arbeitet.
+
+Ist eine Aufgabe fertig, bleiben im Verlauf die Frage, die Antwort und die geänderten Dateien stehen. Strg+O zeigt jeden Schritt, die Ansicht „Änderungen“ die Diffs.
+
+### Start von llama.cpp
+
+1. Läuft schon ein Server, benutzt Agento ihn. Ohne eingestellte Adresse sucht es auf Port 8080 und 9931, den Standardports von llama.cpp.
+2. Sonst führt es den gemerkten Startbefehl aus.
+3. Ist keiner bekannt, sucht es `llama-server` und GGUF-Modelle an den üblichen Orten. Ein einziges Modell startet sofort, bei mehreren wählst du.
+
+**llama.cpp ist schon eingerichtet?** Starte es einmal wie gewohnt und öffne dann `agento`. Agento übernimmt Programm, Parameter, Arbeitsverzeichnis und llama.cpp-Umgebungsvariablen und startet den Server ab dann genauso.
+
+Beim Schließen beendet Agento nur den Server, den es selbst gestartet hat. Der Startbefehl steht in deiner eigenen Konfiguration, `~/.config/agento/agento.toml` oder unter Windows `%APPDATA%\agento\agento.toml`:
+
+```toml
+[[endpoint]]
+url = "http://127.0.0.1:8080/v1"
+start = ["llama-server", "-m", "/models/qwen4.gguf", "--port", "8080", "--jinja"]
+```
+
+Agento überschreibt einen gemerkten Befehl nie. Zum Ändern die Datei bearbeiten oder `start` löschen. Daneben liegt `server.log` mit der Ausgabe des letzten Starts.
+
+Ein Server auf einem anderen Rechner oder mit anderer Software (OpenAI-kompatible Schnittstelle) braucht nur die Adresse:
+
+```sh
+agento --url http://192.168.0.20:8080/v1
+```
+
+### Tasten und Befehle
 
 | Taste | Wirkung |
 |---|---|
@@ -41,14 +68,15 @@ Das öffnet die Oberfläche. Dort eine Aufgabe oder Frage eintippen und mit Ente
 | Tab | Ansicht wechseln: Verlauf, Änderungen, Aufgaben, Hilfe |
 | ↑ ↓, Bild↑ Bild↓ | blättern |
 | Strg+P, Strg+N | frühere und spätere Eingaben |
-| Strg+O | alle Details: Ausgaben, Gedanken des Modells |
+| Strg+O | alle Details: jeder Schritt, Diffs, Ausgaben, Gedanken des Modells |
 | Strg+C | abbrechen, Eingabe leeren, beenden |
 
 | Befehl | Wirkung |
 |---|---|
 | `/new` | neues Gespräch: Verlauf, Kontext und Warteschlange leeren |
 | `/undo` | Änderungen der letzten Aufgabe zurücknehmen, soweit sie mit `write` und `edit` entstanden |
-| `/model`, `/server` | Modell oder Modellserver wechseln |
+| `/model` | Modell wechseln; startet auch Modelle, die auf diesem Rechner liegen |
+| `/server` | Modellserver wechseln |
 | `/steps`, `/tools` | Schrittlimit, Modus der Tool-Aufrufe |
 | `/save` | Server und Modell in `agento.toml` sichern |
 | `/export` | Verlauf in `.agento/verlauf.txt` sichern |
@@ -60,7 +88,9 @@ Für Skripte gibt es denselben Agenten ohne Oberfläche. Das Ergebnis steht auf 
 agento task "Schreibe einen Test für die Funktion parse"
 ```
 
-Dauerhaft in `agento.toml` im Projektverzeichnis:
+### Konfiguration
+
+Einstellungen für ein Projekt stehen in `agento.toml` im Projektverzeichnis, Einstellungen für alle Projekte in deiner eigenen Konfiguration (siehe oben). Das Projekt hat Vorrang. Ein Startbefehl ist in einem Projekt nicht erlaubt, damit ein fremdes Repository keine Programme starten kann.
 
 ```toml
 [[endpoint]]
@@ -86,4 +116,4 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.2.0`.
+Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.3.0`.

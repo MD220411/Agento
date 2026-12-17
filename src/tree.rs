@@ -11,6 +11,15 @@ impl Tree {
         Tree(group(child))
     }
 
+    /// Makes sure that the command does not outlive Agento, even if that is
+    /// killed. On Linux this covers closing the terminal, but no more.
+    pub fn bind(&self) {
+        #[cfg(windows)]
+        if let Some(group) = &self.0 {
+            bind(group);
+        }
+    }
+
     pub fn kill(&mut self) {
         if let Some(group) = self.0.take() {
             stop(group);
@@ -77,5 +86,28 @@ fn stop(group: Group) {
     // SAFETY: the handle is open until the end of this function.
     unsafe {
         TerminateJobObject(group.as_raw_handle(), 1);
+    }
+}
+
+/// Windows stops everything in the job once its last handle is closed, which
+/// also happens when the owner of the handle dies.
+#[cfg(windows)]
+fn bind(group: &Group) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the handle is open, and the pointer and size describe `limits`.
+    unsafe {
+        SetInformationJobObject(
+            group.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            size_of_val(&limits) as u32,
+        );
     }
 }

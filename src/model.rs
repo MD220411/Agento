@@ -50,7 +50,7 @@ impl Model {
             .await
             .map_err(|_| format!("Kein Modellserver unter {} erreichbar", ep.url))?
             .error_for_status()
-            .map_err(|e| format!("Modellserver nicht bereit: {e}"))?
+            .map_err(|e| format!("Kein Modellserver unter {}: {e}", ep.url))?
             .json()
             .await?;
         let models = list["data"].as_array().map_or(&[][..], Vec::as_slice);
@@ -79,6 +79,10 @@ impl Model {
             slots,
             served,
         })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.ep.url
     }
 
     pub fn name(&self) -> &str {

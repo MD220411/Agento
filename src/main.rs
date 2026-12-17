@@ -1,5 +1,6 @@
 mod config;
 mod model;
+mod server;
 mod tools;
 mod tree;
 mod ui;
@@ -7,7 +8,7 @@ mod update;
 mod worker;
 
 use clap::{Parser, Subcommand};
-use config::{Endpoint, Result, ToolMode};
+use config::{Config, Endpoint, Result, ToolMode};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -53,7 +54,7 @@ struct Options {
     /// Konfigurationsdatei [Standard: agento.toml im Projektverzeichnis]
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Modellserver [Standard: aus der Konfiguration, sonst http://localhost:8080/v1]
+    /// Modellserver [Standard: aus der Konfiguration, sonst llama.cpp auf diesem Rechner]
     #[arg(long)]
     url: Option<String>,
     /// Modellname [Standard: das erste Modell, das der Server meldet]
@@ -78,18 +79,34 @@ impl Options {
         let root: PathBuf = std::path::absolute(&self.dir)?.components().collect();
         let path = self.config.unwrap_or_else(|| root.join("agento.toml"));
         let config = config::load(&path)?;
-        let mut limits = config.limits;
+        let user = config::user_dir();
+        let shared = match &user {
+            Some(dir) => config::load(&config::user_file(dir))?,
+            None => Config::default(),
+        };
+        if config.endpoints.iter().any(|e| !e.start.is_empty()) {
+            let place = user.map_or_else(String::new, |dir| {
+                format!(" Trage ihn in {} ein.", config::user_file(&dir).display())
+            });
+            return Err(format!(
+                "{}: Ein Projekt darf keinen Startbefehl (`start`) enthalten.{place}",
+                path.display()
+            )
+            .into());
+        }
+        let mut limits = config.limits.or(shared.limits.clone()).unwrap_or_default();
         if let Some(steps) = self.steps {
             limits.steps = steps;
         }
         let mut endpoint = match self.url {
             Some(url) => Endpoint::new(url),
-            None => config
-                .endpoints
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| Endpoint::new(config::DEFAULT_URL.into())),
+            None => {
+                let mut known = config.endpoints.iter().chain(&shared.endpoints);
+                let first = known.next().cloned();
+                first.unwrap_or_else(|| Endpoint::new(String::new()))
+            }
         };
+        endpoint.start = config::start_for(&shared, &endpoint.url);
         if let Some(model) = self.model {
             endpoint.model = model;
         }
@@ -102,6 +119,7 @@ impl Options {
         Ok(Setup {
             root,
             config: path,
+            user,
             endpoint,
             limits,
         })
@@ -137,9 +155,55 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// Completes when the terminal window is closed or the system shuts down, so
+/// that everything Agento has started can be stopped as on a normal exit.
+pub async fn closing() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let hangup = signal(SignalKind::hangup());
+        let terminate = signal(SignalKind::terminate());
+        if let (Ok(mut hangup), Ok(mut terminate)) = (hangup, terminate) {
+            tokio::select! {
+                _ = hangup.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(mut close) = tokio::signal::windows::ctrl_close() {
+        close.recv().await;
+        return;
+    }
+    std::future::pending().await
+}
+
 async fn run_task(task: &str, options: Options) -> Result<()> {
-    let setup = options.setup()?;
-    let model = Arc::new(model::Model::connect(setup.endpoint).await?);
+    let mut setup = options.setup()?;
+    // Cancelling here instead of by the signal stops running commands and
+    // the model server too.
+    let stop = async {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = closing() => {}
+        }
+    };
+    tokio::pin!(stop);
+
+    let host = server::Host::new(setup.user);
+    let loading = || eprintln!("llama.cpp startet …");
+    let model = tokio::select! {
+        result = host.connect(&mut setup.endpoint, &loading) => match result {
+            Ok(model) => Arc::new(model),
+            Err(e) if e.absent => {
+                let hint = "Öffne einmal `agento`, um llama.cpp einzurichten.";
+                return Err(format!("{}. {hint}", e.text).into());
+            }
+            Err(e) => return Err(e.text.into()),
+        },
+        () = &mut stop => return Err("abgebrochen".into()),
+    };
     eprintln!("Modell {}, Kontext {}", model.name(), model.context());
     let tools = Arc::new(tools::Tools::new(setup.root, &setup.limits));
     let mut session = Session::new(model, tools, setup.limits, false);
@@ -167,10 +231,9 @@ async fn run_task(task: &str, options: Options) -> Result<()> {
         }
         _ => {}
     };
-    // Cancelling here instead of by the signal stops running commands too.
     let result = tokio::select! {
         result = session.run(task, &emit) => result,
-        _ = tokio::signal::ctrl_c() => Err("abgebrochen".into()),
+        () = &mut stop => Err("abgebrochen".into()),
     };
     let stats = &session.stats;
     eprintln!(

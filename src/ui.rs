@@ -4,8 +4,9 @@ mod input;
 pub mod screen;
 pub mod view;
 
-use crate::config::{Endpoint, Limits, Result, ToolMode};
+use crate::config::{self, Endpoint, Limits, Result, ToolMode};
 use crate::model::Model;
+use crate::server::{self, Failure, Found, Host};
 use crate::tools::Tools;
 use crate::worker::{self, Session, Stats};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -24,6 +25,8 @@ use tokio::task::AbortHandle;
 pub struct Setup {
     pub root: PathBuf,
     pub config: PathBuf,
+    /// The folder with the user's own config.
+    pub user: Option<PathBuf>,
     pub endpoint: Endpoint,
     pub limits: Limits,
 }
@@ -34,7 +37,12 @@ enum Msg {
     /// The terminal is gone.
     Closed,
     /// Result of a connection attempt and the number of the server change.
-    Link(usize, Result<Arc<Model>>),
+    Link(usize, std::result::Result<Arc<Model>, Failure>),
+    /// The server is being started.
+    Starting(usize),
+    /// The command of a server that somebody else has started.
+    Running(usize, Option<Vec<String>>),
+    Found(Found),
     Agent(worker::Event),
     /// The result is missing if the task was cancelled.
     Finished(Box<Session>, Option<Result<String>>),
@@ -53,7 +61,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "",
         "Dateiänderungen der letzten Aufgabe zurücknehmen",
     ),
-    ("model", "<Name>", "Modell wechseln"),
+    ("model", "<Name>", "Modell wechseln oder starten"),
     ("server", "<Adresse>", "Modellserver wechseln"),
     ("steps", "<Zahl>", "Schrittlimit je Aufgabe"),
     ("tools", "<Modus>", "Tool-Aufrufe: native oder text"),
@@ -123,6 +131,7 @@ impl Pane {
 
 enum Link {
     Connecting,
+    Starting(Instant),
     Ready(Arc<Model>),
     Lost(String),
 }
@@ -147,7 +156,7 @@ enum Phase {
     Thinking,
     Answering,
     Drafting(String, usize),
-    Tool(String),
+    Tool,
 }
 
 struct Run {
@@ -172,18 +181,14 @@ pub enum Item {
     Note(String, Ink),
 }
 
-/// An item and its rows for a width and level of detail.
-struct Entry {
-    item: Item,
-    rows: Option<((usize, bool), Vec<Row>)>,
-}
-
 /// The state of the project according to Git.
 #[derive(Default)]
 struct Changes {
     files: usize,
     branch: String,
     rows: Vec<Row>,
+    /// Positions of the file names in `rows`.
+    titles: Vec<usize>,
 }
 
 /// The state of the interface.
@@ -191,6 +196,13 @@ pub struct App {
     root: PathBuf,
     project: String,
     config: PathBuf,
+    user: Option<PathBuf>,
+    host: Arc<Host>,
+    /// Models that could be started, once somebody has looked for them.
+    found: Option<Found>,
+    searching: bool,
+    /// The start command is new and worth keeping if it works.
+    untested: bool,
     /// As configured; the model in `link` has the missing parts filled in.
     endpoint: Endpoint,
     limits: Limits,
@@ -205,7 +217,8 @@ pub struct App {
     /// After a cancelled or failed task the queue waits for the human.
     held: bool,
     running: Option<Run>,
-    items: Vec<Entry>,
+    items: Vec<Item>,
+    past: view::Past,
     /// Calls without a result yet: their number and position in `items`.
     calls: Vec<(usize, usize)>,
     input: Input,
@@ -234,6 +247,9 @@ pub async fn run(setup: Setup) -> Result<()> {
     // While an agent works, the screen is refreshed at a fixed rate, however
     // fast the model writes. Otherwise it changes only with input.
     let mut tick = tokio::time::interval(Duration::from_millis(80));
+    let closing = crate::closing();
+    tokio::pin!(closing);
+    let mut closed = false;
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !app.quit {
         let (width, height) = crossterm::terminal::size()?;
@@ -250,12 +266,23 @@ pub async fn run(setup: Setup) -> Result<()> {
                         break;
                     }
                 }
-                _ = tick.tick(), if app.running.is_some() => break,
+                _ = tick.tick(), if app.is_busy() => break,
+                () = &mut closing => {
+                    (app.quit, closed) = (true, true);
+                    break;
+                }
             }
         }
     }
     drop(screen);
-    app.farewell();
+    if let Some(connecting) = app.connecting.take() {
+        connecting.abort();
+    }
+    app.host.stop().await;
+    // Nobody could read it any more.
+    if !closed {
+        app.farewell();
+    }
     Ok(())
 }
 
@@ -309,6 +336,11 @@ impl App {
             root: setup.root,
             project: clean(&project),
             config: setup.config,
+            host: Arc::new(Host::new(setup.user.clone())),
+            user: setup.user,
+            found: None,
+            searching: false,
+            untested: false,
             endpoint: setup.endpoint,
             limits: setup.limits,
             link: Link::Connecting,
@@ -320,6 +352,7 @@ impl App {
             held: false,
             running: None,
             items: Vec::new(),
+            past: view::Past::default(),
             calls: Vec::new(),
             input: Input::default(),
             selected: 0,
@@ -339,16 +372,22 @@ impl App {
         }
     }
 
-    /// Connects to the configured server, trying again until it answers.
+    /// Connects to the configured server, starting it if necessary and trying
+    /// again until it answers.
     fn connect(&mut self) {
         self.link = Link::Connecting;
         self.links += 1;
-        let (number, endpoint, tx) = (self.links, self.endpoint.clone(), self.tx.clone());
+        let (number, tx, host) = (self.links, self.tx.clone(), self.host.clone());
+        let mut endpoint = self.endpoint.clone();
         let connecting = tokio::spawn(async move {
+            let loading = || {
+                let _ = tx.send(Msg::Starting(number));
+            };
             loop {
-                let result = Model::connect(endpoint.clone()).await.map(Arc::new);
+                let result = host.connect(&mut endpoint, &loading).await;
                 let connected = result.is_ok();
-                if tx.send(Msg::Link(number, result)).is_err() || connected {
+                let msg = Msg::Link(number, result.map(Arc::new));
+                if tx.send(msg).is_err() || connected {
                     break;
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -357,6 +396,102 @@ impl App {
         if let Some(previous) = self.connecting.replace(connecting.abort_handle()) {
             previous.abort();
         }
+    }
+
+    fn connected(&mut self, model: Arc<Model>) {
+        self.endpoint.url = model.url().into();
+        self.link = Link::Ready(model);
+        let port = config::local_port(&self.endpoint.url);
+        if self.untested {
+            self.keep_start();
+        } else if let Some(port) = port.filter(|_| self.endpoint.start.is_empty()) {
+            let (number, tx) = (self.links, self.tx.clone());
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.send(Msg::Running(number, server::running(port)));
+            });
+        }
+        self.start();
+    }
+
+    fn disconnected(&mut self, failure: Failure) {
+        // The first line says what, the others why.
+        let title = failure.text.lines().next().unwrap_or("").to_string();
+        if title != failure.text {
+            self.note(&failure.text, Ink::Red);
+            self.note("Mit /model startest du ein anderes Modell.", Ink::Cyan);
+        }
+        self.link = Link::Lost(title);
+        if failure.absent && self.endpoint.start.is_empty() && self.found.is_none() {
+            self.search();
+        }
+    }
+
+    /// Looks for models on this computer.
+    fn search(&mut self) {
+        if !std::mem::replace(&mut self.searching, true) {
+            let (url, tx) = (self.endpoint.url.clone(), self.tx.clone());
+            tokio::spawn(async move {
+                let _ = tx.send(Msg::Found(server::search(&url).await));
+            });
+        }
+    }
+
+    /// Starts the only model there is, or lets the human choose.
+    fn choose(&mut self, found: Found) {
+        let models = found.models.clone();
+        self.found = Some(found);
+        self.searching = false;
+        if matches!(self.link, Link::Ready(_)) || !self.endpoint.start.is_empty() {
+            return;
+        }
+        match &models[..] {
+            [] => {}
+            [model] => self.launch(model),
+            _ if self.input.is_empty() => self.input.set("/model "),
+            _ => {}
+        }
+    }
+
+    /// Starts llama.cpp with a model, in place of one Agento has started before.
+    fn launch(&mut self, model: &Path) {
+        let Some(found) = &self.found else { return };
+        self.endpoint.url = found.url.clone();
+        self.endpoint.start = found.command(model);
+        self.endpoint.model.clear();
+        self.endpoint.context = 0;
+        self.untested = true;
+        self.connect();
+    }
+
+    /// Writes the start command to the user's config, so that the next start
+    /// needs no question.
+    fn keep_start(&mut self) {
+        self.untested = false;
+        let Some(dir) = &self.user else { return };
+        let path = config::user_file(dir).display().to_string();
+        match config::remember_start(dir, &self.endpoint.url, &self.endpoint.start) {
+            Ok(true) => {
+                let text = "Agento startet llama.cpp ab jetzt selbst, so wie es gerade läuft.";
+                self.note(&format!("{text}\nGespeichert in {path}"), Ink::Green);
+            }
+            Ok(false) => {
+                let text = "Gilt, bis du Agento beendest. Dauerhaft: `start` ändern in";
+                self.note(&format!("{text} {path}"), Ink::Cyan);
+            }
+            Err(e) => self.note(&format!("Startbefehl nicht gespeichert: {e}"), Ink::Red),
+        }
+    }
+
+    /// Models that Agento can start because no foreign server is in the way.
+    fn startable(&self) -> &[PathBuf] {
+        let free = !matches!(self.link, Link::Ready(_)) || self.host.is_running();
+        let found = self.found.as_ref().filter(|_| free);
+        found.map_or(&[], |found| &found.models)
+    }
+
+    /// Whether the screen changes without input.
+    fn is_busy(&self) -> bool {
+        self.running.is_some() || matches!(self.link, Link::Starting(_))
     }
 
     fn load_changes(&self) {
@@ -377,13 +512,18 @@ impl App {
             Msg::Input(_) => {}
             Msg::Closed => self.quit = true,
             Msg::Link(number, result) if number == self.links => match result {
-                Ok(model) => {
-                    self.link = Link::Ready(model);
-                    self.start();
-                }
-                Err(e) => self.link = Link::Lost(e.to_string()),
+                Ok(model) => self.connected(model),
+                Err(failure) => self.disconnected(failure),
             },
-            Msg::Link(..) => {}
+            Msg::Starting(number) if number == self.links => {
+                self.link = Link::Starting(Instant::now());
+            }
+            Msg::Running(number, Some(command)) if number == self.links => {
+                self.endpoint.start = command;
+                self.keep_start();
+            }
+            Msg::Link(..) | Msg::Starting(_) | Msg::Running(..) => {}
+            Msg::Found(found) => self.choose(found),
             Msg::Agent(event) => {
                 self.progress(event);
                 return false;
@@ -467,6 +607,10 @@ impl App {
             _ => return,
         }
         self.selected = 0;
+        let local = config::local_port(&self.endpoint.url).is_some();
+        if local && self.found.is_none() && self.input.text().starts_with("/model ") {
+            self.search();
+        }
     }
 
     fn pane(&self) -> Pane {
@@ -491,23 +635,16 @@ impl App {
         if !line.starts_with('/') || line.contains('\n') {
             return Vec::new();
         }
-        let options: Vec<(String, String)> = match (line.split_once(' '), &self.link) {
-            (None, _) => COMMANDS
+        let options: Vec<(String, String)> = match line.split_once(' ') {
+            None => COMMANDS
                 .iter()
                 .map(|(name, args, about)| {
                     let space = if args.is_empty() { "" } else { " " };
                     (format!("/{name}{space}"), about.to_string())
                 })
                 .collect(),
-            (Some(("/model", _)), Link::Ready(model)) => model
-                .served()
-                .iter()
-                .map(|name| {
-                    let active = if name == model.name() { "aktiv" } else { "" };
-                    (format!("/model {name}"), active.to_string())
-                })
-                .collect(),
-            (Some(("/tools", _)), _) => vec![
+            Some(("/model", _)) => self.models(),
+            Some(("/tools", _)) => vec![
                 (
                     "/tools native".into(),
                     "der Server liefert die Aufrufe".into(),
@@ -520,6 +657,26 @@ impl App {
             .into_iter()
             .filter(|(option, _)| option.starts_with(&line))
             .collect()
+    }
+
+    /// Models the server offers and those that could be started instead.
+    fn models(&self) -> Vec<(String, String)> {
+        let (served, active) = match &self.link {
+            Link::Ready(model) => (model.served(), model.name()),
+            _ => (&[][..], ""),
+        };
+        let offered = served.iter().map(|name| {
+            let about = if name == active { "aktiv" } else { "" };
+            (format!("/model {name}"), about.to_string())
+        });
+        let startable = self.startable().iter().filter_map(|path| {
+            let file = path.to_string_lossy();
+            let name = server::title(&file);
+            let folder = path.parent()?.display();
+            let is_new = !served.iter().any(|s| s == name);
+            is_new.then(|| (format!("/model {name}"), format!("starten aus {folder}")))
+        });
+        offered.chain(startable).collect()
     }
 
     fn enter(&mut self, menu: &[(String, String)]) {
@@ -574,6 +731,7 @@ impl App {
                 self.remark = None;
                 self.tasks.clear();
                 self.items.clear();
+                self.past = view::Past::default();
                 self.calls.clear();
                 self.used = 0;
                 self.held = false;
@@ -581,12 +739,27 @@ impl App {
             }
             "undo" => self.undo(),
             "model" if !arg.is_empty() => {
-                self.endpoint.model = arg.into();
-                self.note(&format!("Modell: {arg}"), Ink::Cyan);
-                self.connect();
+                let served = match &self.link {
+                    Link::Ready(model) => model.served().iter().any(|name| name == arg),
+                    _ => false,
+                };
+                let is_wanted = |path: &&PathBuf| server::title(&path.to_string_lossy()) == arg;
+                let file = self.startable().iter().find(is_wanted).cloned();
+                if let Some(file) = file.filter(|_| !served) {
+                    self.launch(&file);
+                } else {
+                    self.note(&format!("Modell: {arg}"), Ink::Cyan);
+                    self.endpoint.model = arg.into();
+                    self.connect();
+                }
             }
             "server" if !arg.is_empty() => {
                 self.endpoint = Endpoint::new(arg.into());
+                let user = self.user.as_deref().map(config::user_file);
+                if let Some(Ok(user)) = user.map(|path| config::load(&path)) {
+                    self.endpoint.start = config::start_for(&user, arg);
+                }
+                (self.untested, self.found) = (false, None);
                 self.note(&format!("Modellserver: {arg}"), Ink::Cyan);
                 self.connect();
             }
@@ -624,7 +797,7 @@ impl App {
     }
 
     fn push(&mut self, item: Item) {
-        self.items.push(Entry { item, rows: None });
+        self.items.push(item);
     }
 
     fn undo(&mut self) {
@@ -680,12 +853,8 @@ impl App {
 
     /// Writes the history to `.agento/`, which keeps itself out of Git.
     fn export(&mut self) {
-        let rows = self.items.iter().flat_map(|e| {
-            let mut rows = view::item(&e.item, 120, true);
-            rows.push(Row::new());
-            rows
-        });
-        let text: String = rows.map(|row| screen::plain(&row) + "\n").collect();
+        let rows = view::transcript(&self.items, 120, true);
+        let text: String = rows.iter().map(|row| screen::plain(row) + "\n").collect();
         let dir = self.root.join(".agento");
         let path = dir.join("verlauf.txt");
         let written = std::fs::create_dir_all(&dir)
@@ -697,9 +866,8 @@ impl App {
         }
     }
 
-    fn waiting(&self) -> usize {
-        let waiting = self.tasks.iter().filter(|t| t.state == State::Waiting);
-        waiting.count()
+    fn waiting(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(|t| t.state == State::Waiting)
     }
 
     /// Starts the next waiting task if nothing stands in the way.
@@ -763,26 +931,16 @@ impl App {
             }
             worker::Event::Thought(more) => {
                 run.phase = Phase::Thinking;
-                if let Some(Entry {
-                    item: Item::Thought(text),
-                    rows,
-                }) = self.items.last_mut()
-                {
+                if let Some(Item::Thought(text)) = self.items.last_mut() {
                     text.push_str(&more);
-                    *rows = None;
                 } else {
                     self.push(Item::Thought(more));
                 }
             }
             worker::Event::Text(more) => {
                 run.phase = Phase::Answering;
-                if let Some(Entry {
-                    item: Item::Text(text),
-                    rows,
-                }) = self.items.last_mut()
-                {
+                if let Some(Item::Text(text)) = self.items.last_mut() {
                     text.push_str(&more);
-                    *rows = None;
                 } else {
                     self.push(Item::Text(more));
                 }
@@ -793,7 +951,7 @@ impl App {
                 self.speed = speed;
             }
             worker::Event::Call { id, name, args } => {
-                run.phase = Phase::Tool(view::describe(&name, &args));
+                run.phase = Phase::Tool;
                 self.calls.push((id, self.items.len()));
                 self.push(Item::Call(view::Call {
                     name,
@@ -810,13 +968,10 @@ impl App {
                     return;
                 };
                 let (_, position) = self.calls.swap_remove(open);
-                if let Some(entry) = self.items.get_mut(position) {
-                    if let Item::Call(call) = &mut entry.item {
-                        call.result = Some((output, elapsed));
-                        entry.rows = None;
-                        if matches!(&*call.name, "write" | "edit") {
-                            self.load_changes();
-                        }
+                if let Some(Item::Call(call)) = self.items.get_mut(position) {
+                    call.result = Some((output, elapsed));
+                    if matches!(&*call.name, "write" | "edit") {
+                        self.load_changes();
                     }
                 }
             }
@@ -833,10 +988,10 @@ impl App {
             Some(Err(e)) => (State::Failed, e.to_string()),
             None => (State::Cancelled, String::new()),
         };
-        // A plain answer is already on the screen.
-        if let Some(Item::Text(shown)) = self.items.last().map(|e| &e.item) {
+        // A plain answer is already on the screen and becomes the result.
+        if let Some(Item::Text(shown)) = self.items.last() {
             if crate::model::prose(shown) == text.trim() {
-                text.clear();
+                self.items.pop();
             }
         }
         if state == State::Failed {
@@ -861,16 +1016,13 @@ impl App {
         self.start();
     }
 
-    /// What stays in the terminal after closing: every task and its result.
+    /// What stays in the terminal after closing: the history in brief.
     fn farewell(&self) {
-        let ends = self
-            .items
-            .iter()
-            .filter(|e| matches!(e.item, Item::User(_) | Item::End { .. }));
+        let is_task = |item: &Item| matches!(item, Item::User(_));
+        let first = self.items.iter().position(is_task);
+        let items = &self.items[first.unwrap_or(self.items.len())..];
         let columns = crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w).max(30));
-        for entry in ends {
-            screen::print(&view::item(&entry.item, columns, false));
-        }
+        screen::print(&view::transcript(items, columns, false));
     }
 }
 
@@ -898,13 +1050,26 @@ impl Changes {
         for name in new.unwrap_or_default().lines() {
             changes.add_new(name, std::fs::read_to_string(root.join(name)).ok());
         }
-        if changes.files == 0 {
-            changes.rows = vec![vec![span(
-                " Keine Änderungen seit dem letzten Commit.",
-                Ink::Green,
-            )]];
-        }
+        changes.add_overview();
         changes
+    }
+
+    /// Puts a list of all files in front of what changed in them.
+    fn add_overview(&mut self) {
+        let title = match self.files {
+            0 => " Keine Änderungen seit dem letzten Commit.".to_string(),
+            1 => return,
+            n => format!(" {n} Dateien geändert"),
+        };
+        let mut rows = vec![vec![span(title, Ink::White).bold()]];
+        for title in &self.titles {
+            let mut row = self.rows[*title].clone();
+            row.insert(0, span("  ", Ink::White));
+            rows.push(row);
+        }
+        rows.push(Row::new());
+        rows.append(&mut self.rows);
+        self.rows = rows;
     }
 
     fn add_file(&mut self, name: &str) -> usize {
@@ -914,6 +1079,7 @@ impl Changes {
         self.files += 1;
         self.rows
             .push(vec![span(format!(" {}", clean(name)), Ink::Orange).bold()]);
+        self.titles.push(self.rows.len() - 1);
         self.rows.len() - 1
     }
 
@@ -923,10 +1089,8 @@ impl Changes {
     }
 
     fn add_counts(&mut self, title: usize, added: usize, removed: usize) {
-        for (sign, count, ink) in [('+', added, Ink::Green), ('−', removed, Ink::Red)] {
-            if count > 0 {
-                self.rows[title].push(span(format!("  {sign}{count}"), ink));
-            }
+        if let Some(row) = self.rows.get_mut(title) {
+            row.extend(view::counts(added, removed));
         }
     }
 
@@ -997,6 +1161,7 @@ mod tests {
         let root = crate::tools::temp_project(name);
         let setup = Setup {
             config: root.join("agento.toml"),
+            user: Some(root.join("user")),
             root,
             endpoint: Endpoint::new("http://localhost:1/v1".into()),
             limits: Limits::default(),
@@ -1087,7 +1252,8 @@ mod tests {
             "▌ Baue etwas",
             "Ich lese zuerst.",
             "lesen      main.rs",
-            "Schritt 1/40",
+            "führt aus  Schritt 1 · 0,",
+            "● arbeitet",
         ] {
             assert!(screen.contains(part), "{part} fehlt in\n{screen}");
         }
@@ -1131,8 +1297,10 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         write(&mut app, "zweite");
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.waiting(), 2);
-        assert!(text(&mut app, 80, 24).contains("2 wartend"));
+        assert_eq!(app.waiting().count(), 2);
+        let screen = text(&mut app, 80, 24);
+        assert!(screen.contains("   wartet  zweite"), "{screen}");
+        assert!(screen.contains("Beschreibe eine Aufgabe"), "{screen}");
         app.view = View::Tasks;
         assert!(text(&mut app, 80, 24).contains("○ wartet       2  zweite"));
     }
@@ -1166,6 +1334,80 @@ mod tests {
         app.command("save");
         let config = crate::config::load(&app.config).unwrap();
         assert_eq!(config.endpoints[0].url, "http://localhost:1/v1");
+    }
+
+    fn found(app: &App, names: &[&str]) -> Msg {
+        Msg::Found(Found {
+            program: "llama-server".into(),
+            models: names.iter().map(|name| app.root.join(name)).collect(),
+            url: "http://127.0.0.1:1/v1".into(),
+        })
+    }
+
+    fn failure(number: usize, text: &str) -> Msg {
+        let text = text.into();
+        Msg::Link(number, Err(Failure { text, absent: true }))
+    }
+
+    #[tokio::test]
+    async fn several_models_are_offered() {
+        let mut app = app("choose");
+        app.endpoint.url.clear();
+        app.handle(failure(0, "Kein Modellserver gefunden"));
+        assert!(app.searching);
+        let models = found(&app, &["a.gguf", "b-00001-of-00002.gguf"]);
+        app.handle(models);
+        let screen = text(&mut app, 100, 30);
+        assert!(screen.contains("/model b   starten aus"), "{screen}");
+        assert!(screen.contains("Enter nehmen"), "{screen}");
+        assert!(screen.contains("● noch kein Modell"), "{screen}");
+        assert!(screen.contains("● Welches Modell"), "{screen}");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(server::model_in(&app.endpoint.start), Some("b"));
+        assert!(app.untested && app.input.is_empty());
+
+        app.handle(Msg::Starting(app.links));
+        let screen = text(&mut app, 100, 30);
+        assert!(screen.contains("llama.cpp lädt b."), "{screen}");
+        assert!(!screen.contains("Welches Modell"), "{screen}");
+        assert!(screen.contains("● llama.cpp startet  0,"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn a_single_model_starts_right_away() {
+        let mut first = app("single");
+        let models = found(&first, &["a.gguf"]);
+        first.handle(models);
+        assert_eq!(server::model_in(&first.endpoint.start), Some("a"));
+
+        // With a command of one's own, the search only fills the menu.
+        let mut second = app("working");
+        second.endpoint.start = vec!["mine".into()];
+        let models = found(&second, &["a.gguf"]);
+        second.handle(models);
+        assert_eq!(second.endpoint.start, ["mine"]);
+    }
+
+    #[test]
+    fn start_commands_are_kept_once() {
+        let mut app = app("keep");
+        let running = |name: &str| Msg::Running(0, Some(vec![name.to_string()]));
+        app.handle(running("first"));
+        assert!(text(&mut app, 100, 30).contains("ab jetzt selbst"));
+        app.handle(running("second"));
+        assert!(text(&mut app, 100, 30).contains("Gilt, bis du Agento beendest"));
+        let file = config::user_file(app.user.as_ref().unwrap());
+        let user = config::load(&file).unwrap();
+        assert_eq!(config::start_for(&user, "http://127.0.0.1:1/v1"), ["first"]);
+
+        app.handle(failure(0, "Beendet\nkein Speicher"));
+        let screen = text(&mut app, 100, 30);
+        assert!(
+            screen.contains("● Beendet – versucht es weiter"),
+            "{screen}"
+        );
+        assert!(screen.contains("   kein Speicher"), "{screen}");
     }
 
     #[test]
@@ -1205,7 +1447,9 @@ mod tests {
         let changes = Changes::load(&root).await;
         assert_eq!(changes.files, 2);
         let text: Vec<String> = changes.rows.iter().map(|r| screen::plain(r)).collect();
-        assert_eq!(text[0], " a.txt  +1  −1");
+        assert_eq!(text[0], " 2 Dateien geändert");
+        assert_eq!(text[1..4], ["   a.txt  +1  −1", "   neu.txt  neu  +1", ""]);
+        assert_eq!(text[4], " a.txt  +1  −1");
         assert!(text.contains(&"   -zwei".to_string()) && text.contains(&"   +drei".to_string()));
         assert!(text.contains(&" neu.txt  neu  +1".to_string()));
     }

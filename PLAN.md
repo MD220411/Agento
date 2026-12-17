@@ -17,7 +17,8 @@ Zwei Qualitätsziele gelten gleichermaßen für die erzeugte Software und für A
 |---|---|
 | Sprache | Rust |
 | Modelle | Lokale Modelle, zuerst Qwen 4 |
-| Inferenzserver | Beliebig: jeder Server mit OpenAI-kompatibler HTTP-Schnittstelle (llama.cpp, Strata, vLLM, Ollama). Agento enthält keinen serverspezifischen Code im Kern |
+| Inferenzserver | Beliebig: jeder Server mit OpenAI-kompatibler HTTP-Schnittstelle (llama.cpp, Strata, vLLM, Ollama). Der Kern enthält keinen serverspezifischen Code; nur der automatische Start (Abschnitt 5.2) kennt llama.cpp |
+| Serverstart | Agento startet llama.cpp selbst, wenn noch kein Modellserver läuft, und beendet ihn beim Schließen (Abschnitt 5.2) |
 | Bedienung | `agento` öffnet eine Oberfläche im Terminal (Abschnitt 5.1), Unterbefehle bleiben für Skripte |
 | Autonomie | Der Mensch gibt den Plan frei, danach arbeitet Agento selbstständig bis zum Ergebnis |
 | Zielprojekte | Neue Projekte und bestehende Codebasen gleichwertig |
@@ -26,7 +27,7 @@ Zwei Qualitätsziele gelten gleichermaßen für die erzeugte Software und für A
 | Modellzuteilung | Agento erkennt die Modelle aller verbundenen Endpunkte selbst, misst Geschwindigkeit und Qualität und teilt jedem Modell die passenden Rollen zu (Abschnitt 4.10) |
 | Plattformen | Windows und Linux aus einer gemeinsamen Codebasis, beide als fertige Programme veröffentlicht (Abschnitt 6.1) |
 | Repository | GitHub, Konto MD220411, ein öffentliches Repository für beide Plattformen |
-| Testumgebung | Ein eigener Linux-Rechner mit fertig eingestelltem llama.cpp und Qwen 4 in 4-Bit-Quantisierung. Dort wird jede Version getestet. Die Einstellung des Servers ist nicht Aufgabe von Agento |
+| Testumgebung | Ein eigener Linux-Rechner mit fertig eingestelltem llama.cpp und Qwen 4 in 4-Bit-Quantisierung. Dort wird jede Version getestet. Die Einstellung des Servers ist nicht Aufgabe von Agento: Es übernimmt den Startbefehl unverändert |
 | Auslieferung | Ab der ersten Version steht die Linux-Version als Download auf GitHub bereit und aktualisiert sich mit `agento update` (Abschnitt 6.1) |
 | Tool-Ausführung | Eigene Ausführungsschicht mit Warteschlangen, damit kein Agent unnötig wartet (Abschnitt 4.4) |
 
@@ -245,26 +246,40 @@ Der Freigabeschritt gilt für jeden Plan, auch für die Vorschläge des Maintain
 `agento` ohne Unterbefehl öffnet die Oberfläche. Grundsatz: alles Wichtige ist da, aber nur das gerade Nötige ist sichtbar.
 
 ```
- AGENTO  Verlauf  Änderungen 2  Aufgaben 1  Hilfe      projekt  main  qwen4
+ Verlauf   Änderungen 2   Aufgaben 2   Hilfe                 projekt   main
 ────────────────────────────────────────────────────────────────────────────
  ▌ Füge dem CLI Prioritäten hinzu
 
-   lesen      todo/cli.py
-   ändern     todo/cli.py  +12 −3
-     − items.append({"text": args.text})
-     + items.append({"text": args.text, "priority": args.priority})
-   ausführen  python -m unittest  2,1 s
-
- ✓ Fertig  7 Schritte · 31 s
    Prioritäten ergänzt, 7 Tests sind grün.
 
- ●○○ Schritt 3/40  12 s  denkt                68 Tok/s  Kontext ━━━─────── 28 %
+   todo/cli.py   +12  −3
+   test_todo.py  +27
+   ✓ Fertig  7 Schritte · 31 s
+
+ ▌ Und jetzt eine Sortierung danach
+
+   lesen      todo/cli.py, test_todo.py
+   ändern     todo/cli.py  +4  −1
+   ausführen  python -m unittest  2,1 s
+   ●○○ denkt  Schritt 4 · 12 s
+
+   wartet  Aktualisiere die README
 ────────────────────────────────────────────────────────────────────────────
  › Eingabe
- Enter senden  / Befehle  Tab Ansicht  ↑↓ blättern  Strg+O Details
+────────────────────────────────────────────────────────────────────────────
+ ● arbeitet  qwen4  Kontext 28 %    Tab Ansicht  Strg+O Details  Esc abbrechen
 ```
 
-**Vier Ansichten**, Wechsel mit Tab: Verlauf (Gespräch und Werkzeuge), Änderungen (Git-Diff des Projekts), Aufgaben (laufend, wartend, erledigt), Hilfe.
+**Vier Ansichten**, Wechsel mit Tab: Verlauf (Gespräch und Werkzeuge), Änderungen (Git-Diff des Projekts, vorweg eine Dateiliste), Aufgaben (laufend, wartend, erledigt), Hilfe.
+
+**Übersicht im Verlauf**
+
+- Eine fertige Aufgabe zeigt nur Frage, Antwort, geänderte Dateien und eine Abschlusszeile. Abgebrochene und gescheiterte Aufgaben bleiben aufgeklappt, damit die Ursache sichtbar ist.
+- Während der Arbeit steht je Schritt eine Zeile. Aufeinanderfolgende Lesezugriffe und Änderungen derselben Datei werden zusammengefasst.
+- Diffs stehen in der Ansicht „Änderungen“. Strg+O zeigt sie auch im Verlauf, zusammen mit Ausgaben und Gedanken des Modells.
+- Was gerade geschieht, steht direkt unter dem letzten Schritt. Die Zeile ganz unten enthält nur Zustand, Modell, Kontext und höchstens drei zur Lage passende Tasten.
+- Wartende Aufgaben stehen direkt über der Eingabe.
+- Text wird höchstens 110 Zeichen breit gesetzt, damit er in großen Fenstern lesbar bleibt.
 
 **Farben:** Jede Farbe hat genau eine Bedeutung. Es gibt kein Grau und keine Graustufen, nur reine Farben auf Schwarz. Sie stammen aus dem festen Teil der 256-Farben-Palette und sehen deshalb in jedem Terminal und über SSH gleich aus.
 
@@ -293,6 +308,24 @@ Der Freigabeschritt gilt für jeden Plan, auch für die Vorschläge des Maintain
 
 **Technik:** `crossterm` für Tastatur und Terminal, dazu ein eigener Zeichner, der nur geänderte Zeilen ausgibt. Ein UI-Framework wie ratatui brächte rund 30 weitere Pakete für eine Oberfläche, die nur aus farbigen Zeilen besteht. Der Agent meldet seine Arbeit als Ereignisse, die Oberfläche und `agento task` stellen sie nur dar.
 
+### 5.2 Automatischer Start von llama.cpp
+
+Ziel: `agento` eintippen und loslegen. Beim Öffnen geht Agento in dieser Reihenfolge vor:
+
+1. **Ein Server läuft schon:** Agento benutzt ihn. Ohne eingestellte Adresse sucht es auf den Standardports von llama.cpp, 8080 und 9931 (je nach Version).
+2. **Ein Startbefehl ist bekannt:** Agento führt ihn aus, zeigt die Ladezeit und verbindet sich, sobald das Modell bereit ist. Eingaben sind sofort möglich und warten so lange.
+3. **Nichts ist bekannt:** Agento sucht `llama-server` und GGUF-Modelle an den üblichen Orten. Bei einem einzigen Modell startet es sofort, bei mehreren wählt der Mensch.
+
+**Eigene Einstellungen bleiben erhalten.** Läuft ein von Hand gestarteter llama.cpp-Server, liest Agento dessen Programm, Parameter, Arbeitsverzeichnis und llama.cpp-Umgebungsvariablen aus und merkt sie sich als Startbefehl. Beim nächsten Mal startet es ihn genauso. Ein gemerkter Befehl wird nie überschrieben.
+
+**Regeln**
+
+- Startbefehle stehen nur in der Konfiguration des Benutzers (`~/.config/agento/agento.toml`, unter Windows `%APPDATA%\agento\agento.toml`). In der `agento.toml` eines Projekts sind sie ein Fehler, weil sonst ein fremdes Repository beim Öffnen Programme starten könnte.
+- Der Befehl ist eine Liste aus Programm und Parametern und läuft ohne Shell. Damit gibt es keine Fragen zu Anführungszeichen.
+- Agento beendet beim Schließen nur den Server, den es selbst gestartet hat, auch wenn das Terminalfenster geschlossen wird.
+- Endet der Server beim Start, zeigt Agento die letzten Fehlerzeilen und versucht es nicht endlos weiter. Das ganze Protokoll steht in `server.log` neben der Konfiguration.
+- Ein selbst gefundenes Modell startet mit 32.768 Tokens Kontext und einem Slot; die Verteilung auf GPU und Arbeitsspeicher übernimmt llama.cpp.
+
 Konfiguration in `agento.toml` (Auszug):
 
 ```toml
@@ -304,6 +337,8 @@ url = "http://localhost:8080/v1"
 [[endpoint]]
 url = "http://192.168.0.20:8080/v1"
 slots = 8               # Beispiel für eine Überschreibung
+# Nur in der Konfiguration des Benutzers:
+# start = ["llama-server", "-m", "/models/qwen4.gguf", "--port", "8080"]
 
 [sandbox]
 runtime = "podman"      # oder "docker"
@@ -338,6 +373,7 @@ src/
   main.rs        CLI
   config.rs      agento.toml
   store.rs       SQLite: Aufgaben, Läufe, Kennzahlen
+  server.rs      llama.cpp finden, starten und beenden
   model.rs       OpenAI-kompatibler Client, Slot-Begrenzung, Tool-Call-Parser
   probe.rs       Modellerkennung, Messung, Zuteilung der Rollen
   tools.rs       read, write, edit, search, shell, done
@@ -361,6 +397,7 @@ Abhängigkeiten, jede muss ihren Platz rechtfertigen:
 | `tokio` | Nebenläufigkeit, Prozesse |
 | `reqwest` | HTTP zum Inferenzserver |
 | `serde`, `serde_json`, `toml` | Datenformate |
+| `toml_edit` | Startbefehl in die Konfiguration eintragen, ohne Kommentare zu verlieren; steckt ohnehin in `toml` |
 | `rusqlite` | Zustand |
 | `clap` | CLI |
 | `windows-sys` | nur Windows: Job-Objekt zum Beenden von Befehlen, kommt mit tokio ohnehin mit |
