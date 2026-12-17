@@ -102,7 +102,11 @@ async fn work(
 
         let started = Instant::now();
         let results = execute(&tools, &work).await;
-        stats.tools += started.elapsed();
+        let elapsed = started.elapsed();
+        stats.tools += elapsed;
+        if elapsed.as_secs() >= 1 {
+            eprintln!("[{step}] tools took {:.1}s", elapsed.as_secs_f32());
+        }
 
         if let Some(summary) = summary {
             return Ok(summary);
