@@ -136,6 +136,11 @@ impl Session {
         self.file = Some(file);
     }
 
+    /// Whether a human is present to answer.
+    pub fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
     /// Continues the conversation in the file.
     pub fn restore(&mut self) {
         let text = self.file.as_ref().and_then(|file| std::fs::read(file).ok());
@@ -420,7 +425,7 @@ fn trim_context(messages: &mut [Value], budget: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::Endpoint;
     use crate::model::fake;
@@ -430,7 +435,7 @@ mod tests {
     /// A model server that answers with the scripted assistant messages in
     /// order and records the request bodies it received. A number instead
     /// of a message answers with that HTTP status.
-    async fn mock(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+    pub(crate) async fn mock(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         // The first request asks for the model list.
@@ -505,7 +510,7 @@ mod tests {
         requests: Vec<String>,
     }
 
-    fn text_call(name: &str, args: Value) -> Value {
+    pub(crate) fn text_call(name: &str, args: Value) -> Value {
         let call = json!({ "name": name, "arguments": args });
         json!({ "role": "assistant", "content": format!("<tool_call>\n{call}\n</tool_call>") })
     }

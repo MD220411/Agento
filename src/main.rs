@@ -1,6 +1,7 @@
 mod config;
 mod model;
 mod sandbox;
+mod scheduler;
 mod server;
 mod tools;
 mod tree;
@@ -12,6 +13,7 @@ mod workspace;
 use clap::{Parser, Subcommand};
 use config::{Config, Endpoint, Result, Runtime, ToolMode};
 use sandbox::Sandbox;
+use scheduler::Agent;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,7 +22,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use ui::{view, Setup};
 use worker::{Event, Session, Wait};
-use workspace::{Place, Workspace};
+use workspace::{Outcome, Place, Workspace};
 
 /// KI-Agenten, die mit lokalen Modellen Software entwickeln.
 ///
@@ -283,11 +285,17 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
     let tools = tools::Tools::new(setup.root, &setup.limits, setup.sandbox);
     let tools = Arc::new(tools.queue(queue));
     let mut session = Session::new(model, tools.clone(), setup.limits, false);
-    if let Some(space) = &mut space {
-        ui::saved::start(space.dir(), task, text_mode);
-        session.keep(ui::saved::conversation(space.dir()));
-        tools.set_root(space.begin(in_copy).await?);
+    let folder = space.as_ref().map(|space| space.dir().to_path_buf());
+    if let Some(folder) = &folder {
+        ui::saved::start(folder, task, text_mode);
+        session.keep(ui::saved::conversation(folder));
     }
+    let mut agent = Agent {
+        session,
+        tools,
+        space: space.map(|space| Arc::new(tokio::sync::Mutex::new(space))),
+        copy: false,
+    };
 
     // Calls are printed once their result is known.
     let open = Mutex::new(HashMap::new());
@@ -327,12 +335,15 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         }
         std::future::pending().await
     };
-    let result = tokio::select! {
-        result = session.run(task, &emit) => result,
-        result = revive => result,
-        () = &mut stop => Err("abgebrochen".into()),
+    let cancel = async {
+        tokio::select! {
+            () = revive => {}
+            () = &mut stop => {}
+        }
     };
-    let stats = &session.stats;
+    let ran = agent.run(task, &emit, cancel).await?;
+    let result = ran.result.unwrap_or_else(|| Err("abgebrochen".into()));
+    let stats = &ran.stats;
     eprintln!(
         "{} Schritte, Modell {:.1} s, Tools {:.1} s, {} Tokens gelesen, {} geschrieben",
         stats.steps,
@@ -341,10 +352,14 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         stats.prompt_tokens,
         stats.completion_tokens
     );
-    if let Some(space) = &mut space {
-        let outcome = match &result {
-            Ok(_) => space.finish().await?,
-            Err(_) => space.pending().await?,
+    if let Some(folder) = &folder {
+        let outcome = match ran.settled {
+            Some(settled) => settled.outcome?,
+            // Cancelled before the copy began, which has changed nothing.
+            None => Outcome {
+                files: Vec::new(),
+                place: Place::Project,
+            },
         };
         for file in &outcome.files {
             eprintln!("   {}  +{}  −{}", file.name, file.added, file.removed);
@@ -352,9 +367,7 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         match outcome.place {
             // Changes in the project without success: an Agento that ended
             // while it wrote them.
-            Place::Project => {
-                ui::saved::end(space.dir(), result.is_ok() || !outcome.files.is_empty())
-            }
+            Place::Project => ui::saved::end(folder, result.is_ok() || !outcome.files.is_empty()),
             Place::Copy => eprintln!("Diese Änderungen sind nicht im Projekt. `agento` zeigt sie."),
             Place::Conflict(files) => {
                 let files = files.join(", ");

@@ -9,6 +9,7 @@ pub mod view;
 use crate::config::{self, Endpoint, Isolation, Limits, Result, Runtime, ToolMode};
 use crate::model::Model;
 use crate::sandbox::Sandbox;
+use crate::scheduler::{Agent, Space};
 use crate::server::{self, Failure, Found, Host};
 use crate::tools::Tools;
 use crate::worker::{self, Session, Stats, Wait};
@@ -48,8 +49,6 @@ pub struct Settled {
     /// There are changes that the project does not have.
     open: bool,
 }
-
-type Space = Arc<tokio::sync::Mutex<Workspace>>;
 
 const OPEN: &str =
     "Die Änderungen der letzten Aufgabe sind noch nicht im Projekt. „weiter“ setzt die \
@@ -1285,45 +1284,32 @@ impl App {
             shown: self.items.len(),
         });
         self.save();
-        let (tx, tools, space) = (self.tx.clone(), self.tools.clone(), self.space.clone());
-        let open = self.open;
+        let mut agent = Agent {
+            session,
+            tools: self.tools.clone(),
+            space: self.space.clone(),
+            copy: false,
+        };
+        let (tx, open) = (self.tx.clone(), self.open);
         tokio::spawn(async move {
             let emit = |event| {
                 let _ = tx.send(Msg::Agent(event));
             };
-            let mut begun = false;
-            let work = async {
-                if let Some(space) = &space {
-                    let in_copy = tools.sandbox().is_some();
-                    tools.set_root(space.lock().await.begin(in_copy).await?);
-                    begun = true;
+            let unchanged = Settled {
+                outcome: Ok(None),
+                open,
+            };
+            let (result, settled) = match agent.run(&text, &emit, cancel.notified()).await {
+                Ok(ran) => {
+                    let settled = ran.settled.map_or(unchanged, |settled| Settled {
+                        outcome: settled.outcome.map(Some),
+                        open: settled.open,
+                    });
+                    (ran.result, settled)
                 }
-                session.run(&text, &emit).await
+                Err(e) => (Some(Err(e)), unchanged),
             };
-            let result = tokio::select! {
-                result = work => Some(result),
-                () = cancel.notified() => None,
-            };
-            let settled = match &space {
-                // Otherwise it may still be busy copying.
-                Some(space) if begun => {
-                    let mut space = space.lock().await;
-                    let outcome = if matches!(result, Some(Ok(_))) || !space.is_open() {
-                        space.finish().await
-                    } else {
-                        space.pending().await
-                    };
-                    Settled {
-                        outcome: outcome.map(Some),
-                        open: space.is_open(),
-                    }
-                }
-                _ => Settled {
-                    outcome: Ok(None),
-                    open,
-                },
-            };
-            let _ = tx.send(Msg::Finished(Box::new(session), result, settled));
+            let _ = tx.send(Msg::Finished(Box::new(agent.session), result, settled));
         });
     }
 
