@@ -128,6 +128,18 @@ impl Agent {
     }
 }
 
+/// What an agent is told when it takes up a task again whose changes
+/// contradict what the project has by now.
+pub fn conflict_remark(files: &[String]) -> String {
+    let files = files.join(", ");
+    format!(
+        "The user or another agent has changed the same places in the project in the \
+        meantime: {files}. Where both versions could be put together, the files contain \
+        conflict markers; resolve them so that both intentions are kept. Other files are as \
+        the project has them."
+    )
+}
+
 /// How a task ended, as `agento task` reports it.
 #[derive(Debug, PartialEq)]
 pub enum End {

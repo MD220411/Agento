@@ -294,6 +294,20 @@ impl Workspace {
         }
     }
 
+    /// Whether somebody uses the folder with this number among those of a
+    /// project, in this process or another.
+    pub fn is_held(home: &Path, number: usize) -> bool {
+        let lock = home.join(number.to_string()).join("lock");
+        let lock = File::options().write(true).open(lock);
+        lock.is_ok_and(|lock| lock.try_lock().is_err())
+    }
+
+    /// The folder of the project among the data, with the folders of its
+    /// agents.
+    pub fn home(&self) -> &Path {
+        self.dir.parent().unwrap_or(&self.dir)
+    }
+
     /// Whether a folder has no open task, or nothing if it has no state.
     fn rests(dir: &Path) -> Option<bool> {
         let state = Saved::load(dir).ok()??;

@@ -50,6 +50,19 @@ const FAILURES: usize = 5;
 /// How long a step waits for a server that cannot be reached.
 const ABSENCE: Duration = Duration::from_secs(15 * 60);
 
+/// Why a task ended that used up its steps. Unlike other failures, this one
+/// leaves work that can simply go on.
+#[derive(Debug)]
+pub struct OutOfSteps(pub usize);
+
+impl std::fmt::Display for OutOfSteps {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Schrittlimit von {} erreicht", self.0)
+    }
+}
+
+impl std::error::Error for OutOfSteps {}
+
 /// What an agent reports while it works. The interface only displays these.
 pub enum Event {
     /// A new model turn begins.
@@ -117,6 +130,22 @@ pub struct Stats {
     pub cached_tokens: u64,
     /// Time spent waiting for the project lock, to begin and to land.
     pub lock: Duration,
+}
+
+impl Stats {
+    /// Adds the figures of a further attempt at the same task.
+    pub fn add(&mut self, more: &Stats) {
+        self.steps += more.steps;
+        self.model += more.model;
+        self.tools += more.tools;
+        self.prompt_tokens += more.prompt_tokens;
+        self.completion_tokens += more.completion_tokens;
+        self.slot_wait += more.slot_wait;
+        self.queue += more.queue;
+        self.first_token += more.first_token;
+        self.cached_tokens += more.cached_tokens;
+        self.lock += more.lock;
+    }
 }
 
 /// One agent and its conversation. Later tasks build on earlier ones.
@@ -276,7 +305,7 @@ impl Session {
                 self.save();
             }
         }
-        Err(format!("Schrittlimit von {} erreicht", self.limits.steps).into())
+        Err(Box::new(OutOfSteps(self.limits.steps)))
     }
 
     /// Asks the model for the next turn. While the server is away, the step

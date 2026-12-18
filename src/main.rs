@@ -1,4 +1,5 @@
 mod config;
+mod graph;
 mod model;
 mod sandbox;
 mod scheduler;
@@ -42,6 +43,10 @@ enum Cmd {
         #[arg(required = true)]
         tasks: Vec<String>,
     },
+    /// Die Aufgaben bearbeiten, die im Aufgabengraphen des Projekts warten
+    Run,
+    /// Die Aufgaben des Projekts zeigen und was aus ihnen wurde
+    Status,
     /// Auf die neueste Version von GitHub aktualisieren
     Update {
         /// Nur nachsehen, ob es eine neuere Version gibt
@@ -82,12 +87,17 @@ struct Options {
 }
 
 impl Options {
-    /// With `fresh`, unfinished work of an earlier run is left alone.
-    fn setup(self, fresh: bool) -> Result<Setup> {
+    /// The project, written the one way by which its data are found.
+    fn root(&self) -> Result<PathBuf> {
         if !self.dir.is_dir() {
             return Err(format!("{} ist kein Verzeichnis", self.dir.display()).into());
         }
-        let root: PathBuf = std::path::absolute(&self.dir)?.components().collect();
+        Ok(std::path::absolute(&self.dir)?.components().collect())
+    }
+
+    /// With `fresh`, unfinished work of an earlier run is left alone.
+    fn setup(self, fresh: bool) -> Result<Setup> {
+        let root = self.root()?;
         let path = self.config.unwrap_or_else(|| root.join("agento.toml"));
         if is_no_project(&root, &path) {
             return Err(format!(
@@ -203,6 +213,8 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         None => ui::run(cli.options.setup(false)?).await,
         Some(Cmd::Task { tasks }) => task::run(&tasks, cli.options).await,
+        Some(Cmd::Run) => task::run(&[], cli.options).await,
+        Some(Cmd::Status) => task::status(&cli.options.root()?),
         Some(Cmd::Update { check }) => update::run(check).await,
     }
 }

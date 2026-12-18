@@ -201,6 +201,9 @@ pub struct Limits {
     pub shell_timeout: u64,
     /// Characters of tool output passed to the model.
     pub output_chars: usize,
+    /// How often a task is taken up again where it stopped: at the step
+    /// limit, or when the project has changed in the same places.
+    pub attempts: usize,
     /// Paths that a task may not change, from `[protect]` of the project
     /// and of the user.
     #[serde(skip)]
@@ -217,6 +220,7 @@ impl Default for Limits {
             steps: 100,
             shell_timeout: 120,
             output_chars: 8000,
+            attempts: 3,
             protected: Vec::new(),
             checks: Vec::new(),
         }

@@ -312,6 +312,7 @@ url = "http://localhost:8080/v1"
 steps = 100
 shell_timeout = 120
 output_chars = 8000
+attempts = 3            # so oft nimmt ein Agent eine Aufgabe wieder auf
 ```
 
 - Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange.
@@ -319,6 +320,8 @@ output_chars = 8000
 - Am Ende von `agento task` steht, was Agento selbst gezählt hat: Dateien, Zeilen und was davon netto bleibt.
 - Was unter `[protect]` steht, lehnen die Datei-Werkzeuge des Agenten ab. Ändert ein Befehl eine solche Datei trotzdem, übernimmt Agento die Aufgabe nicht; ihre Änderungen bleiben in der Kopie, und `/apply` oder `/undo` entscheidet.
 - Eine Datei `AGENTO.md` im Projekt enthält Regeln, die jeder Agent zu Beginn bekommt, etwa Konventionen oder was als eingefroren gilt.
+- Erreicht eine Aufgabe von `agento task` das Schrittlimit, oder hat sich das Projekt inzwischen an denselben Stellen geändert, nimmt derselbe Agent sie wieder auf, bis zu `attempts` Anläufe. Erst danach bleibt sie offen.
+- `agento status` zeigt die Aufgaben des Projekts und was aus ihnen wurde. `agento run` bearbeitet die, die noch warten, etwa nach einem Abbruch mit Strg+C.
 - `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento --steps 5`.
 - Ohne Container führt Agento Befehle unter Linux mit `bash` aus, falls vorhanden, sonst mit `sh`; unter Windows mit der Bash aus Git for Windows, falls Git installiert ist, sonst mit `cmd`. Hilfsdateien des Agenten gehören in `$TMPDIR`, einen Ordner je Agent außerhalb des Projekts.
 
