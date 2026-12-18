@@ -433,6 +433,8 @@ impl Workspace {
         loop {
             let merged = self.merge(held, base, theirs).await?;
             if !merged.conflicts.is_empty() {
+                // A note from a refused attempt is no longer true.
+                self.state.landing = None;
                 return Ok(merged);
             }
             if keep {
@@ -453,7 +455,8 @@ impl Workspace {
     pub async fn pending(&mut self) -> Result<Outcome> {
         if let Some((before, after)) = self.state.landing.clone() {
             let held = self.lock_project().await?;
-            if self.project_tree(&held).await? == after {
+            let now = self.project_tree(&held).await?;
+            if self.has_arrived(&before, &after, &now).await? {
                 return self.settle(before, after).await;
             }
             self.state.landing = None;
@@ -476,6 +479,15 @@ impl Workspace {
             }
         }
         Ok(outcome)
+    }
+
+    /// Whether every file of the step from `before` to `after` is in the
+    /// project as `after` has it. Other files may have changed meanwhile,
+    /// such as those another agent has brought in.
+    async fn has_arrived(&self, before: &str, after: &str, now: &str) -> Result<bool> {
+        let step = self.compare(before, after).await?;
+        let since = self.compare(after, now).await?;
+        Ok(step.keys().all(|name| !since.contains_key(name)))
     }
 
     /// The same as a diff; nothing if the project has all changes.
@@ -1472,6 +1484,56 @@ mod tests {
         assert_eq!(t.space.state.applied.last(), Some(&step));
         t.space.undo().await.unwrap().unwrap();
         assert_eq!(t.project("a.txt"), "1\n");
+    }
+
+    #[tokio::test]
+    async fn a_landing_cut_short_counts_although_others_landed_since() {
+        let mut t = Test::new("space-cut-others", &[("a.txt", "1\n"), ("b.txt", "b\n")]);
+        let dir = t.space.begin(true).await.unwrap();
+        write(&dir.join("a.txt"), "2\n");
+        let base = t.space.state.base.clone().unwrap();
+        let after = t.space.snapshot(Side::Copy).await.unwrap();
+        let held = t.space.lock_project().await.unwrap();
+        let merged = t.space.merge(&held, &base, &after).await.unwrap();
+        let step = (merged.before.clone(), merged.after.clone());
+        t.space.state.landing = Some(step.clone());
+        t.space.update_project(&held, &merged).await.unwrap();
+        drop(held);
+        // Another agent brings in its change before this one starts again.
+        write(&t.project.join("b.txt"), "other\n");
+
+        let outcome = t.space.pending().await.unwrap();
+        assert_eq!(outcome.place, Place::Project);
+        assert_eq!(t.space.state.applied.last(), Some(&step));
+        t.space.undo().await.unwrap().unwrap();
+        assert_eq!(
+            (t.project("a.txt"), t.project("b.txt")),
+            ("1\n".into(), "other\n".into())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_task_waits_for_the_project_lock() {
+        let t = Test::new("space-wait", &[("a.txt", "a\n")]);
+        let mut two = t.agent();
+        let dir = two.begin(true).await.unwrap();
+        write(&dir.join("two.txt"), "new\n");
+        let wait = std::time::Duration::from_millis(400);
+
+        // In this process.
+        let held = t.space.lock_project().await.unwrap();
+        assert!(tokio::time::timeout(wait, two.finish()).await.is_err());
+        assert_eq!(t.project("two.txt"), "-");
+        drop(held);
+
+        // From another process, which only the file tells.
+        let file = File::create(t.space.lock_path()).unwrap();
+        file.try_lock().unwrap();
+        assert!(tokio::time::timeout(wait, two.finish()).await.is_err());
+        assert_eq!(t.project("two.txt"), "-");
+        drop(file);
+        assert_eq!(two.finish().await.unwrap().place, Place::Project);
+        assert_eq!(t.project("two.txt"), "new\n");
     }
 
     #[test]

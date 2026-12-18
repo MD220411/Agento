@@ -244,7 +244,7 @@ Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige A
 
 **Ablage auf der Platte**
 
-- Unverändert: ein Ordner je Agent mit Kopie, eigenem Git-Repository und Gespräch. Neu ist nur die leere Datei `project.lock` daneben. Es gibt keinen Umzug der Daten, und 0.5 kann die Daten von 0.6 noch lesen.
+- Unverändert: ein Ordner je Agent mit Kopie, eigenem Git-Repository und Gespräch. Neu ist nur eine leere Sperrdatei je Projekt im Datenordner. Es gibt keinen Umzug der Daten, und 0.5 kann die Daten von 0.6 noch lesen.
 - Der Aufgabengraph braucht noch keine eigene Datei: Ohne Planer gibt es keine Abhängigkeiten, und die Aufgaben eines Agenten stehen schon in seiner `session.json`. `graph.json`, `deps` und `files` kommen mit dem Planer.
 - Die Nummer eines Agenten ist die Nummer seines Ordners. Sie bleibt über Neustarts gleich.
 
@@ -309,7 +309,7 @@ Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige A
 
 - Je Ordner wie bisher. Das Gespräch wird während der Arbeit höchstens alle 2 s gespeichert, bei Eingabe, Ende und Beenden immer.
 - Beim Start kommen alle unfertigen Ordner, die kein anderer Prozess hält, als angehaltene Agenten zurück. Ihr Container startet erst, wenn sie weiterarbeiten.
-- Vor dem Schreiben ins Projekt merkt sich der Ordner Stand vorher und nachher. Endet Agento mitten in einer Übernahme, erkennt der nächste Start, ob das Projekt schon den neuen Stand hat, und schließt die Übernahme ab. In 0.5 entsteht dabei ein leerer Eintrag, und die Aufgabe lässt sich nicht mehr zurücknehmen.
+- Vor dem Schreiben ins Projekt merkt sich der Ordner Stand vorher und nachher. Endet Agento mitten in einer Übernahme, erkennt der nächste Start, ob alle Dateien der Übernahme schon den neuen Stand haben, und schließt sie dann ab. Andere Dateien dürfen sich inzwischen geändert haben, etwa durch einen anderen Agenten. In 0.5 entsteht dabei ein leerer Eintrag, und die Aufgabe lässt sich nicht mehr zurücknehmen.
 - Beim Beenden wartet Agento bis zu 3 s auf laufende Übernahmen und zeigt das an.
 - Kopien ruhender Ordner jenseits von `workers` löscht Agento beim Start, damit sich der Platz nicht füllt.
 

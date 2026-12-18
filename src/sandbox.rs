@@ -446,8 +446,9 @@ impl Sandbox {
     }
 
     /// Stops the virtual machine if this process has started it and no
-    /// container runs any more. Called once at the end, after all sandboxes
-    /// are closed, because another one may still need it before.
+    /// container runs any more. Called when no sandbox is left: at the end,
+    /// or when containers are switched off, because another sandbox may
+    /// still need it before.
     pub async fn stop_machine(&self) {
         // Only Podman can stop its machine.
         if self.docker || !MACHINE.swap(false, Ordering::Relaxed) {
@@ -589,7 +590,19 @@ mod tests {
             let folder = format!("/var/tmp/agents/{agent}");
             assert_eq!(value("CARGO_TARGET_DIR"), format!("{folder}/target"));
             assert_eq!(value("HOME"), folder);
-            assert_eq!(value("CARGO_HOME"), "/var/tmp/home/.cargo");
+            for (name, _) in AGENT_ENV {
+                assert!(value(name).starts_with(&folder), "{name}");
+            }
+            // Caches for downloads are the same for everybody.
+            for name in [
+                "CARGO_HOME",
+                "GOPATH",
+                "GOCACHE",
+                "PIP_CACHE_DIR",
+                "npm_config_cache",
+            ] {
+                assert!(value(name).starts_with("/var/tmp/home/"), "{name}");
+            }
             volumes.extend(options.into_iter().filter(|o| o.starts_with("type=volume")));
         }
         assert_eq!(volumes.len(), 1, "{volumes:?}");
