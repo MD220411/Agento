@@ -4,6 +4,7 @@
 use crate::config::{self, Isolation, Limits, Result, ToolMode};
 use crate::graph::{self, Status, Store};
 use crate::model::Model;
+use crate::planner::{self, Planned, Planner};
 use crate::sandbox::{Fence, Sandbox};
 use crate::scheduler::{self, Agent, Demand, End, Ran, Space};
 use crate::tools::{self, Tools};
@@ -21,7 +22,23 @@ use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 
-pub async fn run(tasks: &[String], options: Options) -> Result<()> {
+/// Who says that a plan of several tasks may run.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Approval {
+    /// The user has said so with the command.
+    Given,
+    /// The user is there and is asked.
+    Asked,
+    /// Nobody is there: the plan waits for `agento run`.
+    Later,
+}
+
+/// Rounds in which the planner may plan anew what has not landed.
+const REPLANS: usize = 1;
+
+/// Works on the tasks. With `plan`, they are goals that a planner turns
+/// into tasks first.
+pub async fn run(tasks: &[String], plan: Option<Approval>, options: Options) -> Result<()> {
     let setup = options.setup(true)?;
     let sandbox = setup.sandbox.clone();
     // Cancelling there instead of by the signal stops running commands and
@@ -32,7 +49,7 @@ pub async fn run(tasks: &[String], options: Options) -> Result<()> {
             () = closing() => {}
         }
     };
-    let result = work(tasks, setup, stop).await;
+    let result = work(tasks, plan, setup, stop).await;
     if let Some(sandbox) = sandbox {
         sandbox.close().await;
         sandbox.stop_machine().await;
@@ -82,6 +99,7 @@ fn listing(graph: &graph::Graph) -> String {
 fn show(done: Done) -> Result<()> {
     match done {
         Done::One(answer) => println!("{answer}"),
+        Done::Planned => {}
         Done::Many(ends) if ends.iter().all(|end| *end == End::Landed) => {}
         Done::Many(_) => return Err("Nicht alle Aufgaben sind gelandet.".into()),
     }
@@ -95,6 +113,8 @@ enum Done {
     One(String),
     /// How each of several tasks ended, in their order.
     Many(Vec<End>),
+    /// A plan that waits for its approval.
+    Planned,
 }
 
 /// What the agents of `agento task` share.
@@ -155,7 +175,12 @@ impl Shared {
 
 /// Works on the tasks: one as Agento always has, several at once. Stops
 /// the tasks when `stop` completes.
-async fn work(tasks: &[String], setup: Setup, stop: impl Future<Output = ()>) -> Result<Done> {
+async fn work(
+    tasks: &[String],
+    plan: Option<Approval>,
+    setup: Setup,
+    stop: impl Future<Output = ()>,
+) -> Result<Done> {
     let Setup {
         root,
         user,
@@ -233,23 +258,13 @@ async fn work(tasks: &[String], setup: Setup, stop: impl Future<Output = ()>) ->
         Some(_) => exec.workers(scheduler::workers(slots)),
         None => 1,
     };
-    let store = Store::new(space.as_ref().map(Workspace::home));
+    let home = space.as_ref().map(|space| space.home().to_path_buf());
+    let store = Store::new(home.as_deref());
     let own = space.as_ref().and_then(Workspace::number);
-    let ids = enter(&store, tasks, space.as_ref().map(Workspace::home), own)?;
-    if ids.is_empty() {
-        eprintln!("Im Aufgabengraphen wartet keine Aufgabe.");
-        return Ok(Done::Many(Vec::new()));
-    }
-    let several = ids.len() > 1;
-    if several {
-        eprintln!("{}", describe_agents(ids.len(), workers, direct.is_none()));
-    }
-    if several && workers > 1 && slots == 1 {
-        hint_slots(&endpoint.start, user.as_deref());
-    }
+    let start = endpoint.start.clone();
     let (stopping, stopped) = watch::channel(false);
     let shared = Arc::new(Shared {
-        demand: several.then(|| Arc::new(Demand::new(model.clone()))),
+        demand: Some(Arc::new(Demand::new(model.clone()))),
         model,
         queue,
         limits,
@@ -282,45 +297,221 @@ async fn work(tasks: &[String], setup: Setup, stop: impl Future<Output = ()>) ->
         std::future::pending::<Infallible>().await
     };
     let run = async {
-        if several {
-            let first = (sandbox, space);
-            let places = Places {
-                root,
-                isolation: &isolation,
-                workers,
-            };
-            let ends = batch(&ids, &store, places, first, shared.clone()).await;
-            return Ok(Done::Many(ends));
-        }
-        let task = store.change(|graph| begin(graph, ids[0], own))?;
-        let text = task.map_or_else(String::new, |task| task.description);
-        let (mut agent, folder) = shared.agent(root, sandbox, space, &text);
-        let ran = match attempts(&mut agent, &text, "", &shared).await {
-            Ok(ran) => ran,
-            Err(e) => {
-                record(&store, ids[0], &End::Failed(e.to_string()), None, 1);
-                return Err(e);
+        let mut planner = None;
+        let mut ids = Vec::new();
+        if plan.is_some() && !tasks.is_empty() {
+            eprintln!("Der Planer liest das Projekt …");
+            let mut new = Planner::new(shared.model.clone(), root.clone(), &shared.limits);
+            match ask(new.plan(tasks, &printer("[Plan] ", &shared)), &shared).await? {
+                Ok(planned) => {
+                    print_stats("[Plan] ", new.stats());
+                    ids = enter_planned(&store, &planned, home.as_deref(), own, true)?;
+                    planner = Some(new);
+                }
+                Err(e) => eprintln!(
+                    "Der Planer hat keinen Plan geliefert: {e}. Die Aufgaben laufen, wie sie \
+                    eingegeben sind."
+                ),
             }
+        }
+        if planner.is_none() {
+            ids = enter(&store, tasks, home.as_deref(), own)?;
+        }
+        if ids.is_empty() {
+            eprintln!("Im Aufgabengraphen wartet keine Aufgabe.");
+            return Ok(Done::Many(Vec::new()));
+        }
+        let several = ids.len() > 1;
+        if several && planner.is_some() {
+            println!("{}", show_plan(&store.read()?, &ids));
+            let approved = match plan {
+                Some(Approval::Given) => true,
+                Some(Approval::Asked) => confirm(&shared).await,
+                _ => false,
+            };
+            if !approved && plan == Some(Approval::Asked) {
+                store.change(|graph| graph.tasks.retain(|task| !ids.contains(&task.id)))?;
+                eprintln!("Der Plan ist verworfen.");
+                return Ok(Done::Planned);
+            }
+            if !approved {
+                eprintln!(
+                    "Der Plan steht im Aufgabengraphen. `agento run` führt ihn aus; mit \
+                    `agento task --yes` plant und startet Agento in einem Zug."
+                );
+                return Ok(Done::Planned);
+            }
+        }
+        if several {
+            eprintln!("{}", describe_agents(ids.len(), workers, direct.is_none()));
+        }
+        if several && workers > 1 && slots == 1 {
+            hint_slots(&start, user.as_deref());
+        }
+        if !several && planner.is_none() {
+            let task = store.change(|graph| begin(graph, ids[0], own))?;
+            let text = task.map_or_else(String::new, |task| task.description);
+            let (mut agent, folder) = shared.agent(root, sandbox, space, &text);
+            let ran = match attempts(&mut agent, &text, "", &shared).await {
+                Ok(ran) => ran,
+                Err(e) => {
+                    record(&store, ids[0], &End::Failed(e.to_string()), None, 1);
+                    return Err(e);
+                }
+            };
+            let answer = ran
+                .0
+                .result
+                .as_ref()
+                .and_then(|result| result.as_ref().ok());
+            let end = ran.0.end();
+            record(&store, ids[0], &end, answer.map(String::as_str), ran.1);
+            return conclude(ran.0, folder.as_deref()).map(Done::One);
+        }
+        let places = Places {
+            root,
+            isolation: &isolation,
+            workers,
+            data: space.as_ref().map(|space| space.data().to_path_buf()),
+            sandbox,
         };
-        let answer = ran
-            .0
-            .result
-            .as_ref()
-            .and_then(|result| result.as_ref().ok());
-        record(
-            &store,
-            ids[0],
-            &ran.0.end(),
-            answer.map(String::as_str),
-            ran.1,
-        );
-        conclude(ran.0, folder.as_deref()).map(Done::One)
+        let (mut first, mut all, mut round) = (space, Vec::new(), 0);
+        loop {
+            let ends = batch(&ids, &store, &places, first.take(), shared.clone()).await;
+            let landed = ends.iter().all(|end| *end == End::Landed);
+            let stopped = *shared.stopped.borrow();
+            let Some(planner) = planner.as_mut().filter(|_| !landed && !stopped) else {
+                all.extend(ends);
+                break;
+            };
+            if round == REPLANS {
+                all.extend(ends);
+                break;
+            }
+            round += 1;
+            // The failed tasks go back to the planner with their reports.
+            let graph = store.read()?;
+            let ended: Vec<graph::Task> = ids
+                .iter()
+                .filter_map(|id| graph.get(*id).cloned())
+                .collect();
+            eprintln!("Nicht alles ist gelandet. Der Planer liest die Berichte …");
+            let again = ask(
+                planner.replan(&ended, &printer("[Plan] ", &shared)),
+                &shared,
+            )
+            .await?;
+            match again {
+                Ok(planned) if !planned.is_empty() => {
+                    // What failed is replaced by the new tasks.
+                    all.extend(ends.into_iter().filter(|end| *end == End::Landed));
+                    ids = enter_planned(&store, &planned, None, None, false)?;
+                    println!("{}", show_plan(&store.read()?, &ids));
+                }
+                Ok(_) => {
+                    eprintln!("Der Planer sieht keine Aufgabe, die weiterhilft.");
+                    all.extend(ends);
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("Der Planer hat keinen neuen Plan geliefert: {e}.");
+                    all.extend(ends);
+                    break;
+                }
+            }
+        }
+        Ok(Done::Many(all))
     };
     tokio::select! {
         done = run => done,
         _ = revive => unreachable!("it waits forever"),
         never = cancel => match never {},
     }
+}
+
+/// Waits for an answer of the planner, unless Agento is stopped first.
+async fn ask<T>(answer: impl Future<Output = Result<T>>, shared: &Shared) -> Result<Result<T>> {
+    tokio::select! {
+        answer = answer => Ok(answer),
+        () = shared.stopped() => Err("abgebrochen".into()),
+    }
+}
+
+/// Asks the user whether the plan may run.
+async fn confirm(shared: &Shared) -> bool {
+    eprint!("Plan ausführen? [j/N] ");
+    // In a thread of its own, which a process that ends does not wait for.
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let _ = answered.send(line);
+    });
+    let line = tokio::select! {
+        line = answer => line.unwrap_or_default(),
+        () = shared.stopped() => String::new(),
+    };
+    matches!(&*line.trim().to_lowercase(), "j" | "ja" | "y" | "yes")
+}
+
+/// The tasks of a plan with what each is checked by and builds on.
+fn show_plan(graph: &graph::Graph, ids: &[usize]) -> String {
+    let mut lines = vec![match ids.len() {
+        1 => "Plan mit einer Aufgabe:".to_string(),
+        n => format!("Plan mit {n} Aufgaben:"),
+    }];
+    for task in ids.iter().filter_map(|id| graph.get(*id)) {
+        lines.push(each_line(&format!("{:>3}  ", task.id), &task.description));
+        let mut more = Vec::new();
+        if !task.acceptance.is_empty() {
+            more.push(format!("fertig, wenn: {}", task.acceptance));
+        }
+        if !task.files.is_empty() {
+            more.push(format!("ändert: {}", task.files.join(", ")));
+        }
+        if !task.deps.is_empty() {
+            let deps: Vec<String> = task.deps.iter().map(ToString::to_string).collect();
+            more.push(format!("nach Aufgabe {}", deps.join(", ")));
+        }
+        lines.extend(more.iter().map(|line| format!("       {line}")));
+    }
+    lines.join("\n")
+}
+
+/// Enters the tasks of a plan into the graph and returns their ids. With
+/// `fresh`, a list that is settled gives way to the plan, as in `enter`.
+fn enter_planned(
+    store: &Store,
+    planned: &[Planned],
+    home: Option<&Path>,
+    own: Option<usize>,
+    fresh: bool,
+) -> Result<Vec<usize>> {
+    store.change(|graph| {
+        let held =
+            |folder| Some(folder) != own && home.is_some_and(|h| Workspace::is_held(h, folder));
+        if fresh {
+            graph.revive(held);
+        }
+        if fresh && graph.is_settled() {
+            graph.tasks.clear();
+        }
+        let mut ids: Vec<usize> = Vec::new();
+        for planned in planned {
+            let id = graph.add(&planned.description);
+            let task = graph.get_mut(id).expect("just added");
+            task.acceptance = planned.acceptance.clone();
+            task.files = planned.files.clone();
+            // Positions in the plan become the ids of its tasks.
+            task.deps = planned
+                .deps
+                .iter()
+                .filter_map(|dep| ids.get(dep - 1).copied())
+                .collect();
+            ids.push(id);
+        }
+        ids
+    })
 }
 
 /// Enters the tasks into the graph and returns their ids. Without tasks,
@@ -486,9 +677,15 @@ fn hint_slots(start: &[String], user: Option<&Path>) {
 
 /// Runs the task of an agent and prints its calls, each line after `tag`.
 async fn perform(agent: &mut Agent, task: &str, tag: &str, shared: &Shared) -> Result<Ran> {
-    // Calls are printed once their result is known.
+    agent
+        .run(task, &printer(tag, shared), shared.stopped())
+        .await
+}
+
+/// Prints the tool calls of an agent, each once its result is known.
+fn printer<'a>(tag: &'a str, shared: &'a Shared) -> impl Fn(Event) + Send + Sync + 'a {
     let open = Mutex::new(HashMap::new());
-    let emit = |event| match event {
+    move |event| match event {
         Event::Waiting(Wait::Server) => shared.waiting.notify_one(),
         Event::Call { id, name, args } => {
             let call = view::Call {
@@ -509,11 +706,9 @@ async fn perform(agent: &mut Agent, task: &str, tag: &str, shared: &Shared) -> R
             }
         }
         _ => {}
-    };
-    agent.run(task, &emit, shared.stopped()).await
+    }
 }
 
-/// Puts the number of an agent in front of each row, if there is one.
 fn tagged(tag: &str, mut rows: Vec<Row>) -> Vec<Row> {
     if !tag.is_empty() {
         for row in &mut rows {
@@ -627,6 +822,10 @@ struct Places<'a> {
     root: PathBuf,
     isolation: &'a Isolation,
     workers: usize,
+    /// Where the folders of the agents are, if they work in copies.
+    data: Option<PathBuf>,
+    /// The container of the first agent, after which the others get theirs.
+    sandbox: Option<Arc<Sandbox>>,
 }
 
 impl Report {
@@ -645,19 +844,17 @@ impl Report {
 
 /// Works on the tasks with these ids, each with an agent of its own: up
 /// to `workers` at once, as the graph lets them start. The first agent gets
-/// the folder and the container that are there already. Prints how each
+/// the folder `first` and the container that are there already. Prints how each
 /// task ended and how well the agents used the model.
 async fn batch(
     ids: &[usize],
     store: &Store,
-    places: Places<'_>,
-    first: (Option<Arc<Sandbox>>, Option<Workspace>),
+    places: &Places<'_>,
+    mut first: Option<Workspace>,
     shared: Arc<Shared>,
 ) -> Vec<End> {
     let (started, busy) = (Instant::now(), shared.model.slots().busy());
-    let data = first.1.as_ref().map(|space| space.data().to_path_buf());
-    let sandbox = first.0.clone();
-    let mut first = Some(first);
+    let (data, sandbox) = (&places.data, &places.sandbox);
     let mut jobs = JoinSet::new();
     let mut begun = HashMap::new();
     let mut reports: HashMap<usize, Report> = HashMap::new();
@@ -673,10 +870,10 @@ async fn batch(
             Vec::new()
         });
         let tried = !next.is_empty();
-        for task in next {
+        for (task, text) in next {
             let place = match first.take() {
-                Some(first) => Ok(first),
-                None => place(&places.root, data.as_deref(), places.isolation, &sandbox),
+                Some(first) => Ok((sandbox.clone(), Some(first))),
+                None => place(&places.root, data.as_deref(), places.isolation, sandbox),
             };
             let (sandbox, space) = match place {
                 Ok(place) => place,
@@ -693,7 +890,7 @@ async fn batch(
             let _ = store.change(|graph| begin(graph, task.id, folder));
             let (root, shared) = (places.root.clone(), shared.clone());
             let job = jobs.spawn(async move {
-                let report = job(number, &task.description, root, sandbox, space, &shared).await;
+                let report = job(number, &text, root, sandbox, space, &shared).await;
                 (task.id, report)
             });
             begun.insert(job.id(), (task.id, number));
@@ -753,9 +950,9 @@ async fn batch(
     reports.into_iter().map(|report| report.end).collect()
 }
 
-/// Takes up to `free` of the tasks with these ids that can start now, and
-/// marks them as running.
-fn take(graph: &mut graph::Graph, ids: &[usize], free: usize) -> Vec<graph::Task> {
+/// Takes up to `free` of the tasks with these ids that can start now, marks
+/// them as running, and returns each with what its worker is told.
+fn take(graph: &mut graph::Graph, ids: &[usize], free: usize) -> Vec<(graph::Task, String)> {
     graph.fail_blocked();
     let own = |id: &usize| ids.contains(id);
     let next: Vec<usize> = graph
@@ -764,8 +961,17 @@ fn take(graph: &mut graph::Graph, ids: &[usize], free: usize) -> Vec<graph::Task
         .filter(own)
         .take(free)
         .collect();
-    let begin = |id: &usize| begin(graph, *id, None);
-    next.iter().filter_map(begin).collect()
+    let mut taken = Vec::new();
+    for id in next {
+        let Some(task) = begin(graph, id, None) else {
+            continue;
+        };
+        let built_on: Vec<&graph::Task> =
+            task.deps.iter().filter_map(|id| graph.get(*id)).collect();
+        let text = planner::brief(&task, &built_on);
+        taken.push((task, text));
+    }
+    taken
 }
 
 /// The folder and the container for one more agent. Without folders, the
@@ -918,6 +1124,19 @@ mod tests {
         let project = root.join("project");
         std::fs::create_dir(&project).unwrap();
         std::fs::write(project.join("a.txt"), "a\n").unwrap();
+        setup_with(&project, url, workers)
+    }
+
+    /// A further run in a project that `setup` has made.
+    fn setup_in(project: &Path, url: String) -> (Setup, PathBuf) {
+        setup_with(project, url, None)
+    }
+
+    fn setup_with(project: &Path, url: String, workers: Option<usize>) -> (Setup, PathBuf) {
+        let (root, project) = (
+            project.parent().unwrap().to_path_buf(),
+            project.to_path_buf(),
+        );
         let mut endpoint = Endpoint::new(url);
         endpoint.tools = ToolMode::Text;
         let user = Exec {
@@ -941,7 +1160,7 @@ mod tests {
     async fn run(tasks: &[&str], setup: Setup) -> Done {
         let tasks: Vec<String> = tasks.iter().map(ToString::to_string).collect();
         let never = std::future::pending();
-        work(&tasks, setup, never).await.unwrap()
+        work(&tasks, None, setup, never).await.unwrap()
     }
 
     fn read(path: PathBuf) -> String {
@@ -1091,7 +1310,7 @@ mod tests {
         (setup.limits.steps, setup.limits.attempts) = (2, 2);
         let tasks = ["eins".to_string()];
         let never = std::future::pending();
-        let error = work(&tasks, setup, never).await.unwrap_err();
+        let error = work(&tasks, None, setup, never).await.unwrap_err();
         assert_eq!(error.to_string(), "Schrittlimit von 2 erreicht");
         let graph = graph_of(&project);
         let task = graph.get(1).unwrap();
@@ -1156,6 +1375,133 @@ mod tests {
         let list = listing(&graph_of(&project));
         assert!(list.contains("  1  fertig       eins"), "{list}");
         assert!(list.contains("  3  gescheitert  drei · nach 4"), "{list}");
+    }
+
+    /// A planner and its workers. The planner answers `plans` in turn;
+    /// a worker writes the first word of its task into a file with that
+    /// name, with all it was told, except for `gross`, which gives up.
+    fn team(plans: &[&'static str]) -> impl Fn(&str, usize) -> Value + Send + Sync {
+        let plans = plans.to_vec();
+        move |task: &str, step: usize| {
+            if task.starts_with("Plan th") {
+                let plan = plans.get(step - 1).unwrap_or(&"[]");
+                return text_call("done", json!({ "result": "done", "summary": plan }));
+            }
+            let name = task.split_whitespace().next().unwrap_or("leer");
+            match (name, step) {
+                ("gross", _) => {
+                    text_call("done", json!({ "result": "failed", "summary": "zu gross" }))
+                }
+                (_, 1) => text_call(
+                    "write",
+                    json!({ "path": format!("{name}.txt"), "content": task }),
+                ),
+                _ => text_call("done", json!({ "summary": format!("{name} fertig") })),
+            }
+        }
+    }
+
+    async fn planned(tasks: &[&str], approval: Approval, setup: Setup) -> Done {
+        let tasks: Vec<String> = tasks.iter().map(ToString::to_string).collect();
+        let never = std::future::pending();
+        work(&tasks, Some(approval), setup, never).await.unwrap()
+    }
+
+    const TWO: &str = r#"[{"description": "eins bauen", "acceptance": "eins.txt steht",
+        "files": ["eins.txt"], "deps": []},
+        {"description": "zwei bauen", "files": ["zwei.txt"], "deps": [1]}]"#;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_goal_becomes_tasks_that_build_on_each_other() {
+        let (url, load) = fake::agents(2, 0, team(&[TWO])).await;
+        let (setup, project) = setup("plan-two", url, None);
+        let done = planned(&["Baue beides"], Approval::Given, setup).await;
+        assert!(all_landed(&done), "{done:?}");
+        let graph = graph_of(&project);
+        assert_eq!(graph.tasks.len(), 2);
+        assert_eq!(graph.get(2).unwrap().deps, [1]);
+        assert_eq!(graph.get(1).unwrap().acceptance, "eins.txt steht");
+        // The second waited for the first and was told what it reported.
+        assert_eq!(load.lock().unwrap().most, 1);
+        let told = read(project.join("zwei.txt"));
+        assert!(told.contains("- eins bauen: eins fertig"), "{told}");
+        assert!(read(project.join("eins.txt")).contains("Done when: eins.txt steht"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_of_several_tasks_waits_for_its_approval() {
+        let (url, _) = fake::agents(2, 0, team(&[TWO])).await;
+        let (setup, project) = setup("plan-later", url.clone(), None);
+        let done = planned(&["Baue beides"], Approval::Later, setup).await;
+        assert!(matches!(done, Done::Planned));
+        assert!(!project.join("eins.txt").exists());
+        let plan = show_plan(&graph_of(&project), &[1, 2]);
+        assert!(
+            plan.starts_with(
+                "Plan mit 2 Aufgaben:\n  1  eins bauen\n       fertig, wenn: eins.txt steht"
+            ),
+            "{plan}"
+        );
+        assert!(
+            plan.ends_with("  2  zwei bauen\n       ändert: zwei.txt\n       nach Aufgabe 1"),
+            "{plan}"
+        );
+
+        // `agento run` carries it out.
+        let (again, _) = setup_in(&project, url);
+        let done = run(&[], again).await;
+        assert!(all_landed(&done), "{done:?}");
+        assert!(project.join("zwei.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_small_goal_starts_without_approval() {
+        let one = r#"[{"description": "klein bauen"}]"#;
+        let (url, _) = fake::agents(1, 0, team(&[one])).await;
+        let (setup, project) = setup("plan-one", url, None);
+        let done = planned(&["Baue es"], Approval::Later, setup).await;
+        assert!(all_landed(&done), "{done:?}");
+        assert_eq!(read(project.join("klein.txt")), "klein bauen\n");
+    }
+
+    #[tokio::test]
+    async fn without_a_plan_the_tasks_run_as_given() {
+        let (url, _) = fake::agents(1, 0, team(&["Das geht so nicht."])).await;
+        let (setup, project) = setup("plan-none", url, None);
+        let done = planned(&["direkt"], Approval::Later, setup).await;
+        assert!(
+            matches!(&done, Done::One(answer) if answer == "direkt fertig"),
+            "{done:?}"
+        );
+        assert!(project.join("direkt.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_task_goes_back_to_the_planner() {
+        let big = r#"[{"description": "gross bauen"}]"#;
+        let small = r#"[{"description": "teil bauen"}, {"description": "rest bauen"}]"#;
+        let (url, _) = fake::agents(2, 0, team(&[big, small])).await;
+        let (setup, project) = setup("plan-again", url, None);
+        let done = planned(&["Baue es"], Approval::Later, setup).await;
+        assert!(all_landed(&done), "{done:?}");
+        assert!(project.join("teil.txt").exists() && project.join("rest.txt").exists());
+        let graph = graph_of(&project);
+        let status: Vec<Status> = graph.tasks.iter().map(|task| task.status).collect();
+        assert_eq!(status, [Status::Failed, Status::Done, Status::Done]);
+        assert!(graph.get(1).unwrap().result.contains("zu gross"));
+    }
+
+    #[tokio::test]
+    async fn a_planner_plans_anew_only_once() {
+        let big = r#"[{"description": "gross bauen"}]"#;
+        let (url, _) = fake::agents(1, 0, team(&[big, big, big])).await;
+        let (setup, project) = setup("plan-once", url, None);
+        let done = planned(&["Baue es"], Approval::Given, setup).await;
+        let Done::Many(ends) = &done else {
+            panic!("{done:?}")
+        };
+        assert!(matches!(&ends[..], [End::Failed(_)]), "{ends:?}");
+        assert_eq!(graph_of(&project).tasks.len(), 2);
     }
 
     #[test]

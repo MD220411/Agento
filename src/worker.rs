@@ -162,6 +162,8 @@ pub struct Session {
     interactive: bool,
     /// Where the conversation is saved after every step.
     file: Option<PathBuf>,
+    /// What the model is told it is.
+    role: &'static str,
 }
 
 impl Session {
@@ -175,7 +177,14 @@ impl Session {
             calls: 0,
             interactive,
             file: None,
+            role: SYSTEM,
         }
+    }
+
+    /// Gives the model another part than that of an engineer.
+    pub fn with_role(mut self, role: &'static str) -> Self {
+        self.role = role;
+        self
     }
 
     /// Keeps the conversation in a file.
@@ -251,7 +260,13 @@ impl Session {
             let done = reply.calls.iter().position(is_done);
             let said = done.and_then(|i| reply.calls[i].args.as_ref().ok());
             let said = said.map(|args| {
-                let summary = args["summary"].as_str().unwrap_or("").trim().to_string();
+                // A planner's summary is a list, which some models do not
+                // write as text.
+                let summary = match &args["summary"] {
+                    Value::String(text) => text.trim().to_string(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
                 let result = args["result"].as_str().unwrap_or("").trim();
                 (summary, result.eq_ignore_ascii_case("failed"))
             });
@@ -343,7 +358,7 @@ impl Session {
     fn add_task(&mut self, task: &str, defs: &Value) {
         // The system prompt stays byte-identical across tasks so the server
         // can reuse its prefix cache.
-        let mut system = SYSTEM.to_string();
+        let mut system = self.role.to_string();
         system.push_str(&self.tools.project_rules());
         if self.model.mode() == ToolMode::Text {
             system.push_str(&model::text_mode_prompt(defs));
