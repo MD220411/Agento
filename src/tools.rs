@@ -711,6 +711,11 @@ fn is_git(name: &std::ffi::OsStr) -> bool {
         .eq_ignore_ascii_case(".git")
 }
 
+/// The name of the shell that runs commands without a container.
+pub fn shell_name() -> &'static str {
+    shell().1
+}
+
 /// The shell and its name for the model. Models write POSIX commands, so on
 /// Windows the Bash that ships with Git is preferred over cmd.
 fn shell() -> &'static (PathBuf, &'static str) {

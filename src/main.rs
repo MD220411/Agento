@@ -1,4 +1,5 @@
 mod config;
+mod doctor;
 mod graph;
 mod model;
 mod sandbox;
@@ -47,6 +48,10 @@ enum Cmd {
     Run,
     /// Die Aufgaben des Projekts zeigen und was aus ihnen wurde
     Status,
+    /// Prüfen, was Agento auf diesem Rechner vorfindet und was fehlt
+    Doctor,
+    /// Ordner von Agenten ohne offene Arbeit löschen, mit ihren Gesprächen
+    Clean,
     /// Auf die neueste Version von GitHub aktualisieren
     Update {
         /// Nur nachsehen, ob es eine neuere Version gibt
@@ -222,6 +227,8 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Cmd::Task { tasks }) => task::run(&tasks, cli.options).await,
         Some(Cmd::Run) => task::run(&[], cli.options).await,
         Some(Cmd::Status) => task::status(&cli.options.root()?),
+        Some(Cmd::Doctor) => doctor::run(cli.options.setup(true)?).await,
+        Some(Cmd::Clean) => doctor::clean(&cli.options.root()?),
         Some(Cmd::Update { check }) => update::run(check).await,
     }
 }

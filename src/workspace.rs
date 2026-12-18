@@ -294,6 +294,46 @@ impl Workspace {
         }
     }
 
+    /// Whether a folder holds work that is not in the project, or that
+    /// somebody wants to carry on.
+    pub fn has_work(dir: &Path) -> bool {
+        Self::rests(dir) == Some(false) || Self::is_unfinished(dir)
+    }
+
+    /// Deletes the folders of a project that nobody uses and that hold no
+    /// unfinished work, with their conversations and with what could take
+    /// finished tasks back. Returns how many went and how many stay.
+    pub fn clean(home: &Path) -> (usize, usize) {
+        let (mut gone, mut kept) = (0, 0);
+        for number in 1..100 {
+            let dir = home.join(number.to_string());
+            if !dir.is_dir() {
+                continue;
+            }
+            let lock = File::options().write(true).open(dir.join("lock"));
+            // A folder without a lock was never taken by anybody.
+            let held = lock.as_ref().is_ok_and(|lock| lock.try_lock().is_err());
+            if held || Self::has_work(&dir) {
+                kept += 1;
+                continue;
+            }
+            // The lock goes last, so that nobody takes the folder meanwhile.
+            let entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+            for path in entries.map(|entry| entry.path()) {
+                if path.file_name().is_some_and(|name| name != "lock") {
+                    let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+                }
+            }
+            let _ = std::fs::remove_file(dir.join("lock"));
+            drop(lock);
+            match std::fs::remove_dir(&dir) {
+                Ok(()) => gone += 1,
+                Err(_) => kept += 1,
+            }
+        }
+        (gone, kept)
+    }
+
     /// Whether somebody uses the folder with this number among those of a
     /// project, in this process or another.
     pub fn is_held(home: &Path, number: usize) -> bool {

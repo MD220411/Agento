@@ -446,7 +446,7 @@ fn describe_protection(fence: Option<Fence>) -> String {
 
 /// The model and what an agent gets of it, with the reason if that is less
 /// than the server reports.
-fn describe(model: &Model, slots: usize) -> String {
+pub fn describe(model: &Model, slots: usize) -> String {
     let context = match model.pool() {
         0 => model.context().to_string(),
         pool => format!("{} ({pool} geteilt durch {slots} Slots)", model.context()),

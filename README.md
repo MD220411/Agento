@@ -323,6 +323,8 @@ attempts = 3            # so oft nimmt ein Agent eine Aufgabe wieder auf
 - Was unter `[protect]` steht, lehnen die Datei-Werkzeuge des Agenten ab. Ändert ein Befehl eine solche Datei trotzdem, übernimmt Agento die Aufgabe nicht; ihre Änderungen bleiben in der Kopie, und `/apply` oder `/undo` entscheidet.
 - Eine Datei `AGENTO.md` im Projekt enthält Regeln, die jeder Agent zu Beginn bekommt, etwa Konventionen oder was als eingefroren gilt.
 - Erreicht eine Aufgabe von `agento task` das Schrittlimit, oder hat sich das Projekt inzwischen an denselben Stellen geändert, nimmt derselbe Agent sie wieder auf, bis zu `attempts` Anläufe. Erst danach bleibt sie offen.
+- `agento doctor` prüft, was Agento auf dem Rechner vorfindet: Git, Shell, Schutz der Befehle, Modellserver mit Kontext und Slots, Checks. Es startet dabei nichts und endet mit einem Fehler, wenn so keine Aufgabe laufen kann.
+- `agento clean` löscht die Ordner von Agenten, die niemand benutzt und in denen keine offene Arbeit liegt, samt ihren Gesprächen. Erledigte Aufgaben lassen sich danach nicht mehr zurücknehmen.
 - `agento status` zeigt die Aufgaben des Projekts und was aus ihnen wurde. `agento run` bearbeitet die, die noch warten, etwa nach einem Abbruch mit Strg+C.
 - `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento --steps 5`.
 - Ohne Container führt Agento Befehle unter Linux mit `bash` aus, falls vorhanden, sonst mit `sh`; unter Windows mit der Bash aus Git for Windows, falls Git installiert ist, sonst mit `cmd`. Hilfsdateien des Agenten gehören in `$TMPDIR`, einen Ordner je Agent außerhalb des Projekts.

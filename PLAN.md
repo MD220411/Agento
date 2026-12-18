@@ -381,7 +381,7 @@ Tests mit 0.6 auf einem Linux-Rechner ohne Container (2026-12-18) haben gezeigt,
 - *CLI:* Optionen gelten vor und hinter dem Unterbefehl.
 - *Statusordner:* Entsteht mit der ersten Aufgabe. Ein Ordner ohne Gespräch und ohne Änderungen wird beim Beenden gelöscht. Ein Start im Home-Ordner oder in `/` wird abgelehnt, wenn es kein Projekt ist (kein `.git`, keine `agento.toml`).
 
-**0.7: Worker und Merge-Queue.** 0.7.0 (2026-12-18) enthält, was unten als umgesetzt markiert ist; der Rest folgt in 0.7.x. Noch nicht mit Qwen 4 abgenommen.
+**0.7: Worker und Merge-Queue.** 0.7.0 und 0.7.1 (beide 2026-12-18) enthalten, was unten als umgesetzt markiert ist; der Rest folgt in 0.7.x. Noch nicht mit Qwen 4 abgenommen.
 
 - *Kopien immer* (umgesetzt). Die Ausnahmen für sehr große Projekte und Projekte mit weiteren Repositorys bleiben; dort arbeitet ein Worker im Projekt, und Agento sagt es. Von Git ignorierte Ordner fehlen in der Kopie wie bisher im Container; der Prompt sagt es.
 - *Schutzstufen* (umgesetzt): Container, sonst unter Linux `bwrap`, wenn installiert und erlaubt (schreibbar sind nur Kopie und Hilfsordner, kein Netzwerk, Schlüssel im Home-Ordner und Sockets anderer Programme verborgen), sonst keine. Die Stufe steht in der Statuszeile. Offen: Ohne Stufe nennt Agento einmal den Befehl, der Podman installiert.
@@ -394,7 +394,7 @@ Tests mit 0.6 auf einem Linux-Rechner ohne Container (2026-12-18) haben gezeigt,
 - *`AGENTO.md`* (umgesetzt) kommt in den Kontext jedes Workers (Abschnitt 4.9).
 - *Gemessene Abschlusszeile* (umgesetzt für `agento task`; in der Oberfläche offen): Dateien und Zeilen netto.
 - *Checks vor dem Abschluss* (umgesetzt): Meldet ein Worker eine Aufgabe mit Änderungen fertig, laufen die Befehle aus `[checks]` in seiner Kopie, `build` zuerst. Ein roter Check ist die Antwort auf sein `done`; nach drei Anläufen scheitert die Aufgabe. Befehle mit Platzhalter wie `{package}` warten auf Aufgaben mit `files`. Die Merge-Queue wiederholt die Checks später auf dem neuen Stand.
-- *`agento doctor`* zeigt die Umgebung mit Begründung, *`agento clean`* löscht Statusordner, deren Projekt es nicht mehr gibt.
+- *`agento doctor`* (umgesetzt in 0.7.1) zeigt die Umgebung mit Begründung und startet dabei nichts. *`agento clean`* (umgesetzt in 0.7.1) löscht für das aktuelle Projekt die Ordner ohne offene Arbeit und eine erledigte Aufgabenliste. Offen: Ordner von Projekten finden und löschen, die es nicht mehr gibt.
 
 **0.8: Planer und Prüfung.**
 
