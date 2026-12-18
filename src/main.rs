@@ -222,13 +222,17 @@ pub async fn closing() {
     std::future::pending().await
 }
 
+/// A switch for tests only: copies without a container, where a copy
+/// separates nothing. Only this exact value counts, so that nobody sets it
+/// by accident.
+pub fn test_copies() -> bool {
+    std::env::var_os("AGENTO_TEST_COPIES").is_some_and(|value| value == "1")
+}
+
 async fn run_task(tasks: &[String], options: Options) -> Result<()> {
     let setup = options.setup(true)?;
     let sandbox = setup.sandbox.clone();
-    // A switch for tests only: copies without a container, where a copy
-    // separates nothing. Only this exact value counts, so that nobody sets
-    // it by accident.
-    let copies = std::env::var_os("AGENTO_TEST_COPIES").is_some_and(|value| value == "1");
+    let copies = test_copies();
     // Cancelling there instead of by the signal stops running commands and
     // the model server too.
     let stop = async {

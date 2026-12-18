@@ -80,7 +80,7 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
     rows.push(rule(width, below));
     let cursor = (3 + x, rows.len() + y - skipped);
     if app.input.is_empty() {
-        let hint = fit("Was soll Agento tun?", width - 3);
+        let hint = fit(&placeholder(app), width - 3);
         rows.push(vec![span(" › ", Ink::Pink).bold(), span(hint, Ink::Tan)]);
     } else {
         for (i, line) in input.into_iter().enumerate().skip(skipped).take(shown) {
@@ -91,6 +91,24 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
     rows.push(rule(width, 0));
     rows.push(spread(status(app), hints(app), width));
     (rows, cursor)
+}
+
+/// Where the input goes, as long as there is none.
+fn placeholder(app: &App) -> String {
+    let lane = app.lane();
+    let several = app.lanes.len() > 1;
+    match () {
+        _ if lane.running.is_some() && several => {
+            format!(
+                "Kommt nach der laufenden Aufgabe von Agent {} dran",
+                lane.id
+            )
+        }
+        _ if lane.running.is_some() => "Kommt nach der laufenden Aufgabe dran".into(),
+        _ if several && lane.tasks.is_empty() => format!("Aufgabe für Agent {}", lane.id),
+        _ if several => format!("Weiter mit Agent {}", lane.id),
+        _ => "Was soll Agento tun?".into(),
+    }
 }
 
 fn header(app: &App, columns: usize) -> Row {
@@ -197,6 +215,10 @@ const GAUGE: usize = 8;
 fn status(app: &App) -> Row {
     let (text, ink) = state(app);
     let mut row = vec![span(format!(" ● {text}"), ink)];
+    let several = app.lanes.len() > 1;
+    if several {
+        row.push(span(format!("  Agent {}", app.lane().id), Ink::Orange));
+    }
     if let Link::Ready(model) = &app.link {
         let name = clean(server::title(model.name()));
         row.push(span(format!("  {name}"), Ink::Cream));
@@ -216,7 +238,12 @@ fn status(app: &App) -> Row {
             row.push(span(format!(" {percent} %"), ink));
         }
         let (used, total) = model.slots().in_use();
-        if total > 1 {
+        if several || total > 1 {
+            let working = match app.working() {
+                1 => "1 arbeitet".to_string(),
+                n => format!("{n} arbeiten"),
+            };
+            row.push(span(format!("  {working}"), Ink::Gold));
             row.push(span(format!("  Slots {used}/{total}"), Ink::Cream));
         }
     }
@@ -592,6 +619,7 @@ fn help() -> Vec<Row> {
             ("Enter", "Aufgabe senden; während der Arbeit: einreihen"),
             ("Alt+Enter, Strg+J", "neue Zeile"),
             ("Esc", "laufende Arbeit abbrechen, sonst Eingabe leeren"),
+            ("Alt+1 … 9", "Agent 1 bis 9 öffnen"),
             ("Tab, Umschalt+Tab", "Ansicht wechseln, im Menü: übernehmen"),
             ("↑ ↓, Mausrad", "blättern, im Menü: auswählen"),
             ("Bild↑ Bild↓", "seitenweise blättern"),

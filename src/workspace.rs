@@ -231,6 +231,20 @@ impl Workspace {
         self.dir.join("copy")
     }
 
+    /// Forgets the finished tasks, so that a new agent in this folder never
+    /// takes back the work of an earlier one.
+    pub fn forget(&mut self) -> Result<()> {
+        self.state.applied.clear();
+        self.save()
+    }
+
+    /// Deletes the copy of an agent that is closed, so that it takes no room.
+    /// The next task makes a new one; the conversation stays.
+    pub fn remove_copy(&self) {
+        let _ = std::fs::remove_file(self.index(Side::Copy));
+        let _ = std::fs::remove_dir_all(self.copy());
+    }
+
     /// The folder with the folders of all projects, in which `open` finds
     /// another one for this project.
     pub fn data(&self) -> &Path {

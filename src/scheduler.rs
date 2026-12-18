@@ -145,6 +145,38 @@ pub fn workers(slots: usize) -> usize {
     (2 * slots).clamp(2, 8)
 }
 
+/// What the interface's scheduler needs to know about an agent.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Seat {
+    /// The number of its folder, which orders the agents.
+    pub number: usize,
+    /// A task of it waits.
+    pub waiting: bool,
+    /// It waits for the human to continue, after a stop, a conflict or a
+    /// restart.
+    pub paused: bool,
+    pub running: bool,
+    /// Its changes are being taken over or back.
+    pub landing: bool,
+}
+
+/// The agents to start now, by their position. Free places go to the opened
+/// agent first, because the human waits for it, then by number. Nothing
+/// starts while the model server is not `ready`.
+pub fn choose(seats: &[Seat], open: usize, ready: bool, workers: usize) -> Vec<usize> {
+    let running = seats.iter().filter(|seat| seat.running).count();
+    let free = if ready {
+        workers.saturating_sub(running)
+    } else {
+        0
+    };
+    let can_start = |seat: &Seat| seat.waiting && !seat.paused && !seat.running && !seat.landing;
+    let mut chosen: Vec<usize> = (0..seats.len()).filter(|&i| can_start(&seats[i])).collect();
+    chosen.sort_by_key(|&i| (i != open, seats[i].number));
+    chosen.truncate(free);
+    chosen
+}
+
 /// How many agents are running or ready, to judge how well they use the
 /// model's slots. An agent is running or ready from the start to the end of
 /// `Session::run`, except while one of its commands waits for a place in
@@ -357,6 +389,47 @@ mod tests {
         assert_eq!(ran.end(), End::Landed);
         let space = agent.space.unwrap();
         assert!(ran.stats.lock <= space.lock().await.waited());
+    }
+
+    fn waiting(number: usize) -> Seat {
+        Seat {
+            number,
+            waiting: true,
+            ..Seat::default()
+        }
+    }
+
+    #[test]
+    fn the_opened_agent_starts_first_and_then_the_others_by_number() {
+        let seats = [waiting(3), waiting(1), waiting(2)];
+        assert_eq!(choose(&seats, 0, true, 8), [0, 1, 2]);
+        assert_eq!(choose(&seats, 2, true, 2), [2, 1]);
+        assert_eq!(choose(&seats, 2, false, 2), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn paused_landing_running_and_idle_agents_do_not_start() {
+        let paused = Seat {
+            paused: true,
+            ..waiting(1)
+        };
+        let landing = Seat {
+            landing: true,
+            ..waiting(2)
+        };
+        let running = Seat {
+            running: true,
+            ..waiting(3)
+        };
+        let idle = Seat {
+            number: 4,
+            ..Seat::default()
+        };
+        let seats = [paused, landing, running, idle, waiting(5)];
+        assert_eq!(choose(&seats, 0, true, 8), [4]);
+        // The running one takes one of two places.
+        assert_eq!(choose(&seats, 0, true, 2), [4]);
+        assert_eq!(choose(&seats, 0, true, 1), Vec::<usize>::new());
     }
 
     #[tokio::test]

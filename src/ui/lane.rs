@@ -9,7 +9,7 @@ use super::{view, Msg};
 use crate::config::{Limits, Result};
 use crate::model::Model;
 use crate::sandbox::Sandbox;
-use crate::scheduler::{Agent, Space};
+use crate::scheduler::{Agent, Seat, Space};
 use crate::tools::Tools;
 use crate::worker::{self, Session, Stats, Wait};
 use crate::workspace::{FileChange, Outcome, Place, Workspace};
@@ -127,6 +127,9 @@ pub struct Lane {
     pub speed: f32,
     /// Starts the container.
     pub preparing: Option<AbortHandle>,
+    /// The settings for containers have changed since its container was
+    /// made, which takes effect with its next task.
+    pub stale: bool,
     tx: UnboundedSender<Msg>,
 }
 
@@ -167,7 +170,19 @@ impl Lane {
             used: 0,
             speed: 0.0,
             preparing: None,
+            stale: false,
             tx,
+        }
+    }
+
+    /// What the scheduler needs to know about it.
+    pub fn seat(&self) -> Seat {
+        Seat {
+            number: self.id,
+            waiting: self.waiting().next().is_some(),
+            paused: self.held,
+            running: self.running.is_some(),
+            landing: self.settling,
         }
     }
 
@@ -406,13 +421,19 @@ impl Lane {
     }
 
     /// Starts the next waiting task if nothing in the agent stands in the
-    /// way.
-    pub fn start(&mut self, model: &Arc<Model>, limits: &Limits, text_mode: bool) {
+    /// way. With `copy` it works in its copy even without a container,
+    /// which only tests want.
+    pub fn start(&mut self, model: &Arc<Model>, limits: &Limits, text_mode: bool, copy: bool) {
         if self.is_busy() || self.held {
             return;
         }
         let next = self.tasks.iter().position(|t| t.state == State::Waiting);
         let Some(task) = next else { return };
+        // Its container lives as long as its conversation and starts with
+        // its first task.
+        if self.preparing.is_none() && self.tools.sandbox().is_some() {
+            self.prepare(None);
+        }
 
         let mut session = self.session.take().unwrap_or_else(|| {
             let (model, tools) = (model.clone(), self.tools.clone());
@@ -436,7 +457,7 @@ impl Lane {
         };
 
         let phase = match &self.space {
-            Some(_) if self.tools.sandbox().is_some() => Phase::Copying,
+            Some(_) if copy || self.tools.sandbox().is_some() => Phase::Copying,
             _ => Phase::Reading,
         };
         let cancel = Arc::new(Notify::new());
@@ -454,7 +475,7 @@ impl Lane {
             session,
             tools: self.tools.clone(),
             space: self.space.clone(),
-            copy: false,
+            copy,
         };
         let (id, tx, open) = (self.id, self.tx.clone(), self.open);
         tokio::spawn(async move {
@@ -628,6 +649,28 @@ impl Lane {
         self.load_changes();
         self.save(text_mode);
         Some(state)
+    }
+
+    /// Ends its container and gives its folder back to the others. The
+    /// conversation stays on disk, but not as unfinished, and the copy goes.
+    pub fn close(mut self, text_mode: bool) {
+        self.save(text_mode);
+        if let Some(folder) = &self.folder {
+            Workspace::set_unfinished(folder, false);
+        }
+        if let Some(preparing) = self.preparing.take() {
+            preparing.abort();
+        }
+        let (sandbox, space) = (self.tools.sandbox(), self.space.take());
+        tokio::spawn(async move {
+            // The container sees the copy.
+            if let Some(sandbox) = sandbox {
+                sandbox.close().await;
+            }
+            if let Some(space) = space {
+                space.lock().await.remove_copy();
+            }
+        });
     }
 
     /// What stays in the terminal after closing: the history in brief.

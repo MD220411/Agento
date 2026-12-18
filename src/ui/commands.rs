@@ -6,14 +6,18 @@ use crate::config::{self, Endpoint, Isolation, Runtime, ToolMode};
 use crate::sandbox::Sandbox;
 use crate::server;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 /// Name, arguments and purpose. A trailing argument means it is required.
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "new",
         "",
-        "neues Gespräch: Verlauf, Kontext und Warteschlange leeren",
+        "neues Gespräch; während der Arbeit oder mit Aufgabe ein neuer Agent",
+    ),
+    (
+        "close",
+        "",
+        "ruhenden Agenten schließen, Ordner und Container freigeben",
     ),
     (
         "undo",
@@ -117,21 +121,58 @@ impl App {
         self.view = View::History;
         self.scroll(isize::MAX);
         let busy = self.lane().is_busy();
+        let working = self.lanes.iter().any(|lane| lane.is_busy());
+        // Settings for containers reach a working agent with its next task.
+        let later = if busy {
+            " Gilt ab der nächsten Aufgabe."
+        } else {
+            ""
+        };
         match name {
             "quit" => self.quit = true,
             "export" => self.export(),
             "save" => self.save_config(),
             "mouse" => self.mascot.on = !self.mascot.on,
+            "new" => self.renew(arg),
+            "steps" if arg.parse().is_ok_and(|n: usize| n > 0) => {
+                self.limits.steps = arg.parse().unwrap_or(self.limits.steps);
+                self.note(&format!("Schrittlimit: {arg}"), Ink::Orange);
+            }
+            "model" | "server" | "tools" if working => {
+                self.note("Das geht erst, wenn kein Agent mehr arbeitet.", Ink::Copper)
+            }
+            "network" if arg == "an" || arg == "aus" => {
+                let wanted = Isolation {
+                    network: Some(arg == "an"),
+                    ..self.isolation.clone()
+                };
+                if self.lane().tools.sandbox().is_none() {
+                    let text = "Ohne Container gilt das nicht: Befehle haben deine Rechte.";
+                    self.note(text, Ink::Copper);
+                } else if self.isolate(wanted) {
+                    let text = format!("Netzwerk für Befehle: {arg}.{later}");
+                    self.note(&text, Ink::Orange);
+                }
+            }
+            "container" if arg == "an" || arg == "aus" => {
+                let runtime = match arg {
+                    "aus" => Some(Runtime::None),
+                    _ => self.isolation.runtime.filter(|r| *r != Runtime::None),
+                };
+                let wanted = Isolation {
+                    runtime,
+                    ..self.isolation.clone()
+                };
+                if self.isolate(wanted) {
+                    let text = format!("Container für Befehle: {arg}.{later}");
+                    self.note(&text, Ink::Orange);
+                }
+            }
             _ if busy => self.note(
                 "Das geht erst, wenn die laufende Aufgabe beendet ist.",
                 Ink::Copper,
             ),
-            "new" if self.lane().open => self.note(
-                "Vorher brauchen die offenen Änderungen eine Entscheidung: /apply übernimmt \
-                sie ins Projekt, /undo verwirft sie.",
-                Ink::Copper,
-            ),
-            "new" => self.lane_mut().clear(),
+            "close" => self.close_lane(),
             "undo" => self.lane_mut().settle(true),
             "apply" => self.lane_mut().settle(false),
             "resume" if !self.lane().tasks.is_empty() => self.note(
@@ -164,10 +205,6 @@ impl App {
                 self.note(&format!("Modellserver: {arg}"), Ink::Orange);
                 self.connect();
             }
-            "steps" if arg.parse().is_ok_and(|n: usize| n > 0) => {
-                self.limits.steps = arg.parse().unwrap_or(self.limits.steps);
-                self.note(&format!("Schrittlimit: {arg}"), Ink::Orange);
-            }
             "tools" if arg == "native" || arg == "text" => {
                 self.endpoint.tools = match arg {
                     "text" => ToolMode::Text,
@@ -175,37 +212,14 @@ impl App {
                 };
                 // The modes record calls differently, so a conversation
                 // cannot change over.
-                self.lane_mut().session = None;
+                for lane in &mut self.lanes {
+                    lane.session = None;
+                }
                 self.note(
                     &format!("Tool-Aufrufe: {arg}. Ein neues Gespräch beginnt."),
                     Ink::Orange,
                 );
                 self.connect();
-            }
-            "network" if arg == "an" || arg == "aus" => {
-                let wanted = Isolation {
-                    network: Some(arg == "an"),
-                    ..self.isolation.clone()
-                };
-                if self.lane().tools.sandbox().is_none() {
-                    let text = "Ohne Container gilt das nicht: Befehle haben deine Rechte.";
-                    self.note(text, Ink::Copper);
-                } else if self.isolate(wanted) {
-                    self.note(&format!("Netzwerk für Befehle: {arg}"), Ink::Orange);
-                }
-            }
-            "container" if arg == "an" || arg == "aus" => {
-                let runtime = match arg {
-                    "aus" => Some(Runtime::None),
-                    _ => self.isolation.runtime.filter(|r| *r != Runtime::None),
-                };
-                let wanted = Isolation {
-                    runtime,
-                    ..self.isolation.clone()
-                };
-                if self.isolate(wanted) {
-                    self.note(&format!("Container für Befehle: {arg}"), Ink::Orange);
-                }
             }
             _ => {
                 let usage = COMMANDS.iter().find(|(n, ..)| *n == name);
@@ -218,10 +232,11 @@ impl App {
         }
     }
 
-    /// Puts changed settings for the container into effect.
+    /// Puts changed settings for containers into effect: at once for the
+    /// opened agent if it rests, otherwise with the next task.
     fn isolate(&mut self, isolation: Isolation) -> bool {
         let new = match Sandbox::find(&self.root, &self.lane().work, &isolation) {
-            Ok(new) => new.map(Arc::new),
+            Ok(new) => new,
             Err(e) => {
                 self.note(&e.to_string(), Ink::Red);
                 return false;
@@ -231,11 +246,19 @@ impl App {
             self.note("Dafür braucht Agento Podman oder Docker.", Ink::Copper);
             return false;
         }
+        if new.is_none() && self.lanes.len() > 1 {
+            let text = "Ohne Container arbeitet nur ein Agent. Schließe vorher die anderen mit \
+                /close.";
+            self.note(text, Ink::Copper);
+            return false;
+        }
         self.isolation = isolation;
-        let lane = self.lane_mut();
-        let old = lane.tools.sandbox();
-        lane.tools.set_sandbox(new);
-        lane.prepare(old);
+        for lane in &mut self.lanes {
+            lane.stale = true;
+        }
+        if !self.lane().is_busy() {
+            self.renew_sandbox(self.open);
+        }
         true
     }
 

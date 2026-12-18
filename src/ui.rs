@@ -16,6 +16,7 @@ pub use lane::{Item, State, Task};
 use crate::config::{self, Endpoint, Isolation, Limits, Result, ToolMode};
 use crate::model::Model;
 use crate::sandbox::Sandbox;
+use crate::scheduler::{self, Seat};
 use crate::server::{self, Failure, Found, Host};
 use crate::tools::Tools;
 use crate::worker::{self, Session};
@@ -154,10 +155,19 @@ pub struct App {
     connecting: Option<AbortHandle>,
     /// For the next container.
     isolation: Isolation,
-    /// The agents; for now always exactly one.
+    /// The agents, in the order of their numbers. There is always one.
     lanes: Vec<Lane>,
     /// The agent that the history, the input and the commands are about.
     open: usize,
+    /// The places for shell commands, which all agents share.
+    queue: Arc<Semaphore>,
+    exec: config::Allowed,
+    /// Where new agents get their folders; without it there is only one.
+    data: Option<PathBuf>,
+    /// Copies without a container, see `crate::test_copies`.
+    copies: bool,
+    /// Ctrl+C has just said that other agents still work.
+    warned: bool,
     input: Input,
     selected: usize,
     view: View,
@@ -186,6 +196,7 @@ pub async fn run(mut setup: Setup) -> Result<()> {
         places.add_permits(heavy.await);
     });
     let mut app = App::new(setup, queue, tx.clone());
+    app.copies = crate::test_copies();
     let mut screen = Screen::open()?;
     read_input(tx);
     app.connect();
@@ -245,19 +256,27 @@ pub async fn run(mut setup: Setup) -> Result<()> {
     if let Some(connecting) = app.connecting.take() {
         connecting.abort();
     }
-    if let Some(preparing) = app.lane_mut().preparing.take() {
-        preparing.abort();
+    let text_mode = app.text_mode();
+    for lane in &mut app.lanes {
+        if let Some(preparing) = lane.preparing.take() {
+            preparing.abort();
+        }
+        lane.cancel();
+        lane.save(text_mode);
     }
-    app.cancel();
-    app.save();
     // Nobody could read it any more.
     if !closed {
         app.lane().farewell();
     }
-    let sandbox = app.lane().tools.sandbox();
+    let sandboxes: Vec<_> = app.lanes.iter().filter_map(|l| l.tools.sandbox()).collect();
     let close = async {
-        if let Some(sandbox) = sandbox {
-            sandbox.close().await;
+        let mut closing = tokio::task::JoinSet::new();
+        for sandbox in sandboxes.clone() {
+            closing.spawn(async move { sandbox.close().await });
+        }
+        while closing.join_next().await.is_some() {}
+        // The machine stops once no container is left.
+        if let Some(sandbox) = sandboxes.first() {
             sandbox.stop_machine().await;
         }
     };
@@ -311,11 +330,18 @@ impl App {
             follow: true,
             ..Pane::default()
         };
-        let tools = Tools::new(setup.root.clone(), &setup.limits, setup.sandbox).queue(queue);
+        let data = setup.space.as_ref().ok().map(|s| s.data().to_path_buf());
+        let tools = Tools::new(setup.root.clone(), &setup.limits, setup.sandbox);
+        let tools = tools.queue(queue.clone());
         let lane = Lane::new(setup.root.clone(), tools, setup.space, tx.clone());
         App {
             lanes: vec![lane],
             open: 0,
+            queue,
+            exec: setup.exec,
+            data,
+            copies: false,
+            warned: false,
             isolation: setup.isolation,
             root: setup.root,
             project: clean(&project),
@@ -358,6 +384,163 @@ impl App {
     /// The agent a message is about, unless it has gone.
     fn find(&mut self, id: usize) -> Option<&mut Lane> {
         self.lanes.iter_mut().find(|lane| lane.id == id)
+    }
+
+    /// Whether several agents can work: each needs a folder of its own and a
+    /// container, without which a copy separates nothing.
+    fn can_add(&self) -> bool {
+        self.data.is_some() && (self.copies || self.lane().tools.sandbox().is_some())
+    }
+
+    /// Why there is only one agent.
+    fn alone(&self) -> &'static str {
+        match self.data {
+            None => "Ohne Arbeitskopie arbeitet nur ein Agent.",
+            Some(_) => "Ohne Container arbeitet nur ein Agent.",
+        }
+    }
+
+    /// Agents at the same time.
+    fn workers(&self) -> usize {
+        if !self.can_add() {
+            return 1;
+        }
+        let slots = match &self.link {
+            Link::Ready(model) => model.slots().in_use().1,
+            _ => 1,
+        };
+        self.exec.workers(scheduler::workers(slots))
+    }
+
+    /// How many agents work on a task right now.
+    fn working(&self) -> usize {
+        self.lanes.iter().filter(|l| l.running.is_some()).count()
+    }
+
+    /// Makes an agent with a folder and a container of its own, and opens
+    /// it. Its container starts with its first task.
+    fn add_lane(&mut self) -> std::result::Result<(), String> {
+        let data = self.data.clone().ok_or(self.alone())?;
+        let mut space = Workspace::open(&self.root, &data, true)?;
+        space.forget()?;
+        let sandbox = match self.lane().tools.sandbox() {
+            Some(_) => Sandbox::find(&self.root, &space.copy(), &self.isolation)
+                .map_err(|e| e.to_string())?,
+            None => None,
+        };
+        // A copy without a container would separate nothing.
+        if sandbox.is_none() && !self.copies {
+            return Err(self.alone().into());
+        }
+        let tools = Tools::new(self.root.clone(), &self.limits, sandbox.map(Arc::new));
+        let tools = tools.queue(self.queue.clone());
+        let lane = Lane::new(self.root.clone(), tools, Ok(space), self.tx.clone());
+        lane.warm_up();
+        let place = self.lanes.partition_point(|other| other.id < lane.id);
+        self.lanes.insert(place, lane);
+        self.open_lane(place);
+        Ok(())
+    }
+
+    /// Opens the agent at a place in the list, if there is one there.
+    fn open_lane(&mut self, place: usize) {
+        if place >= self.lanes.len() {
+            return;
+        }
+        self.open = place;
+        let history = Pane {
+            follow: true,
+            ..Pane::default()
+        };
+        self.panes[View::History as usize].set(history);
+        self.lane().load_changes();
+    }
+
+    /// `/new`: while the opened agent rests, a new conversation in it;
+    /// while it works or has open changes, a new agent. A task goes to the
+    /// new one.
+    fn renew(&mut self, task: &str) {
+        let lane = self.lane();
+        let (busy, open) = (lane.is_busy(), lane.open);
+        let unused = lane.tasks.is_empty() && !busy && !open;
+        if (busy || open || !task.is_empty()) && !unused && self.can_add() {
+            if let Err(e) = self.add_lane() {
+                self.note(&e, Ink::Red);
+                return;
+            }
+        } else if busy {
+            let text = "Das geht erst, wenn die laufende Aufgabe beendet ist.";
+            self.note(&format!("{text} {}", self.alone()), Ink::Copper);
+            return;
+        } else if open {
+            let text = "Vorher brauchen die offenen Änderungen eine Entscheidung: /apply \
+                übernimmt sie ins Projekt, /undo verwirft sie.";
+            self.note(&format!("{text} {}", self.alone()), Ink::Copper);
+            return;
+        } else {
+            self.lane_mut().clear();
+        }
+        if !task.is_empty() {
+            let lane = self.lane_mut();
+            lane.add(task.into());
+            lane.held = false;
+            self.save();
+            self.start();
+        }
+    }
+
+    /// `/close`: gives the folder and the container of a resting agent back.
+    fn close_lane(&mut self) {
+        if self.lane().open {
+            let text = "Vorher brauchen die offenen Änderungen eine Entscheidung: /apply \
+                übernimmt sie ins Projekt, /undo verwirft sie.";
+            self.note(text, Ink::Copper);
+            return;
+        }
+        if self.lanes.len() == 1 {
+            let text = "Das ist der einzige Agent. /new beginnt ein neues Gespräch.";
+            self.note(text, Ink::Copper);
+            return;
+        }
+        let text_mode = self.text_mode();
+        let lane = self.lanes.remove(self.open);
+        let id = lane.id;
+        lane.close(text_mode);
+        self.open_lane(self.open.min(self.lanes.len() - 1));
+        self.note(&format!("Agent {id} ist geschlossen."), Ink::Green);
+    }
+
+    /// Quits, but while other agents work only when asked twice.
+    fn leave(&mut self, warned: bool) {
+        let others = self.working();
+        if others == 0 || warned {
+            self.quit = true;
+            return;
+        }
+        self.warned = true;
+        let text = match others {
+            1 => "Noch ein Agent arbeitet.".to_string(),
+            n => format!("Noch {n} Agenten arbeiten."),
+        };
+        self.note(
+            &format!("{text} Strg+C noch einmal beendet Agento."),
+            Ink::Copper,
+        );
+    }
+
+    /// Gives an agent a container with the current settings, after closing
+    /// its old one.
+    fn renew_sandbox(&mut self, place: usize) {
+        let lane = &mut self.lanes[place];
+        lane.stale = false;
+        match Sandbox::find(&self.root, &lane.work, &self.isolation) {
+            Ok(new) => {
+                let old = lane.tools.sandbox();
+                lane.tools.set_sandbox(new.map(Arc::new));
+                lane.prepare(old);
+            }
+            Err(e) => lane.note(&e.to_string(), Ink::Red),
+        }
     }
 
     /// How the calls in a conversation are recorded.
@@ -497,7 +680,7 @@ impl App {
 
     /// Whether the screen changes without input.
     fn is_busy(&self) -> bool {
-        self.lane().running.is_some() || matches!(self.link, Link::Starting(_))
+        self.working() > 0 || matches!(self.link, Link::Starting(_))
     }
 
     /// Returns whether the screen must be redrawn at once.
@@ -556,17 +739,19 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let menu = self.menu();
         let running = self.lane().running.is_some();
+        // Only a second Ctrl+C right after the first quits.
+        let warned = std::mem::take(&mut self.warned);
         match key.code {
             KeyCode::Char('c') if ctrl => {
                 if running {
                     self.cancel();
                 } else if self.input.is_empty() {
-                    self.quit = true;
+                    self.leave(warned);
                 } else {
                     self.input.set("");
                 }
             }
-            KeyCode::Char('d') if ctrl => self.quit |= self.input.is_empty(),
+            KeyCode::Char('d') if ctrl && self.input.is_empty() => self.leave(warned),
             KeyCode::Char('o') if ctrl => self.detail = !self.detail,
             KeyCode::Char('p') if ctrl => self.input.recall(true),
             KeyCode::Char('n') if ctrl => self.input.recall(false),
@@ -575,6 +760,9 @@ impl App {
             KeyCode::Char('w') if ctrl => self.input.delete_word(),
             KeyCode::Char('u') if ctrl => self.input.delete_to_start(),
             KeyCode::Char('j') if ctrl => self.input.insert("\n"),
+            KeyCode::Char(c @ '1'..='9') if alt && !ctrl => {
+                self.open_lane(c as usize - '1' as usize);
+            }
             // AltGr arrives as Ctrl+Alt on Windows and types characters.
             KeyCode::Char(c) if ctrl == alt => self.input.insert(&c.to_string()),
             KeyCode::Char(_) => {}
@@ -672,16 +860,24 @@ impl App {
         self.start();
     }
 
-    /// Starts the next waiting task of the opened agent if nothing stands in
-    /// the way.
+    /// Starts waiting tasks where places are free: those of the opened agent
+    /// first, then those of the others by number.
     fn start(&mut self) {
-        let text_mode = self.text_mode();
+        let (text_mode, copy) = (self.text_mode(), self.copies);
         let Link::Ready(model) = &self.link else {
             return;
         };
-        self.lanes[self.open].start(model, &self.limits, text_mode);
+        let model = model.clone();
+        let seats: Vec<Seat> = self.lanes.iter().map(Lane::seat).collect();
+        for place in scheduler::choose(&seats, self.open, true, self.workers()) {
+            if self.lanes[place].stale {
+                self.renew_sandbox(place);
+            }
+            self.lanes[place].start(&model, &self.limits, text_mode, copy);
+        }
     }
 
+    /// Cancels the task of the opened agent; the others go on.
     fn cancel(&self) {
         self.lane().cancel();
     }
@@ -706,8 +902,11 @@ impl App {
         let Some(state) = lane.finish(session, result, settled, text_mode) else {
             return;
         };
+        // Changes that stay open after a task that is done are a conflict,
+        // nothing to wink at.
+        let open = lane.open;
         match state {
-            State::Done => self.mascot.feel(mascot::Mood::Wink),
+            State::Done if !open => self.mascot.feel(mascot::Mood::Wink),
             State::Failed => self.mascot.feel(mascot::Mood::Startled),
             _ => {}
         }

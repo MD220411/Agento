@@ -1,7 +1,10 @@
 use super::lane::{Phase, Run};
 use super::*;
+use crate::model::fake;
+use crate::worker::tests::text_call;
 use crate::worker::Wait;
-use serde_json::json;
+use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 fn app(name: &str) -> App {
     app_with(crate::tools::temp_project(name), Err("Test".into()))
@@ -422,4 +425,205 @@ fn scrolling_up_stops_following() {
     let pane = pane.scroll(isize::MAX, true).arrange(130, 10);
     assert_eq!(pane.top, 120);
     assert_eq!(pane.scroll(isize::MIN, true).top, 0);
+}
+
+fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+    app.handle(Msg::Input(Event::Key(KeyEvent::new(code, modifiers))));
+}
+
+fn command(app: &mut App, line: &str) {
+    write(app, line);
+    press(app, KeyCode::Enter);
+}
+
+/// An interface in a project with `a.txt` and a data folder of its own,
+/// whose agents work in copies without a container, and what its agents
+/// report. Returns the project too.
+fn agents(name: &str) -> (App, UnboundedReceiver<Msg>, PathBuf) {
+    let root = crate::tools::temp_project(name);
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "a\n").unwrap();
+    let (tx, rx) = unbounded_channel();
+    let mut endpoint = Endpoint::new("http://localhost:1/v1".into());
+    endpoint.tools = ToolMode::Text;
+    let setup = Setup {
+        config: project.join("agento.toml"),
+        user: None,
+        root: project.clone(),
+        endpoint,
+        limits: Limits::default(),
+        isolation: Isolation::default(),
+        exec: config::Allowed::default(),
+        sandbox: None,
+        space: Workspace::open(&project, &root.join("data"), true),
+    };
+    let mut app = App::new(setup, Arc::new(Semaphore::new(1)), tx);
+    app.copies = true;
+    (app, rx, project)
+}
+
+/// Hands what the agents report to the interface until `done` holds.
+async fn until(app: &mut App, rx: &mut UnboundedReceiver<Msg>, done: impl Fn(&App) -> bool) {
+    let limit = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !done(app) {
+        let Ok(msg) = tokio::time::timeout_at(limit, rx.recv()).await else {
+            let screens: Vec<String> = (0..app.lanes.len())
+                .map(|i| {
+                    app.open = i;
+                    text(app, 100, 40)
+                })
+                .collect();
+            panic!("{}", screens.join("\n"));
+        };
+        app.handle(msg.unwrap());
+    }
+}
+
+/// Step 1 writes a file named after the task, step 2 is done.
+fn own_file(task: &str, step: usize) -> Value {
+    match step {
+        1 => text_call(
+            "write",
+            json!({ "path": format!("{task}.txt"), "content": task }),
+        ),
+        _ => text_call("done", json!({ "summary": format!("{task} fertig") })),
+    }
+}
+
+#[tokio::test]
+async fn new_while_working_creates_a_second_agent_and_opens_it() {
+    let (mut app, _rx, _) = agents("ui-new");
+    run(&mut app);
+    let first = app.lane().id;
+    command(&mut app, "/new");
+    assert_eq!((app.lanes.len(), app.open), (2, 1));
+    let second = app.lane().id;
+    assert_ne!(first, second);
+    let screen = text(&mut app, 100, 30);
+    assert!(
+        screen.contains(&format!("Aufgabe für Agent {second}")),
+        "{screen}"
+    );
+    assert!(screen.contains(&format!("Agent {second}")), "{screen}");
+
+    // Enter goes to the opened agent, which then has its own queue.
+    command(&mut app, "zweite");
+    let texts =
+        |lane: &Lane| -> Vec<String> { lane.tasks.iter().map(|t| t.text.clone()).collect() };
+    assert_eq!(texts(&app.lanes[1]), ["zweite"]);
+    key(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    assert_eq!(app.open, 0);
+    let screen = text(&mut app, 100, 30);
+    let target = format!("Kommt nach der laufenden Aufgabe von Agent {first} dran");
+    assert!(screen.contains(&target), "{screen}");
+    command(&mut app, "danach");
+    assert_eq!(texts(&app.lanes[0]), ["Baue etwas", "danach"]);
+    assert_eq!(app.lanes[1].tasks.len(), 1);
+    key(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(app.open, 1);
+    // There is no third.
+    key(&mut app, KeyCode::Char('3'), KeyModifiers::ALT);
+    assert_eq!(app.open, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_agents_work_at_once_and_both_land() {
+    let (url, load) = fake::agents(2, 2, own_file).await;
+    let (mut app, mut rx, project) = agents("ui-two");
+    let mut endpoint = Endpoint::new(url);
+    (endpoint.tools, endpoint.slots) = (ToolMode::Text, 2);
+    let model = Model::connect(endpoint, Arc::default()).await.unwrap();
+    app.link = Link::Ready(Arc::new(model));
+    // The first agent has nothing to do yet, so it takes the first task.
+    command(&mut app, "/new eins");
+    assert_eq!(app.lanes.len(), 1);
+    command(&mut app, "/new zwei");
+    assert_eq!(app.lanes.len(), 2);
+    assert_eq!(app.working(), 2);
+    assert!(text(&mut app, 120, 30).contains("2 arbeiten"));
+    let done = |app: &App| {
+        let done = |lane: &Lane| lane.tasks.iter().all(|t| t.state == State::Done);
+        app.working() == 0 && app.lanes.iter().all(done)
+    };
+    until(&mut app, &mut rx, done).await;
+    for task in ["eins", "zwei"] {
+        let file = project.join(format!("{task}.txt"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), format!("{task}\n"));
+    }
+    assert_eq!(load.lock().unwrap().most, 2);
+
+    // The first agent takes back its own task, though the second has
+    // landed since.
+    key(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    command(&mut app, "/undo");
+    until(&mut app, &mut rx, |app| !app.lane().is_busy()).await;
+    assert!(!project.join("eins.txt").exists());
+    assert!(project.join("zwei.txt").exists());
+}
+
+#[tokio::test]
+async fn ctrl_c_quits_only_on_the_second_press_while_others_work() {
+    let (mut app, _rx, _) = agents("ui-quit");
+    run(&mut app);
+    command(&mut app, "/new");
+    key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!app.quit);
+    let screen = text(&mut app, 100, 30);
+    assert!(
+        screen.contains("Noch ein Agent arbeitet. Strg+C noch einmal beendet Agento."),
+        "{screen}"
+    );
+    // Anything in between starts over.
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Backspace);
+    key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!app.quit);
+    key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(app.quit);
+}
+
+#[tokio::test]
+async fn close_waits_for_a_resting_agent_and_frees_its_folder() {
+    let (mut app, _rx, _) = agents("ui-close");
+    run(&mut app);
+    command(&mut app, "/new");
+    let copy = app.lane().work.clone();
+    assert!(copy.exists());
+    command(&mut app, "/model anderes");
+    assert!(text(&mut app, 100, 30).contains("wenn kein Agent mehr arbeitet"));
+
+    key(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    command(&mut app, "/close");
+    assert_eq!(app.lanes.len(), 2);
+    assert!(text(&mut app, 100, 30).contains("wenn die laufende Aufgabe beendet ist"));
+
+    key(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+    command(&mut app, "/close");
+    assert_eq!((app.lanes.len(), app.open), (1, 0));
+    assert!(text(&mut app, 100, 30).contains("ist geschlossen"));
+    let limit = Instant::now() + Duration::from_secs(10);
+    while copy.exists() && Instant::now() < limit {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!copy.exists());
+    // The last agent stays.
+    app.lane_mut().running = None;
+    command(&mut app, "/close");
+    assert!(text(&mut app, 100, 30).contains("der einzige Agent"));
+}
+
+#[tokio::test]
+async fn without_a_container_there_is_no_second_agent() {
+    let (mut app, _rx, _) = agents("ui-alone");
+    app.copies = false;
+    run(&mut app);
+    command(&mut app, "/new");
+    assert_eq!(app.lanes.len(), 1);
+    let screen = text(&mut app, 100, 30);
+    assert!(screen.contains("arbeitet nur ein Agent."), "{screen}");
+    assert!(
+        screen.contains("Kommt nach der laufenden Aufgabe dran"),
+        "{screen}"
+    );
 }
