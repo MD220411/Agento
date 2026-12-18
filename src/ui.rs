@@ -381,6 +381,7 @@ pub async fn run(mut setup: Setup) -> Result<()> {
     let close = async {
         if let Some(sandbox) = sandbox {
             sandbox.close().await;
+            sandbox.stop_machine().await;
         }
     };
     tokio::join!(app.host.stop(), close);
@@ -584,6 +585,10 @@ impl App {
         let preparing = tokio::spawn(async move {
             if let Some(old) = old {
                 old.close().await;
+                // No sandbox is left to stop the machine at the end.
+                if new.is_none() {
+                    old.stop_machine().await;
+                }
             }
             if let Some(new) = new {
                 let report = |_: &str| {
@@ -612,9 +617,6 @@ impl App {
             return false;
         }
         let old = self.tools.sandbox();
-        if let (Some(new), Some(old)) = (&new, &old) {
-            new.replace(old);
-        }
         self.isolation = isolation;
         self.tools.set_sandbox(new);
         self.prepare(old);
