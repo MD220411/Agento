@@ -597,6 +597,7 @@ async fn batch(
     let mut first = Some(first);
     let seats = Arc::new(Semaphore::new(workers));
     let mut jobs = JoinSet::new();
+    let mut started_jobs = HashMap::new();
     let mut reports: Vec<Option<Report>> = tasks.iter().map(|_| None).collect();
     for (i, task) in tasks.iter().enumerate() {
         let seat = tokio::select! {
@@ -610,10 +611,9 @@ async fn batch(
         };
         let (sandbox, space) = match place {
             Ok(place) => place,
+            // Without a folder it has no number; the summary names the task.
             Err(e) => {
-                let tag = format!("[{}] ", i + 1);
-                eprintln!("{}", each_line(&tag, &format!("Fehler: {e}")));
-                reports[i] = Some(Report::failed(Some(i + 1), e));
+                reports[i] = Some(Report::failed(None, e));
                 continue;
             }
         };
@@ -623,15 +623,22 @@ async fn batch(
             .and_then(|space| space.dir().file_name()?.to_str()?.parse().ok());
         let number = folder.unwrap_or(i + 1);
         let (task, root, shared) = (task.clone(), root.clone(), shared.clone());
-        jobs.spawn(async move {
+        let job = jobs.spawn(async move {
             let report = job(number, &task, root, sandbox, space, &shared).await;
             drop(seat);
             (i, report)
         });
+        started_jobs.insert(job.id(), (i, number));
     }
     while let Some(joined) = jobs.join_next().await {
-        if let Ok((i, report)) = joined {
-            reports[i] = Some(report);
+        match joined {
+            Ok((i, report)) => reports[i] = Some(report),
+            // A job that panicked had begun; it keeps its number.
+            Err(e) => {
+                if let Some(&(i, number)) = started_jobs.get(&e.id()) {
+                    reports[i] = Some(Report::failed(Some(number), e.to_string()));
+                }
+            }
         }
     }
     let reports: Vec<Report> = reports

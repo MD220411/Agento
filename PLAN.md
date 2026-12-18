@@ -317,7 +317,7 @@ Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige A
 
 **Abnahme**
 
-- Auslastung ist die belegte Slotzeit geteilt durch Slots mal die Zeit, in der mindestens so viele Agenten liefen oder bereit waren wie Slots. Der Wert über den ganzen Lauf steht daneben, dazu Tokens je Sekunde.
+- Auslastung bei voller Last ist die in diesen Zeiten belegte Slotzeit geteilt durch Slots mal die Zeit, in der mindestens so viele Agenten liefen oder bereit waren wie Slots. Nur die Slotzeit dieser Zeiten zählt, sonst läge der Wert über 100 %, wenn Slots weiterarbeiten, während weniger Agenten bereit sind. Bereit ist ein Agent in seiner Agenten-Schleife, außer während ein Befehl auf seinen Platz wartet; Warten auf einen Slot oder den Server zählt mit. Der Wert über den ganzen Lauf steht daneben, dazu Tokens je Sekunde.
 - „Konfliktfrei“ heißt in 0.6: ohne Konflikt im Text. Ob Aufgaben zusammen bauen, prüft erst die Merge-Queue in Phase 3. Das Abnahmeskript lässt nach dem Landen trotzdem einmal Build und Tests im Projekt laufen.
 - Gemessen wird auf dem Testrechner mit Qwen 4 und einem Startbefehl mit `-np 2` oder mehr.
 
