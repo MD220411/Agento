@@ -161,15 +161,10 @@ pub struct Seat {
 }
 
 /// The agents to start now, by their position. Free places go to the opened
-/// agent first, because the human waits for it, then by number. Nothing
-/// starts while the model server is not `ready`.
-pub fn choose(seats: &[Seat], open: usize, ready: bool, workers: usize) -> Vec<usize> {
+/// agent first, because the human waits for it, then by number.
+pub fn choose(seats: &[Seat], open: usize, workers: usize) -> Vec<usize> {
     let running = seats.iter().filter(|seat| seat.running).count();
-    let free = if ready {
-        workers.saturating_sub(running)
-    } else {
-        0
-    };
+    let free = workers.saturating_sub(running);
     let can_start = |seat: &Seat| seat.waiting && !seat.paused && !seat.running && !seat.landing;
     let mut chosen: Vec<usize> = (0..seats.len()).filter(|&i| can_start(&seats[i])).collect();
     chosen.sort_by_key(|&i| (i != open, seats[i].number));
@@ -402,9 +397,8 @@ mod tests {
     #[test]
     fn the_opened_agent_starts_first_and_then_the_others_by_number() {
         let seats = [waiting(3), waiting(1), waiting(2)];
-        assert_eq!(choose(&seats, 0, true, 8), [0, 1, 2]);
-        assert_eq!(choose(&seats, 2, true, 2), [2, 1]);
-        assert_eq!(choose(&seats, 2, false, 2), Vec::<usize>::new());
+        assert_eq!(choose(&seats, 0, 8), [0, 1, 2]);
+        assert_eq!(choose(&seats, 2, 2), [2, 1]);
     }
 
     #[test]
@@ -426,10 +420,10 @@ mod tests {
             ..Seat::default()
         };
         let seats = [paused, landing, running, idle, waiting(5)];
-        assert_eq!(choose(&seats, 0, true, 8), [4]);
+        assert_eq!(choose(&seats, 0, 8), [4]);
         // The running one takes one of two places.
-        assert_eq!(choose(&seats, 0, true, 2), [4]);
-        assert_eq!(choose(&seats, 0, true, 1), Vec::<usize>::new());
+        assert_eq!(choose(&seats, 0, 2), [4]);
+        assert_eq!(choose(&seats, 0, 1), Vec::<usize>::new());
     }
 
     #[tokio::test]

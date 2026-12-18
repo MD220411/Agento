@@ -1047,7 +1047,7 @@ impl App {
         };
         let model = model.clone();
         let seats: Vec<Seat> = self.lanes.iter().map(Lane::seat).collect();
-        for place in scheduler::choose(&seats, self.open, true, self.workers()) {
+        for place in scheduler::choose(&seats, self.open, self.workers()) {
             if self.lanes[place].stale {
                 self.renew_sandbox(place);
             }

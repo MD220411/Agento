@@ -1172,10 +1172,16 @@ const NESTED: &str =
     "Im Projekt liegt inzwischen ein weiteres Git-Repository. Nach einem Neustart \
     arbeitet Agento hier ohne Arbeitskopie.";
 
-/// All that is copied, and repositories inside.
+/// All that is copied, and repositories inside. The rules are those Git
+/// follows in our repository: not those of folders above the project, and
+/// not `.ignore` files.
 fn walk(root: &Path) -> WalkBuilder {
     let mut walk = WalkBuilder::new(root);
-    walk.hidden(false).require_git(false).filter_entry(|entry| {
+    walk.hidden(false)
+        .require_git(false)
+        .parents(false)
+        .ignore(false);
+    walk.filter_entry(|entry| {
         let name = entry.file_name().to_string_lossy();
         // The project's own repository is fine.
         !(JUNK.contains(&&*name) || entry.depth() == 1 && name == ".git")
