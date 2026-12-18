@@ -391,7 +391,8 @@ Tests mit 0.6 auf einem Linux-Rechner ohne Container (2026-12-18) haben gezeigt,
 - *Merge-Queue:* einzeln auf den neuen Stand bringen, die Checks aus `[checks]` in der Kopie ausführen, übernehmen. Rote Checks lassen die Aufgabe offen und zählen als Versuch. Ein Konflikt erzeugt eine Aufgabe zur Auflösung, statt auf den Menschen zu warten; nach dem Versuchslimit wird er gemeldet.
 - *Geschützte Pfade* (umgesetzt): `[protect] paths` in der `agento.toml`. `write` und `edit` lehnen sie ab, und die Übernahme prüft sie noch einmal, weil ein Befehl sie umgehen kann.
 - *`AGENTO.md`* (umgesetzt) kommt in den Kontext jedes Workers (Abschnitt 4.9).
-- *Gemessene Abschlusszeile:* Dateien und Zeilen netto, Ergebnis der Checks.
+- *Gemessene Abschlusszeile* (umgesetzt für `agento task`; in der Oberfläche offen): Dateien und Zeilen netto.
+- *Checks vor dem Abschluss* (umgesetzt): Meldet ein Worker eine Aufgabe mit Änderungen fertig, laufen die Befehle aus `[checks]` in seiner Kopie, `build` zuerst. Ein roter Check ist die Antwort auf sein `done`; nach drei Anläufen scheitert die Aufgabe. Befehle mit Platzhalter wie `{package}` warten auf Aufgaben mit `files`. Die Merge-Queue wiederholt die Checks später auf dem neuen Stand.
 - *`agento doctor`* zeigt die Umgebung mit Begründung, *`agento clean`* löscht Statusordner, deren Projekt es nicht mehr gibt.
 
 **0.8: Planer und Prüfung.**

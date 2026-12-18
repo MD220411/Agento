@@ -33,6 +33,8 @@ const NUDGE: &str =
 const WARNING: usize = 5;
 /// Steps in a row with the same calls and the same results that end a task.
 const REPEATS: usize = 3;
+/// Times a task may call itself done while a check of the project fails.
+const CHECKED: usize = 3;
 
 /// The first pause before a step starts over; later ones are longer by
 /// these factors. Tests have no time to wait.
@@ -182,6 +184,9 @@ impl Session {
         let budget = self.model.context() * 3;
         let mut idle = 0;
         let (mut latest, mut repeats) = (String::new(), 0);
+        // Whether the task may have changed something, and how often it was
+        // called done while a check failed.
+        let (mut changed, mut red) = (false, 0);
 
         for step in 1..=self.limits.steps {
             self.stats.steps = step;
@@ -209,24 +214,49 @@ impl Session {
             self.messages.push(reply.message);
 
             let (started, queued) = (Instant::now(), self.stats.queue);
-            let results = self.execute(&reply.calls, emit).await;
+            let mut results = self.execute(&reply.calls, emit).await;
+            let reads = |c: &Call| matches!(&*c.name, "read" | "search" | "done");
+            changed |= !reply.calls.iter().all(reads);
+            // What the model says about the end of the task: its summary,
+            // and whether it gave up.
+            let done = reply.calls.iter().position(is_done);
+            let said = done.and_then(|i| reply.calls[i].args.as_ref().ok());
+            let said = said.map(|args| {
+                let summary = args["summary"].as_str().unwrap_or("").trim().to_string();
+                let result = args["result"].as_str().unwrap_or("").trim();
+                (summary, result.eq_ignore_ascii_case("failed"))
+            });
+            // Done is not what the model says: the checks of the project
+            // decide, and their report is the answer to its call.
+            let mut failing = None;
+            if let (Some(i), Some((_, false)), true) = (done, &said, changed) {
+                if let Some((name, report)) = self.check(emit).await {
+                    results[i] = report;
+                    failing = Some(name);
+                }
+            }
             // Waiting for a place is no time spent in tools.
             let waited = self.stats.queue - queued;
             self.stats.tools += started.elapsed().saturating_sub(waited);
             self.add_results(&reply.calls, &results);
             self.save();
 
-            let done = reply.calls.iter().find(|c| is_done(c));
-            if let Some(Ok(args)) = done.map(|c| &c.args) {
-                let summary = args["summary"].as_str().unwrap_or("").trim();
-                let result = args["result"].as_str().unwrap_or("").trim();
-                return if !result.eq_ignore_ascii_case("failed") {
-                    Ok(summary.to_string())
-                } else if summary.is_empty() {
-                    Err("Das Modell hat die Aufgabe nicht gelöst".into())
-                } else {
-                    Err(summary.into())
-                };
+            match (said, failing) {
+                (Some((summary, false)), None) => return Ok(summary),
+                (Some((summary, true)), _) if summary.is_empty() => {
+                    return Err("Das Modell hat die Aufgabe nicht gelöst".into());
+                }
+                (Some((summary, true)), _) => return Err(summary.into()),
+                (_, Some(name)) => {
+                    red += 1;
+                    if red == CHECKED {
+                        let text = format!(
+                            "Der Check `{name}` des Projekts ist rot, auch nach {CHECKED} Anläufen"
+                        );
+                        return Err(text.into());
+                    }
+                }
+                (None, None) => {}
             }
             // A model that gets the same answers to the same calls again and
             // again would only use up its steps.
@@ -312,6 +342,37 @@ impl Session {
             self.messages
                 .push(json!({ "role": "user", "content": task }));
         }
+    }
+
+    /// Runs the checks of the project where the agent works. Returns the
+    /// name of the first that fails and what to tell the model about it.
+    async fn check(&mut self, emit: Emit<'_>) -> Option<(String, String)> {
+        for (name, command) in self.limits.checks.clone() {
+            let id = self.calls;
+            self.calls += 1;
+            let args: Args = Ok(json!({ "command": command, "timeout": 600 }));
+            emit(Event::Call {
+                id,
+                name: "shell".into(),
+                args: args.clone(),
+            });
+            let started = Instant::now();
+            let output = self.tools.run("shell", &args).await;
+            emit(Event::Result {
+                id,
+                output: output.clone(),
+                elapsed: started.elapsed(),
+            });
+            if !output.starts_with("exit code 0\n") {
+                let report = format!(
+                    "not done: the project's check `{name}` failed. Fix what it reports and \
+                    call `done` again. If you cannot, call `done` with result `failed`.\n\
+                    $ {command}\n{output}"
+                );
+                return Some((name, report));
+            }
+        }
+        None
     }
 
     /// Tells the model something in the middle of a task. Some chat
@@ -659,6 +720,65 @@ pub(crate) mod tests {
         let request = seen.last().unwrap();
         assert!(request.contains("from its AGENTO.md"), "{request}");
         assert!(request.contains("Die Schnittstellen sind eingefroren."));
+    }
+
+    /// A check that is green once the folder `sub` exists, in every shell.
+    fn checked() -> Limits {
+        Limits {
+            checks: vec![("test".into(), "cd sub".into())],
+            ..Limits::default()
+        }
+    }
+
+    fn write(path: &str) -> Value {
+        text_call("write", json!({ "path": path, "content": "x" }))
+    }
+
+    fn done() -> Value {
+        text_call("done", json!({ "result": "done", "summary": "fertig" }))
+    }
+
+    #[tokio::test]
+    async fn a_task_is_done_only_when_the_checks_are_green() {
+        let root = crate::tools::temp_project("checked");
+        let replies = vec![write("a.txt"), done(), write("sub/b.txt"), done()];
+        let (url, seen) = mock(replies).await;
+        let mut session = session(&root, url, ToolMode::Text, checked()).await;
+        assert_eq!(session.run("Change it.", &|_| {}).await.unwrap(), "fertig");
+        assert_eq!(session.stats.steps, 4);
+        // The report of the check was the answer to the first `done`.
+        let seen = seen.lock().unwrap();
+        let told = |request: &&String| request.contains("check `test` failed");
+        assert_eq!(seen.iter().filter(told).count(), 2, "{}", seen.len());
+    }
+
+    #[tokio::test]
+    async fn checks_that_stay_red_fail_the_task() {
+        let root = crate::tools::temp_project("checked-red");
+        let mut replies = vec![write("a.txt")];
+        replies.extend((0..CHECKED).flat_map(|i| [write(&format!("{i}.txt")), done()]));
+        let (url, _) = mock(replies).await;
+        let mut session = session(&root, url, ToolMode::Text, checked()).await;
+        let error = session.run("Change it.", &|_| {}).await.unwrap_err();
+        assert!(error.to_string().contains("Check `test`"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_task_that_changed_nothing_or_gave_up_is_not_checked() {
+        let root = crate::tools::temp_project("checked-not");
+        let search = text_call("search", json!({ "pattern": "x" }));
+        let (url, _) = mock(vec![search, done()]).await;
+        let mut asked = session(&root, url, ToolMode::Text, checked()).await;
+        assert_eq!(asked.run("What is x?", &|_| {}).await.unwrap(), "fertig");
+
+        let failed = text_call(
+            "done",
+            json!({ "result": "failed", "summary": "geht nicht" }),
+        );
+        let (url, _) = mock(vec![write("a.txt"), failed]).await;
+        let mut gives_up = session(&root, url, ToolMode::Text, checked()).await;
+        let error = gives_up.run("Change it.", &|_| {}).await.unwrap_err();
+        assert_eq!(error.to_string(), "geht nicht");
     }
 
     #[tokio::test]

@@ -20,6 +20,25 @@ pub struct Config {
     pub exec: Exec,
     #[serde(default)]
     pub protect: Protect,
+    /// Commands that have to succeed before the changes of a task land, by
+    /// name, such as `test = "cargo test"`.
+    #[serde(default)]
+    pub checks: std::collections::BTreeMap<String, String>,
+}
+
+impl Config {
+    /// The checks to run after a task, `build` first. One with a place to
+    /// fill in, such as `{package}`, is for a part of the project and waits
+    /// for tasks that name their part.
+    pub fn checks(&self) -> Vec<(String, String)> {
+        let whole = |(_, command): &(&String, &String)| {
+            !command.trim().is_empty() && !command.contains('{')
+        };
+        let mut checks: Vec<_> = self.checks.iter().filter(whole).collect();
+        checks.sort_by_key(|(name, _)| (*name != "build", *name));
+        let owned = |(name, command): (&String, &String)| (name.clone(), command.clone());
+        checks.into_iter().map(owned).collect()
+    }
 }
 
 /// What no agent may change.
@@ -186,6 +205,10 @@ pub struct Limits {
     /// and of the user.
     #[serde(skip)]
     pub protected: Vec<String>,
+    /// Commands of the project that have to succeed before a task is done,
+    /// by name, from its `[checks]`.
+    #[serde(skip)]
+    pub checks: Vec<(String, String)>,
 }
 
 impl Default for Limits {
@@ -195,6 +218,7 @@ impl Default for Limits {
             shell_timeout: 120,
             output_chars: 8000,
             protected: Vec::new(),
+            checks: Vec::new(),
         }
     }
 }
@@ -397,6 +421,22 @@ mod tests {
         let config = load(&user_file(&dir)).unwrap();
         assert_eq!(config.endpoints[0].url, "http://127.0.0.1:9931/v1");
         assert_eq!(config.endpoints[0].start, start);
+    }
+
+    #[test]
+    fn the_checks_of_a_project_run_whole_and_build_first() {
+        let dir = crate::tools::temp_project("config-checks");
+        let path = dir.join("agento.toml");
+        let text = "[checks]\nlint = \"l\"\ntest = \"t\"\nbuild = \"b\"\n\
+            test_scoped = \"t -p {package}\"\nempty = \" \"\n";
+        std::fs::write(&path, text).unwrap();
+        let checks = load(&path).unwrap().checks();
+        let pair = |name: &str, command: &str| (name.to_string(), command.to_string());
+        assert_eq!(
+            checks,
+            [pair("build", "b"), pair("lint", "l"), pair("test", "t")]
+        );
+        assert!(Config::default().checks().is_empty());
     }
 
     #[test]
