@@ -215,6 +215,7 @@ async fn run_task(task: &str, options: Options) -> Result<()> {
     let result = work(task, setup).await;
     if let Some(sandbox) = sandbox {
         sandbox.close().await;
+        sandbox.stop_machine().await;
     }
     println!("{}", result?);
     Ok(())

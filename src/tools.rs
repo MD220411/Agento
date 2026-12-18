@@ -781,7 +781,7 @@ mod tests {
 
         std::fs::write(root.join("a.txt"), "ä\n").unwrap();
         let out = shell("cat a.txt; pwd; echo \"$HOME\"; echo b > b.txt; exit 3").await;
-        assert_eq!(out, "exit code 3\nä\n/work\n/var/tmp/home\n");
+        assert_eq!(out, "exit code 3\nä\n/work\n/var/tmp/agents/project\n");
         // The file belongs to the user and not to root.
         std::fs::write(root.join("b.txt"), "c\n").unwrap();
         assert_eq!(
