@@ -213,16 +213,17 @@ impl Tools {
 
     /// Never fails: errors come back as text so the model can correct itself.
     pub async fn run(&self, name: &str, args: &Result<Value, String>) -> String {
-        self.run_with(name, args, &|| {}).await
+        self.run_with(name, args, &|_| {}).await
     }
 
-    /// Like `run`; `waiting` is called when a command has to wait for a
-    /// place. Only then, once the container is ready, is it known.
+    /// Like `run`; `waiting` is told with true when a command has to wait
+    /// for a place, and with false once it has one. Only then, once the
+    /// container is ready, is it known.
     pub async fn run_with(
         &self,
         name: &str,
         args: &Result<Value, String>,
-        waiting: &(dyn Fn() + Sync),
+        waiting: &(dyn Fn(bool) + Sync),
     ) -> String {
         let result = match (name, args) {
             (_, Err(e)) => Err(e.clone()),
@@ -445,20 +446,21 @@ impl Tools {
 
     /// Waits for a place for a shell command, which is kept until dropped.
     /// A wait that is dropped leaves the queue.
-    async fn place(&self, waiting: &(dyn Fn() + Sync)) -> Option<SemaphorePermit<'_>> {
+    async fn place(&self, waiting: &(dyn Fn(bool) + Sync)) -> Option<SemaphorePermit<'_>> {
         let queue = self.queue.as_ref()?;
         if let Ok(place) = queue.try_acquire() {
             return Some(place);
         }
-        waiting();
+        waiting(true);
         let started = Instant::now();
         let _away = self.demand.as_deref().map(Demand::leave);
         let place = queue.acquire().await.ok();
         *self.waited.lock().unwrap() += started.elapsed();
+        waiting(false);
         place
     }
 
-    async fn shell(&self, args: &Value, waiting: &(dyn Fn() + Sync)) -> ToolResult {
+    async fn shell(&self, args: &Value, waiting: &(dyn Fn(bool) + Sync)) -> ToolResult {
         let command = text(args, "command")?;
         let secs = number(args, "timeout")
             .unwrap_or(self.shell_timeout)
@@ -976,7 +978,9 @@ mod tests {
         let later = async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let started = Instant::now();
-            let tell = || told.store(true, std::sync::atomic::Ordering::Relaxed);
+            let tell = |waits| {
+                told.fetch_or(waits, std::sync::atomic::Ordering::Relaxed);
+            };
             let out = second.run_with("shell", &long, &tell).await;
             (out, started.elapsed())
         };

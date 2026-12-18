@@ -20,7 +20,7 @@ use crate::scheduler::{self, Seat};
 use crate::server::{self, Failure, Found, Host};
 use crate::tools::Tools;
 use crate::worker::{self, Session};
-use crate::workspace::{Place, Workspace};
+use crate::workspace::{Outcome, Place, Workspace};
 use changes::Changes;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use input::Input;
@@ -31,7 +31,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 
@@ -135,6 +135,15 @@ enum Link {
     Lost(String),
 }
 
+/// How long quitting waits for agents that take changes over.
+const LANDINGS: Duration = Duration::from_secs(3);
+/// Reports of agents that are not opened, kept at most.
+const MAX_NOTICES: usize = 20;
+
+/// What an agent that is not opened has reported: its number, the text and
+/// its color. It stays until the agent is opened.
+type Notice = (usize, String, Ink);
+
 /// The state of the interface.
 pub struct App {
     root: PathBuf,
@@ -168,6 +177,14 @@ pub struct App {
     copies: bool,
     /// Ctrl+C has just said that other agents still work.
     warned: bool,
+    /// The oldest first.
+    notices: Vec<Notice>,
+    /// The agent that the view of the tasks has chosen, by its place.
+    chosen: usize,
+    /// Agento waits for agents that take changes over before it ends.
+    leaving: bool,
+    /// The copies of resting folders have been cleaned up.
+    tidied: bool,
     input: Input,
     selected: usize,
     view: View,
@@ -201,20 +218,7 @@ pub async fn run(mut setup: Setup) -> Result<()> {
     read_input(tx);
     app.connect();
     app.lane_mut().prepare(None);
-    let pending = pending.map(|p| (p.place, p.files));
-    // Agento ended while it wrote the changes of a task into the project,
-    // and they have all arrived.
-    let landed = matches!(&pending, Some((Place::Project, files)) if !files.is_empty());
-    app.restore(false, landed);
-    match pending {
-        Some((Place::Conflict(files), _)) => app.lane_mut().conflict(&files),
-        Some((_, files)) if landed => {
-            let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
-            app.note(&format!("Übernommen: {}", names.join(", ")), Ink::Green);
-        }
-        _ if app.lane().open => app.note(OPEN, Ink::Copper),
-        _ => {}
-    }
+    app.restore_all(pending).await;
     app.lane().warm_up();
     app.lane().load_changes();
 
@@ -243,7 +247,10 @@ pub async fn run(mut setup: Setup) -> Result<()> {
                         break;
                     }
                 }
-                _ = tick.tick(), if app.is_busy() => break,
+                _ = tick.tick(), if app.is_busy() => {
+                    app.save_soon(Instant::now());
+                    break;
+                }
                 _ = idle.tick(), if app.mascot.drawn && !app.is_busy() => break,
                 () = &mut closing => {
                     (app.quit, closed) = (true, true);
@@ -252,16 +259,26 @@ pub async fn run(mut setup: Setup) -> Result<()> {
             }
         }
     }
-    drop(screen);
-    if let Some(connecting) = app.connecting.take() {
-        connecting.abort();
-    }
-    let text_mode = app.text_mode();
     for lane in &mut app.lanes {
         if let Some(preparing) = lane.preparing.take() {
             preparing.abort();
         }
         lane.cancel();
+    }
+    // A landing cut short would be finished on the next start, but only if
+    // all its files had arrived.
+    let draw = |app: &mut App| {
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (rows, cursor) = view::frame(app, width.into(), height.into());
+        let _ = screen.draw(rows, width.into(), cursor);
+    };
+    app.wait_for_landings(&mut rx, LANDINGS, draw).await;
+    drop(screen);
+    if let Some(connecting) = app.connecting.take() {
+        connecting.abort();
+    }
+    let text_mode = app.text_mode();
+    for lane in &app.lanes {
         lane.save(text_mode);
     }
     // Nobody could read it any more.
@@ -342,6 +359,10 @@ impl App {
             data,
             copies: false,
             warned: false,
+            notices: Vec::new(),
+            chosen: 0,
+            leaving: false,
+            tidied: false,
             isolation: setup.isolation,
             root: setup.root,
             project: clean(&project),
@@ -423,6 +444,16 @@ impl App {
         let data = self.data.clone().ok_or(self.alone())?;
         let mut space = Workspace::open(&self.root, &data, true)?;
         space.forget()?;
+        let lane = self.lane_in(space)?;
+        lane.warm_up();
+        let place = self.insert(lane);
+        self.open_lane(place);
+        Ok(())
+    }
+
+    /// An agent in a folder, with a container of its own if the agents
+    /// have containers. Its container starts with its first task.
+    fn lane_in(&self, space: Workspace) -> std::result::Result<Lane, String> {
         let sandbox = match self.lane().tools.sandbox() {
             Some(_) => Sandbox::find(&self.root, &space.copy(), &self.isolation)
                 .map_err(|e| e.to_string())?,
@@ -434,12 +465,66 @@ impl App {
         }
         let tools = Tools::new(self.root.clone(), &self.limits, sandbox.map(Arc::new));
         let tools = tools.queue(self.queue.clone());
-        let lane = Lane::new(self.root.clone(), tools, Ok(space), self.tx.clone());
-        lane.warm_up();
+        Ok(Lane::new(
+            self.root.clone(),
+            tools,
+            Ok(space),
+            self.tx.clone(),
+        ))
+    }
+
+    /// Puts an agent in its place by number and returns that place. The
+    /// opened agent stays open.
+    fn insert(&mut self, lane: Lane) -> usize {
         let place = self.lanes.partition_point(|other| other.id < lane.id);
         self.lanes.insert(place, lane);
-        self.open_lane(place);
-        Ok(())
+        if self.open >= place {
+            self.open += 1;
+        }
+        place
+    }
+
+    /// Brings back what an earlier Agento left: in the folder of the opened
+    /// agent, with `left` as its pending changes, and in all other folders
+    /// with unfinished work that nobody holds. They come back paused, and
+    /// their containers start when they continue.
+    async fn restore_all(&mut self, left: Option<Outcome>) {
+        self.resume(self.open, left);
+        let Some(data) = self.data.clone().filter(|_| self.can_add()) else {
+            return;
+        };
+        let root = self.root.clone();
+        let found = tokio::task::spawn_blocking(move || Workspace::unfinished(&root, &data));
+        for mut space in found.await.unwrap_or_default() {
+            let left = space.pending().await.ok();
+            match self.lane_in(space) {
+                Ok(lane) => {
+                    let place = self.insert(lane);
+                    self.resume(place, left);
+                }
+                Err(e) => self.note(&e, Ink::Red),
+            }
+        }
+    }
+
+    /// Brings back the saved conversation of an agent and says what became
+    /// of the changes it `left`.
+    fn resume(&mut self, place: usize, left: Option<Outcome>) {
+        let text_mode = self.text_mode();
+        let lane = &mut self.lanes[place];
+        // Agento ended while it wrote the changes of a task into the
+        // project, and they have all arrived.
+        let landed = matches!(&left, Some(o) if o.place == Place::Project && !o.files.is_empty());
+        lane.restore(false, landed, text_mode);
+        match left.map(|o| (o.place, o.files)) {
+            Some((Place::Conflict(files), _)) => lane.conflict(&files),
+            Some((_, files)) if landed => {
+                let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+                lane.note(&format!("Übernommen: {}", names.join(", ")), Ink::Green);
+            }
+            _ if lane.open => lane.note(OPEN, Ink::Copper),
+            _ => {}
+        }
     }
 
     /// Opens the agent at a place in the list, if there is one there.
@@ -448,6 +533,8 @@ impl App {
             return;
         }
         self.open = place;
+        let id = self.lane().id;
+        self.notices.retain(|notice| notice.0 != id);
         let history = Pane {
             follow: true,
             ..Pane::default()
@@ -505,9 +592,40 @@ impl App {
         let text_mode = self.text_mode();
         let lane = self.lanes.remove(self.open);
         let id = lane.id;
+        self.notices.retain(|notice| notice.0 != id);
         lane.close(text_mode);
         self.open_lane(self.open.min(self.lanes.len() - 1));
         self.note(&format!("Agent {id} ist geschlossen."), Ink::Green);
+    }
+
+    /// Gives the agents up to `limit` to end what they do after they have
+    /// been cancelled, so that no landing is cut short, and shows that with
+    /// `draw`. Returns whether all have ended.
+    async fn wait_for_landings(
+        &mut self,
+        rx: &mut UnboundedReceiver<Msg>,
+        limit: Duration,
+        mut draw: impl FnMut(&mut App),
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while self.lanes.iter().any(Lane::is_busy) {
+            self.leaving = true;
+            draw(self);
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                // A task stopped by quitting stays unfinished, so that the
+                // next start brings it back as it does in any case.
+                Ok(Some(Msg::Finished(id, _, None, _))) => {
+                    if let Some(lane) = self.find(id) {
+                        lane.running = None;
+                    }
+                }
+                Ok(Some(msg)) => {
+                    self.handle(msg);
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Quits, but while other agents work only when asked twice.
@@ -578,6 +696,15 @@ impl App {
         self.lane().save(self.text_mode());
     }
 
+    /// Saves what the agents have done since they were last saved, each at
+    /// most every `lane::SAVE`.
+    fn save_soon(&self, now: Instant) {
+        let text_mode = self.text_mode();
+        for lane in &self.lanes {
+            lane.save_soon(text_mode, now);
+        }
+    }
+
     fn restore(&mut self, wanted: bool, landed: bool) {
         let text_mode = self.text_mode();
         self.lane_mut().restore(wanted, landed, text_mode);
@@ -590,6 +717,9 @@ impl App {
     fn connected(&mut self, model: Arc<Model>) {
         self.endpoint.url = model.url().into();
         self.link = Link::Ready(model);
+        if !std::mem::replace(&mut self.tidied, true) {
+            self.remove_spare_copies();
+        }
         let port = config::local_port(&self.endpoint.url);
         if self.untested {
             self.keep_start();
@@ -613,6 +743,16 @@ impl App {
         if failure.absent && self.endpoint.start.is_empty() && self.found.is_none() {
             self.search();
         }
+    }
+
+    /// Deletes the copies of resting folders beyond `workers`, so that they
+    /// do not fill the disk. Only now is the number of slots known.
+    fn remove_spare_copies(&self) {
+        let Some(data) = self.data.clone() else {
+            return;
+        };
+        let (root, keep) = (self.root.clone(), self.workers());
+        tokio::task::spawn_blocking(move || Workspace::remove_spare_copies(&root, &data, keep));
     }
 
     /// Looks for models on this computer.
@@ -719,6 +859,7 @@ impl App {
             }
             Msg::Agent(id, event) => {
                 self.progress(id, event);
+                self.save_soon(Instant::now());
                 return false;
             }
             Msg::Finished(id, session, result, settled) => {
@@ -769,6 +910,10 @@ impl App {
             KeyCode::Enter if !key.modifiers.is_empty() => {
                 self.input.insert("\n");
             }
+            KeyCode::Enter if self.choosing() => {
+                self.open_lane(self.chosen());
+                self.view = View::History;
+            }
             KeyCode::Enter => self.enter(&menu),
             KeyCode::Esc if running && menu.is_empty() => self.cancel(),
             KeyCode::Esc => self.input.set(""),
@@ -787,6 +932,10 @@ impl App {
             }
             KeyCode::Up if ctrl => self.input.recall(true),
             KeyCode::Down if ctrl => self.input.recall(false),
+            KeyCode::Up if self.choosing() => self.chosen = self.chosen().saturating_sub(1),
+            KeyCode::Down if self.choosing() => {
+                self.chosen = (self.chosen() + 1).min(self.lanes.len() - 1);
+            }
             KeyCode::Up => {
                 if !self.input.vertical(false) {
                     self.scroll(-1);
@@ -830,9 +979,21 @@ impl App {
 
     fn switch(&mut self, steps: usize) {
         self.view = View::ALL[(self.view as usize + steps) % View::ALL.len()];
-        if self.view == View::Changes {
-            self.lane().load_changes();
+        match self.view {
+            View::Changes => self.lane().load_changes(),
+            View::Tasks => self.chosen = self.open,
+            _ => {}
         }
+    }
+
+    /// Whether ↑↓ and Enter choose an agent in the view of the tasks.
+    fn choosing(&self) -> bool {
+        self.view == View::Tasks && self.lanes.len() > 1 && self.input.is_empty()
+    }
+
+    /// The place of the agent that the view of the tasks has chosen.
+    fn chosen(&self) -> usize {
+        self.chosen.min(self.lanes.len() - 1)
     }
 
     fn enter(&mut self, menu: &[(String, String)]) {
@@ -864,6 +1025,10 @@ impl App {
     /// first, then those of the others by number.
     fn start(&mut self) {
         let (text_mode, copy) = (self.text_mode(), self.copies);
+        // While Agento ends, nothing new begins.
+        if self.quit {
+            return;
+        }
         let Link::Ready(model) = &self.link else {
             return;
         };
@@ -883,9 +1048,8 @@ impl App {
     }
 
     fn progress(&mut self, id: usize, event: worker::Event) {
-        let text_mode = self.text_mode();
         let Some(lane) = self.find(id) else { return };
-        if lane.progress(event, text_mode) && self.host.is_running() {
+        if lane.progress(event) && self.host.is_running() {
             self.connect();
         }
     }
@@ -899,12 +1063,19 @@ impl App {
     ) {
         let text_mode = self.text_mode();
         let Some(lane) = self.find(id) else { return };
+        let task = lane
+            .running
+            .as_ref()
+            .map(|run| lane.tasks[run.task].text.clone());
         let Some(state) = lane.finish(session, result, settled, text_mode) else {
             return;
         };
         // Changes that stay open after a task that is done are a conflict,
         // nothing to wink at.
-        let open = lane.open;
+        let (open, conflict) = (lane.open, lane.conflict);
+        if id != self.lane().id {
+            self.notice(id, state, (open, conflict), &task.unwrap_or_default());
+        }
         match state {
             State::Done if !open => self.mascot.feel(mascot::Mood::Wink),
             State::Failed => self.mascot.feel(mascot::Mood::Startled),
@@ -915,6 +1086,23 @@ impl App {
             self.connect();
         }
         self.start();
+    }
+
+    /// Tells about the end of a task of an agent that is not opened, unless
+    /// it was cancelled. `left` says whether its changes stayed in its copy
+    /// and whether they contradict the project.
+    fn notice(&mut self, id: usize, state: State, left: (bool, bool), task: &str) {
+        let (what, ink) = match (state, left) {
+            (_, (_, true)) => ("hat einen Konflikt", Ink::Copper),
+            (State::Done, (false, _)) => ("ist fertig", Ink::Green),
+            (State::Done | State::Failed, _) => ("meldet einen Fehler", Ink::Red),
+            (State::Cancelled | State::Waiting | State::Running, _) => return,
+        };
+        let task = task.lines().next().unwrap_or("");
+        self.notices
+            .push((id, format!("Agent {id} {what}: {task}"), ink));
+        let extra = self.notices.len().saturating_sub(MAX_NOTICES);
+        self.notices.drain(..extra);
     }
 
     fn settled(&mut self, id: usize, undo: bool, settled: Settled) {

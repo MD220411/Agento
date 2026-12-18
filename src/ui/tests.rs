@@ -56,6 +56,7 @@ fn run(app: &mut App) {
         cancel: Arc::default(),
         revived: false,
         shown: lane.items.len(),
+        before: None,
     });
 }
 
@@ -160,6 +161,9 @@ async fn shows_what_an_agent_waits_for() {
     agent(&mut app, worker::Event::Step(2));
     agent(&mut app, worker::Event::Waiting(Wait::Model));
     assert!(text(&mut app, 80, 24).contains("wartet aufs Modell"));
+    // Once it has a slot, it reads as before.
+    agent(&mut app, worker::Event::Waited);
+    assert!(text(&mut app, 80, 24).contains("liest den Kontext"));
     agent(&mut app, worker::Event::Thought("Hm".into()));
     agent(&mut app, worker::Event::Text("Ich beg".into()));
     agent(&mut app, worker::Event::Waiting(Wait::Server));
@@ -182,15 +186,27 @@ async fn shows_what_an_agent_waits_for() {
     );
     agent(&mut app, worker::Event::Waiting(Wait::Command));
     assert!(text(&mut app, 80, 24).contains("Befehl wartet"));
-    agent(
-        &mut app,
-        worker::Event::Result {
-            id: 1,
-            output: "exit code 0\n".into(),
-            elapsed: Duration::ZERO,
-        },
-    );
+    // The command runs once it has its place, before its result is there.
+    agent(&mut app, worker::Event::Waited);
     assert!(text(&mut app, 80, 24).contains("führt aus"));
+}
+
+#[test]
+fn waiting_for_a_landing_names_the_agent_that_lands() {
+    let mut app = app("landing");
+    run(&mut app);
+    app.lane_mut().running.as_mut().unwrap().phase = Phase::Copying;
+    agent(&mut app, worker::Event::Waiting(Wait::Landing(Some(2))));
+    let screen = text(&mut app, 100, 24);
+    assert!(
+        screen.contains("wartet auf die Übernahme von Agent 2"),
+        "{screen}"
+    );
+    agent(&mut app, worker::Event::Waiting(Wait::Landing(None)));
+    let screen = text(&mut app, 100, 24);
+    assert!(screen.contains("wartet auf die Übernahme  "), "{screen}");
+    agent(&mut app, worker::Event::Waited);
+    assert!(text(&mut app, 100, 24).contains("kopiert das Projekt"));
 }
 
 #[tokio::test]
@@ -444,23 +460,31 @@ fn agents(name: &str) -> (App, UnboundedReceiver<Msg>, PathBuf) {
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("a.txt"), "a\n").unwrap();
+    let (app, rx) = agents_at(&project, true);
+    (app, rx, project)
+}
+
+/// The same for a project that exists, in a data folder next to it. With
+/// `fresh`, the first agent does not get a folder with unfinished work.
+fn agents_at(project: &Path, fresh: bool) -> (App, UnboundedReceiver<Msg>) {
+    let data = project.parent().unwrap().join("data");
     let (tx, rx) = unbounded_channel();
     let mut endpoint = Endpoint::new("http://localhost:1/v1".into());
     endpoint.tools = ToolMode::Text;
     let setup = Setup {
         config: project.join("agento.toml"),
         user: None,
-        root: project.clone(),
+        root: project.to_path_buf(),
         endpoint,
         limits: Limits::default(),
         isolation: Isolation::default(),
         exec: config::Allowed::default(),
         sandbox: None,
-        space: Workspace::open(&project, &root.join("data"), true),
+        space: Workspace::open(project, &data, fresh),
     };
     let mut app = App::new(setup, Arc::new(Semaphore::new(1)), tx);
     app.copies = true;
-    (app, rx, project)
+    (app, rx)
 }
 
 /// Hands what the agents report to the interface until `done` holds.
@@ -625,5 +649,155 @@ async fn without_a_container_there_is_no_second_agent() {
     assert!(
         screen.contains("Kommt nach der laufenden Aufgabe dran"),
         "{screen}"
+    );
+}
+
+#[tokio::test]
+async fn the_task_view_shows_every_agent_and_opens_the_chosen_one() {
+    let (mut app, _rx, _) = agents("ui-tasks");
+    run(&mut app);
+    let first = app.lane().id;
+    command(&mut app, "/new");
+    let second = app.lane().id;
+    command(&mut app, "zweite");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    assert!(app.view == View::Tasks);
+    let screen = text(&mut app, 100, 30);
+    for part in [
+        format!(" Agent {first}  arbeitet · liest den Kontext"),
+        "   ● läuft        1  Baue etwas".into(),
+        format!(" Agent {second}  wartet  geöffnet"),
+        "   ○ wartet       1  zweite".into(),
+        "↑↓ wählen".into(),
+    ] {
+        assert!(screen.contains(&part), "{part} fehlt in\n{screen}");
+    }
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.open, 0);
+    assert!(app.view == View::History);
+    assert_eq!(app.lanes[1].tasks.len(), 1);
+    assert!(app.input.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_other_agents_report_shows_until_they_are_opened() {
+    let (url, _) = fake::agents(2, 1, own_file).await;
+    let (mut app, mut rx, _) = agents("ui-notices");
+    let mut endpoint = Endpoint::new(url);
+    (endpoint.tools, endpoint.slots) = (ToolMode::Text, 2);
+    let model = Model::connect(endpoint, Arc::default()).await.unwrap();
+    app.link = Link::Ready(Arc::new(model));
+    command(&mut app, "/new eins");
+    let first = app.lane().id;
+    command(&mut app, "/new zwei");
+    let second = app.lane().id;
+    let done = |app: &App| app.working() == 0 && app.lanes.iter().all(|l| !l.tasks.is_empty());
+    until(&mut app, &mut rx, done).await;
+    let screen = text(&mut app, 100, 30);
+    let notice = format!("● Agent {first} ist fertig: eins");
+    assert!(screen.contains(&notice), "{screen}");
+    // The opened agent shows its end itself.
+    assert!(!screen.contains(&format!("Agent {second} ist")), "{screen}");
+    key(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    let screen = text(&mut app, 100, 30);
+    assert!(!screen.contains(&notice), "{screen}");
+}
+
+#[test]
+fn notices_take_at_most_two_lines_the_newest_last() {
+    let mut app = app("notices");
+    for (id, text) in [(2, "zwei"), (3, "drei"), (4, "vier")] {
+        app.notices.push((id, text.into(), Ink::Green));
+    }
+    let screen = text(&mut app, 80, 24);
+    assert!(!screen.contains("zwei"), "{screen}");
+    let (drei, vier) = (screen.find("● drei"), screen.find("● vier"));
+    assert!(drei.is_some() && drei < vier, "{screen}");
+}
+
+#[tokio::test]
+async fn a_running_task_is_saved_at_most_every_two_seconds() {
+    let (mut app, _rx, _) = agents("ui-save");
+    run(&mut app);
+    let folder = app.lane().work.parent().unwrap().to_path_buf();
+    let saved = || std::fs::read_to_string(folder.join("session.json")).unwrap_or_default();
+    agent(&mut app, worker::Event::Text("eins".into()));
+    assert!(saved().contains("eins"));
+    agent(&mut app, worker::Event::Text(" zwei".into()));
+    assert!(!saved().contains("zwei"));
+    app.save_soon(Instant::now() + lane::SAVE);
+    assert!(saved().contains("eins zwei"));
+    agent(&mut app, worker::Event::Text(" drei".into()));
+    assert!(!saved().contains("drei"));
+    // Input is saved at once, and with it everything else.
+    command(&mut app, "danach");
+    let text = saved();
+    assert!(text.contains("drei") && text.contains("danach"), "{text}");
+}
+
+#[tokio::test]
+async fn unfinished_agents_come_back_paused() {
+    let root = crate::tools::temp_project("ui-restore");
+    let (project, data) = (root.join("project"), root.join("data"));
+    std::fs::create_dir(&project).unwrap();
+    // Two tasks that `agento task` has left open, and a resting folder.
+    let mut spaces = Vec::new();
+    for task in ["eins", "zwei", ""] {
+        let space = Workspace::open(&project, &data, true).unwrap();
+        if !task.is_empty() {
+            saved::start(space.dir(), task, true);
+        }
+        spaces.push(space);
+    }
+    drop(spaces);
+    // Processes that other tests are just starting hold the locks too.
+    let limit = Instant::now() + Duration::from_secs(10);
+    let (mut app, _rx) = loop {
+        let (mut app, rx) = agents_at(&project, false);
+        app.restore_all(None).await;
+        if app.lanes.len() == 2 || Instant::now() > limit {
+            break (app, rx);
+        }
+        drop(app);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(app.lanes.len(), 2);
+    let texts: Vec<&str> = app.lanes.iter().map(|l| &*l.tasks[0].text).collect();
+    assert_eq!(texts, ["eins", "zwei"]);
+    for lane in &app.lanes {
+        assert!(lane.held && lane.running.is_none() && lane.preparing.is_none());
+    }
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    let screen = text(&mut app, 100, 30);
+    for part in [" Agent 1  angehalten", " Agent 2  angehalten"] {
+        assert!(screen.contains(part), "{part} fehlt in\n{screen}");
+    }
+}
+
+#[tokio::test]
+async fn quitting_waits_a_little_for_running_landings() {
+    let (mut app, mut rx, _) = agents("ui-leave");
+    app.lane_mut().settle(false);
+    assert!(app.lane().is_busy());
+    let long = Duration::from_secs(30);
+    assert!(app.wait_for_landings(&mut rx, long, |_| {}).await);
+    assert!(!app.lane().is_busy());
+
+    // A task that does not end in time is left to the next start.
+    run(&mut app);
+    let mut screens = Vec::new();
+    let short = Duration::from_millis(100);
+    let started = Instant::now();
+    let draw = |app: &mut App| screens.push(text(app, 100, 30));
+    assert!(!app.wait_for_landings(&mut rx, short, draw).await);
+    assert!(started.elapsed() >= short);
+    assert!(
+        screens[0].contains("● Übernahme läuft noch …"),
+        "{}",
+        screens[0]
     );
 }

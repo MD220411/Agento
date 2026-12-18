@@ -4,6 +4,7 @@
 //! Git does the work, with a repository of its own next to the copy. The
 //! project's own repository is never changed, and a project needs none.
 
+use crate::worker::{Event, Wait};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,7 +35,16 @@ const ATTEMPTS: usize = 3;
 const POLL: Duration = Duration::from_millis(75);
 
 /// The queue in this process for each project lock, by the path of its file.
-static QUEUES: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+static QUEUES: Mutex<BTreeMap<PathBuf, Arc<Line>>> = Mutex::new(BTreeMap::new());
+
+/// The queue for a project lock in this process, and who holds the lock, so
+/// that those who wait can say for whom.
+#[derive(Default)]
+struct Line {
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// The number of the folder whose task holds the lock.
+    holder: Mutex<Option<usize>>,
+}
 
 /// Never copied, even if the project forgets to ignore them.
 const JUNK: [&str; 4] = [".agento", "node_modules", ".venv", "__pycache__"];
@@ -55,6 +65,8 @@ pub struct Workspace {
     _lock: File,
     /// How long this folder has waited for the project lock, in total.
     waited: Mutex<Duration>,
+    /// Told when a task begins to wait for the project lock and when it has it.
+    watch: Option<Box<dyn Fn(Event) + Send + Sync>>,
 }
 
 /// What must survive the end of Agento. All strings are Git trees.
@@ -78,6 +90,7 @@ struct Saved {
 /// Agento processes on this computer. It ends when dropped.
 pub struct Held {
     file: File,
+    line: Arc<Line>,
     _queue: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -86,6 +99,7 @@ impl Drop for Held {
     /// file free. Closing alone may unlock it a little later.
     fn drop(&mut self) {
         let _ = self.file.unlock();
+        *self.line.holder.lock().unwrap() = None;
     }
 }
 
@@ -176,6 +190,7 @@ impl Workspace {
             size,
             _lock: lock,
             waited: Mutex::default(),
+            watch: None,
         };
         space.set_up()?;
         Ok(Some(space))
@@ -208,9 +223,80 @@ impl Workspace {
         Ok(())
     }
 
+    /// All folders of the project with unfinished work that nobody uses,
+    /// such as those of tasks that `agento task` has left open. Folders that
+    /// this process holds are in use too.
+    pub fn unfinished(project: &Path, data: &Path) -> Vec<Self> {
+        let home = data.join(name_of(project));
+        let mut size = None;
+        let mut found = Vec::new();
+        for number in 1..100 {
+            let dir = home.join(number.to_string());
+            let open = Self::rests(&dir) == Some(false);
+            if !open && !Self::is_unfinished(&dir) {
+                continue;
+            }
+            if let Ok(Some(space)) = Self::take(project, dir, &mut size) {
+                if space.is_open() || Self::is_unfinished(space.dir()) {
+                    found.push(space);
+                }
+            }
+        }
+        found
+    }
+
+    /// Deletes the copies of the folders that nobody uses and that hold no
+    /// unfinished work, except those of the first `keep`, which new agents
+    /// take first. A copy comes back with the next task; the repository
+    /// stays, so that finished tasks can still be taken back.
+    pub fn remove_spare_copies(project: &Path, data: &Path, keep: usize) {
+        let home = data.join(name_of(project));
+        let mut kept = 0;
+        for number in 1..100 {
+            let dir = home.join(number.to_string());
+            let lock = File::options().write(true).open(dir.join("lock"));
+            // Held by somebody, or no folder at all.
+            let Some(_lock) = lock.ok().filter(|lock| lock.try_lock().is_ok()) else {
+                continue;
+            };
+            if Self::rests(&dir) == Some(false) || Self::is_unfinished(&dir) {
+                continue;
+            }
+            if kept < keep {
+                kept += 1;
+                continue;
+            }
+            remove_copy(&dir);
+        }
+    }
+
+    /// Whether a folder has no open task, or nothing if it has no state.
+    fn rests(dir: &Path) -> Option<bool> {
+        let text = std::fs::read(dir.join("workspace.json")).ok()?;
+        let state: Saved = serde_json::from_slice(&text).ok()?;
+        Some(state.base.is_none() || !state.in_copy)
+    }
+
     /// The folder for everything that belongs to this workspace.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The number of the folder, which stays the same over restarts.
+    pub fn number(&self) -> Option<usize> {
+        self.dir.file_name()?.to_str()?.parse().ok()
+    }
+
+    /// Tells `watch` when a task begins to wait for the project lock, and
+    /// when it has it.
+    pub fn watch(&mut self, watch: impl Fn(Event) + Send + Sync + 'static) {
+        self.watch = Some(Box::new(watch));
+    }
+
+    fn tell(&self, event: Event) {
+        if let Some(watch) = &self.watch {
+            watch(event);
+        }
     }
 
     /// Whether somebody wants to carry on here later.
@@ -241,8 +327,7 @@ impl Workspace {
     /// Deletes the copy of an agent that is closed, so that it takes no room.
     /// The next task makes a new one; the conversation stays.
     pub fn remove_copy(&self) {
-        let _ = std::fs::remove_file(self.index(Side::Copy));
-        let _ = std::fs::remove_dir_all(self.copy());
+        remove_copy(&self.dir);
     }
 
     /// The folder with the folders of all projects, in which `open` finds
@@ -305,26 +390,46 @@ impl Workspace {
     async fn lock_project(&self) -> Result<Held> {
         let started = Instant::now();
         let path = self.lock_path();
-        let queue = QUEUES
+        let line = QUEUES
             .lock()
             .unwrap()
             .entry(path.clone())
             .or_default()
             .clone();
-        let queue = queue.lock_owned().await;
+        let mut waits = false;
+        let queue = match line.turn.clone().try_lock_owned() {
+            Ok(queue) => queue,
+            Err(_) => {
+                waits = true;
+                let holder = *line.holder.lock().unwrap();
+                self.tell(Event::Waiting(Wait::Landing(holder)));
+                line.turn.clone().lock_owned().await
+            }
+        };
         let failed = |e: std::io::Error| format!("{}: {e}", path.display());
         let file = File::create(&path).map_err(failed)?;
         loop {
             match file.try_lock() {
                 Ok(()) => break,
                 // Waiting on the file would block a thread of the runtime.
-                Err(std::fs::TryLockError::WouldBlock) => tokio::time::sleep(POLL).await,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    // Another process, whose agents nobody here knows.
+                    if !std::mem::replace(&mut waits, true) {
+                        self.tell(Event::Waiting(Wait::Landing(None)));
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
                 Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
             }
         }
         *self.waited.lock().unwrap() += started.elapsed();
+        *line.holder.lock().unwrap() = self.number();
+        if waits {
+            self.tell(Event::Waited);
+        }
         Ok(Held {
             file,
+            line,
             _queue: queue,
         })
     }
@@ -989,6 +1094,13 @@ fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Deletes the copy in a folder and Git's list of its files, which the next
+/// task makes anew.
+fn remove_copy(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("copy.index"));
+    let _ = std::fs::remove_dir_all(dir.join("copy"));
+}
+
 /// The copies may contain what other users must not read.
 fn create_private(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -1560,27 +1672,128 @@ mod tests {
     async fn a_task_waits_for_the_project_lock() {
         let t = Test::new("space-wait", &[("a.txt", "a\n")]);
         let mut two = t.agent();
-        let dir = two.begin(true).await.unwrap();
-        write(&dir.join("two.txt"), "new\n");
-        // Long enough to get to the lock before it is cancelled, also on a
-        // busy computer. Windows keeps the files of a git cancelled earlier
-        // for a moment, so that the next one fails.
-        let wait = std::time::Duration::from_millis(1500);
+        // Those who wait say for whom, as far as this process knows.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let seen = told.clone();
+        two.watch(move |event| {
+            let text = match event {
+                Event::Waiting(Wait::Landing(holder)) => format!("{holder:?}"),
+                Event::Waited => "Waited".into(),
+                _ => return,
+            };
+            seen.lock().unwrap().push(text);
+        });
+        // Until the task has told so many times.
+        let heard = |times: usize| {
+            let told = told.clone();
+            async move {
+                while told.lock().unwrap().len() < times {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
 
         // In this process.
+        let dir = two.begin(true).await.unwrap();
+        write(&dir.join("two.txt"), "new\n");
         let held = t.space.lock_project().await.unwrap();
-        assert!(tokio::time::timeout(wait, two.finish()).await.is_err());
-        assert_eq!(t.project("two.txt"), "-");
-        drop(held);
+        let release = async {
+            heard(1).await;
+            assert_eq!(t.project("two.txt"), "-");
+            drop(held);
+        };
+        let (outcome, ()) = tokio::join!(two.finish(), release);
+        assert_eq!(outcome.unwrap().place, Place::Project);
+        assert_eq!(t.project("two.txt"), "new\n");
 
         // From another process, which only the file tells.
+        let dir = two.begin(true).await.unwrap();
+        write(&dir.join("three.txt"), "new\n");
         let file = File::create(t.space.lock_path()).unwrap();
         file.try_lock().unwrap();
-        assert!(tokio::time::timeout(wait, two.finish()).await.is_err());
-        assert_eq!(t.project("two.txt"), "-");
-        drop(file);
-        assert_eq!(two.finish().await.unwrap().place, Place::Project);
-        assert_eq!(t.project("two.txt"), "new\n");
+        let release = async {
+            heard(3).await;
+            assert_eq!(t.project("three.txt"), "-");
+            drop(file);
+        };
+        let (outcome, ()) = tokio::join!(two.finish(), release);
+        assert_eq!(outcome.unwrap().place, Place::Project);
+        assert_eq!(t.project("three.txt"), "new\n");
+        let holder = format!("{:?}", t.space.number());
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told, [&*holder, "Waited", "None", "Waited"]);
+    }
+
+    #[tokio::test]
+    async fn unfinished_folders_that_nobody_holds_are_found() {
+        let t = Test::new("space-unfinished", &[("a.txt", "a\n")]);
+        let data = t.project.parent().unwrap().join("data");
+        let mut open = t.agent();
+        open.begin(true).await.unwrap();
+        let marked = t.agent();
+        Workspace::set_unfinished(marked.dir(), true);
+        let resting = t.agent();
+        // Held, here or by another process, they are in use.
+        assert!(Workspace::unfinished(&t.project, &data).is_empty());
+        let mut wanted = [open.number(), marked.number()];
+        wanted.sort();
+        drop((open, marked, resting));
+        let mut numbers = Vec::new();
+        eventually(|| {
+            let found = Workspace::unfinished(&t.project, &data);
+            numbers = found.iter().map(Workspace::number).collect();
+            numbers.len() == 2
+        });
+        assert_eq!(numbers, wanted);
+    }
+
+    /// Repeats `attempt` until it succeeds: on Linux, processes that other
+    /// tests are just starting hold the locks of folders for a moment.
+    fn eventually(mut attempt: impl FnMut() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !attempt() {
+            assert!(Instant::now() < limit, "never succeeded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn copies_of_resting_folders_beyond_those_kept_are_deleted() {
+        let t = Test::new("space-spare", &[("a.txt", "a\n")]);
+        let data = t.project.parent().unwrap().join("data");
+        let mut resting = Vec::new();
+        for _ in 0..3 {
+            let mut space = t.agent();
+            space.begin(true).await.unwrap();
+            space.finish().await.unwrap();
+            resting.push(space);
+        }
+        let copies: Vec<PathBuf> = resting.iter().map(Workspace::copy).collect();
+        let mut open = t.agent();
+        open.begin(true).await.unwrap();
+        let unfinished = open.copy();
+        drop((resting, open));
+        eventually(|| {
+            Workspace::remove_spare_copies(&t.project, &data, 1);
+            !copies[1].exists() && !copies[2].exists()
+        });
+        assert!(copies[0].join("a.txt").exists());
+        assert!(unfinished.join("a.txt").exists());
+        // Held by this test, so it stays too.
+        assert!(t.space.copy().exists());
+        // The next task in such a folder makes a new copy.
+        let mut others = Vec::new();
+        let mut again = loop {
+            let space = t.agent();
+            if space.copy() == copies[1] {
+                break space;
+            }
+            assert!(others.len() < 50);
+            others.push(space);
+        };
+        again.begin(true).await.unwrap();
+        let copied = std::fs::read_to_string(copies[1].join("a.txt")).unwrap();
+        assert_eq!(copied, "a\n");
     }
 
     #[test]

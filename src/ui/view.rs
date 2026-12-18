@@ -10,7 +10,7 @@ mod transcript;
 pub use transcript::{call, counts, transcript, Call};
 
 use super::commands::COMMANDS;
-use super::lane::Phase;
+use super::lane::{Lane, Phase};
 use super::mascot::{wordmark, Mascot};
 use super::screen::{clean, fit, fit_row, row_width, span, width, Ink, Row};
 use super::{App, Item, Link, State, Task, View};
@@ -21,6 +21,7 @@ use transcript::{add_block, figures, indent, number, seconds, wrap};
 const MAX_INPUT: usize = 6;
 const MAX_MENU: usize = 10;
 const MAX_QUEUE: usize = 3;
+const MAX_NOTICES: usize = 2;
 /// Text in wider rows is hard to read.
 const READABLE: usize = 110;
 
@@ -68,7 +69,9 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
     let room = height - 5 - gap - shown;
     let menu = menu(app, width, (room - 2).min(MAX_MENU));
     let queue = queue(app, width, (room - menu.len() - 2).min(MAX_QUEUE));
-    let body_height = room - menu.len() - queue.len();
+    let free = room - menu.len() - queue.len() - 2;
+    let notices = notices(app, width, free.min(MAX_NOTICES));
+    let body_height = room - menu.len() - queue.len() - notices.len();
 
     let body = beside_mascot(app, width, body_height);
     let below = app.pane().below();
@@ -76,6 +79,7 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
     rows.extend(body);
     rows.resize(rows.len() + gap, Row::new());
     rows.extend(queue);
+    rows.extend(notices);
     rows.extend(menu);
     rows.push(rule(width, below));
     let cursor = (3 + x, rows.len() + y - skipped);
@@ -266,6 +270,7 @@ fn status(app: &App) -> Row {
 
 fn state(app: &App) -> (String, Ink) {
     match &app.link {
+        _ if app.leaving => ("Übernahme läuft noch …".into(), Ink::Gold),
         _ if app.lane().running.is_some() => ("arbeitet".into(), Ink::Gold),
         Link::Connecting => ("verbindet".into(), Ink::Gold),
         Link::Starting(since) => {
@@ -319,6 +324,10 @@ fn phase(phase: &Phase) -> String {
         Phase::Waiting(Wait::Model) => "wartet aufs Modell".into(),
         Phase::Waiting(Wait::Command) => "Befehl wartet".into(),
         Phase::Waiting(Wait::Server) => "wartet auf den Modellserver".into(),
+        Phase::Waiting(Wait::Landing(Some(agent))) => {
+            format!("wartet auf die Übernahme von Agent {agent}")
+        }
+        Phase::Waiting(Wait::Landing(None)) => "wartet auf die Übernahme".into(),
     }
 }
 
@@ -329,6 +338,8 @@ fn hints(app: &App) -> Vec<Row> {
     let commands = ("/", "Befehle");
     let keys = if !app.menu().is_empty() {
         [("Esc", "schließen"), ("↑↓", "wählen"), ("Enter", "nehmen")]
+    } else if app.choosing() {
+        [view, ("↑↓", "wählen"), ("Enter", "öffnen")]
     } else if app.lane().running.is_some() {
         [view, detail, ("Esc", "abbrechen")]
     } else if app.lane().is_held() {
@@ -366,6 +377,16 @@ fn queue(app: &App, columns: usize, height: usize) -> Vec<Row> {
         rows.push(row(format!("+{} weitere", waiting.len() - shown)));
     }
     rows
+}
+
+/// What other agents have reported, the newest last.
+fn notices(app: &App, columns: usize, height: usize) -> Vec<Row> {
+    let first = app.notices.len().saturating_sub(height);
+    let row = |(_, text, ink): &(usize, String, Ink)| {
+        let row = [span("   ● ", *ink).bold(), span(clean(text), *ink)];
+        fit_row(&row, columns)
+    };
+    app.notices[first..].iter().map(row).collect()
 }
 
 fn menu(app: &App, columns: usize, height: usize) -> Vec<Row> {
@@ -572,11 +593,57 @@ fn advice(app: &App) -> Option<(String, Ink)> {
     }
 }
 
+/// The tasks of the agent, or with several agents a line for each and its
+/// tasks below.
 fn tasks(app: &App, columns: usize) -> Vec<Row> {
-    let tasks = &app.lane().tasks;
-    if tasks.is_empty() {
-        return vec![vec![span(" Noch keine Aufgaben.", Ink::Cream)]];
+    if app.lanes.len() == 1 {
+        let tasks = &app.lane().tasks;
+        if tasks.is_empty() {
+            return vec![vec![span(" Noch keine Aufgaben.", Ink::Cream)]];
+        }
+        return task_rows(tasks, " ", columns);
     }
+    let mut rows = Vec::new();
+    for (place, lane) in app.lanes.iter().enumerate() {
+        if place > 0 {
+            rows.push(Row::new());
+        }
+        let name = span(format!(" Agent {} ", lane.id), Ink::Orange);
+        let (state, ink) = condition(lane);
+        let mut row = vec![
+            span(" ", Ink::Cream),
+            if place == app.chosen() {
+                name.inverted()
+            } else {
+                name.bold()
+            },
+            span(format!(" {state}"), ink),
+        ];
+        if place == app.open {
+            row.push(span("  geöffnet", Ink::Tan));
+        }
+        rows.push(row);
+        rows.extend(task_rows(&lane.tasks, "   ", columns));
+    }
+    rows
+}
+
+/// What an agent is doing, for its line in the view of the tasks.
+fn condition(lane: &Lane) -> (String, Ink) {
+    let unfinished = lane.open || lane.tasks.iter().any(|t| t.state != State::Done);
+    match &lane.running {
+        Some(run) => (format!("arbeitet · {}", phase(&run.phase)), Ink::Gold),
+        None if lane.is_busy() => ("arbeitet".into(), Ink::Gold),
+        None if lane.conflict => ("Konflikt".into(), Ink::Copper),
+        None if lane.held && unfinished => ("angehalten".into(), Ink::Copper),
+        None if lane.waiting().next().is_some() => ("wartet".into(), Ink::Tan),
+        None if lane.tasks.is_empty() => ("bereit".into(), Ink::Cream),
+        None => ("fertig".into(), Ink::Green),
+    }
+}
+
+/// A line for each task, after `indent`.
+fn task_rows(tasks: &[Task], indent: &str, columns: usize) -> Vec<Row> {
     let mut rows = Vec::new();
     for (i, task) in tasks.iter().enumerate() {
         let (mark, word, ink) = match task.state {
@@ -587,7 +654,7 @@ fn tasks(app: &App, columns: usize) -> Vec<Row> {
             State::Cancelled => ("✗", "abgebrochen", Ink::Copper),
         };
         let mut row = vec![
-            span(format!(" {mark} {word:<12}"), ink).bold(),
+            span(format!("{indent}{mark} {word:<12}"), ink).bold(),
             span(format!("{:>2}  ", i + 1), Ink::Orange),
         ];
         let figures = task

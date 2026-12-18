@@ -285,7 +285,9 @@ impl Model {
             Some(slot) => slot,
             None => {
                 emit(Event::Waiting(Wait::Model));
-                self.slots.take().await
+                let slot = self.slots.take().await;
+                emit(Event::Waited);
+                slot
             }
         };
         let waited = asked.elapsed();
@@ -763,11 +765,12 @@ mod tests {
         let (url, load) = slow().await;
         let slots = Arc::new(Slots::default());
         let model = connect(&url, 2, &slots).await;
-        let waits = Mutex::new(0);
-        let emit = |e: Event| {
-            if matches!(e, Event::Waiting(Wait::Model)) {
-                *waits.lock().unwrap() += 1;
-            }
+        // Each wait for a slot ends once it has one.
+        let waits = Mutex::new((0, 0));
+        let emit = |e: Event| match e {
+            Event::Waiting(Wait::Model) => waits.lock().unwrap().0 += 1,
+            Event::Waited => waits.lock().unwrap().1 += 1,
+            _ => {}
         };
         let tools = json!([]);
         let chat = || model.chat(&[], &tools, &emit);
@@ -776,7 +779,7 @@ mod tests {
         let long = waited.iter().filter(|w| **w >= Duration::from_millis(100));
         assert_eq!(long.count(), 2);
         assert_eq!(load.lock().unwrap().1, 2);
-        assert_eq!(*waits.lock().unwrap(), 2);
+        assert_eq!(*waits.lock().unwrap(), (2, 2));
         assert_eq!(slots.in_use(), (0, 2));
         assert!(slots.busy() >= Duration::from_millis(4 * 200));
     }

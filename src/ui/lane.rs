@@ -14,12 +14,16 @@ use crate::tools::Tools;
 use crate::worker::{self, Session, Stats, Wait};
 use crate::workspace::{FileChange, Outcome, Place, Workspace};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
+
+/// While a task runs, the conversation is saved at most this often.
+pub const SAVE: Duration = Duration::from_secs(2);
 
 pub const OPEN: &str =
     "Die Änderungen der letzten Aufgabe sind noch nicht im Projekt. „weiter“ setzt die \
@@ -70,6 +74,9 @@ pub struct Run {
     pub revived: bool,
     /// Where the items of the current step begin, so a retry drops only those.
     pub shown: usize,
+    /// What it did before it began to wait, and does again once it has
+    /// what it waited for.
+    pub before: Option<Phase>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,6 +113,9 @@ pub struct Lane {
     folder: Option<PathBuf>,
     /// There are changes that the project does not have.
     pub open: bool,
+    /// They contradict changes in the project, which stays as it is until
+    /// the agent has put both together.
+    pub conflict: bool,
     /// Changes are being taken over or back.
     settling: bool,
     /// The next session continues the saved conversation.
@@ -130,6 +140,9 @@ pub struct Lane {
     /// The settings for containers have changed since its container was
     /// made, which takes effect with its next task.
     pub stale: bool,
+    /// Something to save has happened since it was last saved, and when.
+    dirty: Cell<bool>,
+    saved: Cell<Option<Instant>>,
     tx: UnboundedSender<Msg>,
 }
 
@@ -142,15 +155,24 @@ impl Lane {
         space: std::result::Result<Workspace, String>,
         tx: UnboundedSender<Msg>,
     ) -> Self {
-        let (space, no_space) = match space {
+        let (mut space, no_space) = match space {
             Ok(space) => (Some(space), None),
             Err(e) => (None, Some(e)),
         };
+        let id = space.as_ref().and_then(Workspace::number).unwrap_or(0);
+        // Waiting for the project lock happens in the folder.
+        if let Some(space) = &mut space {
+            let tx = tx.clone();
+            space.watch(move |event| {
+                let _ = tx.send(Msg::Agent(id, event));
+            });
+        }
         Lane {
-            id: space.as_ref().and_then(number).unwrap_or(0),
+            id,
             work: space.as_ref().map_or(root.clone(), Workspace::copy),
             folder: space.as_ref().map(|s| s.dir().to_path_buf()),
             open: space.as_ref().is_some_and(Workspace::is_open),
+            conflict: false,
             space: space.map(|space| Arc::new(tokio::sync::Mutex::new(space))),
             no_space,
             root,
@@ -171,6 +193,8 @@ impl Lane {
             speed: 0.0,
             preparing: None,
             stale: false,
+            dirty: Cell::new(false),
+            saved: Cell::new(None),
             tx,
         }
     }
@@ -247,11 +271,22 @@ impl Lane {
 
     /// `text_mode` says how the calls in the conversation are recorded.
     pub fn save(&self, text_mode: bool) {
+        self.dirty.set(false);
+        self.saved.set(Some(Instant::now()));
         // Nothing has happened yet; the previous conversation stays.
         let Some(folder) = self.folder.as_ref().filter(|_| !self.tasks.is_empty()) else {
             return;
         };
         saved::save(folder, &self.tasks, &self.items, self.used, text_mode);
+    }
+
+    /// Saves what has happened while a task runs, but not more often than
+    /// every `SAVE`, because the model may write many pieces a second.
+    pub fn save_soon(&self, text_mode: bool, now: Instant) {
+        let due = self.saved.get().is_none_or(|saved| now >= saved + SAVE);
+        if self.dirty.get() && due {
+            self.save(text_mode);
+        }
     }
 
     /// Brings the saved conversation back if something in it is unfinished,
@@ -384,16 +419,21 @@ impl Lane {
                     }
                     Place::Conflict(files) => self.conflict(&files),
                     Place::Copy => {
+                        self.conflict = false;
                         self.note(&format!("Verworfen: {names}"), Ink::Green);
                         self.remark =
                             Some("The user discarded the changes of the unfinished task.".into());
                     }
                     Place::Project if undo => {
+                        self.conflict = false;
                         self.note(&format!("Zurückgenommen: {names}"), Ink::Green);
                         self.remark =
                             Some("The user took back the changes of an earlier task.".into());
                     }
-                    Place::Project => self.note(&format!("Übernommen: {names}"), Ink::Green),
+                    Place::Project => {
+                        self.conflict = false;
+                        self.note(&format!("Übernommen: {names}"), Ink::Green);
+                    }
                 }
             }
         }
@@ -401,22 +441,24 @@ impl Lane {
         self.save(text_mode);
     }
 
-    /// The human has changed the same places as the agent.
+    /// The human or another agent has changed the same places in the
+    /// project as this one.
     pub fn conflict(&mut self, files: &[String]) {
         let files = files.join(", ");
-        self.held = true;
+        (self.held, self.conflict) = (true, true);
         self.note(
             &format!(
-                "Du hast gleichzeitig dieselben Stellen geändert: {files}. Dein Projekt ist \
-                unverändert. „weiter“ lässt den Agenten beides zusammenführen, /undo verwirft \
-                seine Änderungen."
+                "Im Projekt haben du oder ein anderer Agent dieselben Stellen geändert: {files}. \
+                Das Projekt ist unverändert. „weiter“ lässt den Agenten beides zusammenführen, \
+                /undo verwirft seine Änderungen."
             ),
             Ink::Copper,
         );
         self.remark = Some(format!(
-            "The user has changed the same places in the meantime: {files}. Where both versions \
-            could be put together, the files contain conflict markers; resolve them so that both \
-            intentions are kept. Other files are as the user left them."
+            "The user or another agent has changed the same places in the project in the \
+            meantime: {files}. Where both versions could be put together, the files contain \
+            conflict markers; resolve them so that both intentions are kept. Other files are as \
+            the project has them."
         ));
     }
 
@@ -469,6 +511,7 @@ impl Lane {
             cancel: cancel.clone(),
             revived: false,
             shown: self.items.len(),
+            before: None,
         });
         self.save(text_mode);
         let mut agent = Agent {
@@ -508,19 +551,19 @@ impl Lane {
 
     /// Shows what the running task does. Returns whether the server should be
     /// asked to come back, because the task has begun to wait for it.
-    pub fn progress(&mut self, event: worker::Event, text_mode: bool) -> bool {
+    pub fn progress(&mut self, event: worker::Event) -> bool {
         let Some(run) = &mut self.running else {
             return false;
         };
+        self.dirty.set(true);
         match event {
             worker::Event::Step(step) => {
                 run.step = step;
-                run.phase = Phase::Reading;
+                (run.phase, run.before) = (Phase::Reading, None);
                 run.shown = self.items.len();
-                self.save(text_mode);
             }
             worker::Event::Retry => {
-                run.phase = Phase::Reading;
+                (run.phase, run.before) = (Phase::Reading, None);
                 // Only a reply streams, and its calls come after it; notes stay.
                 let streamed = |item: &Item| matches!(item, Item::Thought(_) | Item::Text(_));
                 let step = self.items.split_off(run.shown.min(self.items.len()));
@@ -528,9 +571,17 @@ impl Lane {
                     .extend(step.into_iter().filter(|item| !streamed(item)));
             }
             worker::Event::Waiting(wait) => {
-                run.phase = Phase::Waiting(wait);
+                let before = std::mem::replace(&mut run.phase, Phase::Waiting(wait));
+                if !matches!(before, Phase::Waiting(_)) {
+                    run.before = Some(before);
+                }
                 // Our own llama.cpp may have ended; connecting starts it again.
                 return wait == Wait::Server && !std::mem::replace(&mut run.revived, true);
+            }
+            worker::Event::Waited => {
+                if let Some(before) = run.before.take() {
+                    run.phase = before;
+                }
             }
             worker::Event::Thought(more) => {
                 run.phase = Phase::Thinking;
@@ -569,10 +620,6 @@ impl Lane {
                 output,
                 elapsed,
             } => {
-                // A command that waited for its place has had it.
-                if run.phase == Phase::Waiting(Wait::Command) {
-                    run.phase = Phase::Tool;
-                }
                 let Some(open) = self.calls.iter().position(|(call, _)| *call == id) else {
                     return false;
                 };
@@ -638,6 +685,7 @@ impl Lane {
         self.session = Some(session);
         self.calls.clear();
         self.held = state != State::Done || self.open;
+        self.conflict = !conflicts.is_empty();
         if let Some(e) = failure {
             self.note(&e, Ink::Red);
         }
@@ -681,9 +729,4 @@ impl Lane {
         let columns = crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w).max(30));
         screen::print(&view::transcript(items, columns, false));
     }
-}
-
-/// The number of the folder, which stays the same over restarts.
-fn number(space: &Workspace) -> Option<usize> {
-    space.dir().file_name()?.to_str()?.parse().ok()
 }

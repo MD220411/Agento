@@ -68,6 +68,8 @@ pub enum Event {
     },
     /// Waits for something that others are using right now.
     Waiting(Wait),
+    /// Has got the slot, the place or the lock it waited for.
+    Waited,
 }
 
 pub type Emit<'a> = &'a (dyn Fn(Event) + Send + Sync);
@@ -81,6 +83,9 @@ pub enum Wait {
     Command,
     /// The model server, which cannot be reached.
     Server,
+    /// The project lock, held by the agent with this number while it takes
+    /// its changes over; the number is known only in this process.
+    Landing(Option<usize>),
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -331,7 +336,13 @@ impl Session {
                 results.push(output);
             }
         } else {
-            let waiting = || emit(Event::Waiting(Wait::Command));
+            let waiting = |waits: bool| {
+                emit(if waits {
+                    Event::Waiting(Wait::Command)
+                } else {
+                    Event::Waited
+                });
+            };
             for (i, call) in calls.iter().enumerate() {
                 if is_done(call) {
                     results.push("ok".into());
