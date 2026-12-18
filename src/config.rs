@@ -4,7 +4,10 @@ use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Unknown keys are errors everywhere: a typo would otherwise be ignored
+/// without a word.
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default, rename = "endpoint")]
     pub endpoints: Vec<Endpoint>,
@@ -118,26 +121,21 @@ impl Isolation {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Endpoint {
     /// Empty: look for a server on this computer.
     pub url: String,
     /// Program and arguments that start the server if it does not run yet.
     /// Only the user's own config may contain it, see `start_for`.
-    #[serde(default)]
     pub start: Vec<String>,
     /// Empty: ask the server which model it serves.
-    #[serde(default)]
     pub model: String,
     /// Requests the server works on at the same time. 0: ask the server.
-    #[serde(default)]
     pub slots: usize,
     /// Context window per slot in tokens. 0: ask the server.
-    #[serde(default)]
     pub context: usize,
-    #[serde(default)]
     pub tools: ToolMode,
-    #[serde(default)]
     pub api_key: String,
 }
 
@@ -145,12 +143,7 @@ impl Endpoint {
     pub fn new(url: String) -> Self {
         Endpoint {
             url,
-            start: Vec::new(),
-            model: String::new(),
-            slots: 0,
-            context: 0,
-            tools: ToolMode::default(),
-            api_key: String::new(),
+            ..Endpoint::default()
         }
     }
 }
@@ -166,7 +159,7 @@ pub enum ToolMode {
 }
 
 #[derive(Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Model turns per task.
     pub steps: usize,
@@ -267,13 +260,18 @@ pub fn remember_start(dir: &Path, url: &str, start: &[String]) -> Result<bool> {
     Ok(true)
 }
 
-/// Start commands may contain keys, so only the user can read a new file.
+/// Start commands may contain keys, so only the user can read the file.
+/// It replaces the old one whole, which a crash would otherwise empty.
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let new = path.with_extension("toml.new");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    std::io::Write::write_all(&mut options.open(path)?, text.as_bytes())
+    let mut file = options.open(&new)?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&new, path)
 }
 
 #[cfg(test)]

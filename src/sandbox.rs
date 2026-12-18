@@ -288,7 +288,8 @@ impl Sandbox {
         // Without this, Docker would create files that belong to root.
         // Podman maps the container's root to the user.
         add("--user", self.user());
-        add("--tmpfs", "/tmp".into());
+        // Builds run programs from /tmp, which the default forbids.
+        add("--tmpfs", "/tmp:rw,exec,mode=1777".into());
         add("--mount", bind(&self.work, ROOT));
         let volume = self.volume();
         add(
@@ -394,7 +395,15 @@ impl Sandbox {
     }
 
     async fn call(&self, args: &[&str]) -> Result<String, String> {
-        let output = self.command().args(args).output().await;
+        let output = self.command().args(args).output();
+        // A runtime that hangs, as a stuck machine does, would hold up every
+        // agent. Downloads and starting the machine take what they take.
+        let output = if matches!(args, ["pull", ..] | ["machine", "start"]) {
+            output.await
+        } else {
+            let output = tokio::time::timeout(Duration::from_secs(60), output).await;
+            output.map_err(|_| self.failure("Keine Antwort nach 60 s"))?
+        };
         let output = output.map_err(|e| self.failure(&e.to_string()))?;
         if !output.status.success() {
             return Err(self.failure(&String::from_utf8_lossy(&output.stderr)));

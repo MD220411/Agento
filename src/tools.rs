@@ -17,6 +17,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 const MAX_MATCHES: usize = 50;
 const MAX_SEARCH_FILE: u64 = 1_000_000;
+/// Larger files are read with commands, in parts.
+const MAX_READ_FILE: u64 = 20_000_000;
 
 type ToolResult = Result<String, String>;
 
@@ -329,8 +331,13 @@ impl Tools {
 
     fn read(&self, args: &Value) -> ToolResult {
         let name = text(args, "path")?;
-        let content =
-            std::fs::read_to_string(self.resolve(name)?).map_err(|e| format!("{name}: {e}"))?;
+        let path = self.resolve(name)?;
+        if path.metadata().is_ok_and(|m| m.len() > MAX_READ_FILE) {
+            return Err(format!(
+                "{name} is too large; read parts with shell commands"
+            ));
+        }
+        let content = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
         let start = number(args, "start").unwrap_or(1).max(1) as usize;
         let limit = number(args, "limit").unwrap_or(200).max(1) as usize;
         let total = content.lines().count();
@@ -366,6 +373,11 @@ impl Tools {
             content.push('\n');
         }
         let path = self.writable(name)?;
+        // A file with CRLF keeps it, as with `edit`.
+        let old = std::fs::read(&path).unwrap_or_default();
+        if old.windows(2).any(|pair| pair == b"\r\n") && !content.contains("\r\n") {
+            content = content.replace('\n', "\r\n");
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
         }
@@ -412,7 +424,12 @@ impl Tools {
         let names = matches!(&args["names"], Value::Bool(true)) || args["names"] == "true";
         let mut out = String::new();
         let mut hits = 0;
+        // Hidden files count, such as .github; .gitignore counts also where
+        // a copy has no repository.
         let walk = WalkBuilder::new(&dir)
+            .hidden(false)
+            .require_git(false)
+            .filter_entry(|entry| entry.file_name() != ".git")
             .sort_by_file_name(|a, b| a.cmp(b))
             .build();
         for entry in walk.flatten() {
@@ -943,8 +960,17 @@ mod tests {
         std::fs::create_dir_all(t.root().join("src")).unwrap();
         std::fs::write(t.root().join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(t.root().join("notes.md"), "nothing\n").unwrap();
+        // Without a repository: hidden files count, ignored ones and Git's do not.
+        for folder in [".github", "target", ".git"] {
+            std::fs::create_dir_all(t.root().join(folder)).unwrap();
+            std::fs::write(t.root().join(folder).join("x.rs"), "fn x() {}\n").unwrap();
+        }
+        std::fs::write(t.root().join(".gitignore"), "target/\n").unwrap();
         let out = t.run("search", &Ok(json!({"pattern": "fn \\w+"}))).await;
-        assert_eq!(out, "src/main.rs:1: fn main() {}\n");
+        assert_eq!(
+            out,
+            ".github/x.rs:1: fn x() {}\nsrc/main.rs:1: fn main() {}\n"
+        );
         let out = t
             .run("search", &Ok(json!({"pattern": "\\.md$", "names": true})))
             .await;

@@ -412,18 +412,22 @@ async fn work(
         stopped,
     });
 
-    // The first wait for the server starts our own llama.cpp again if it
-    // has ended; a foreign one is only waited for. The agents keep their
-    // connection.
+    // A wait for the server starts our own llama.cpp again if it has ended,
+    // as often as that happens; a foreign one is only waited for. The agents
+    // keep their connection.
     let revive = async {
-        shared.waiting.notified().await;
-        eprintln!("Der Modellserver antwortet nicht. Agento wartet auf ihn …");
-        if host.is_running() {
-            if let Err(failure) = host.connect(&mut endpoint, &loading).await {
-                eprintln!("{}", failure.text);
+        let mut told = false;
+        loop {
+            shared.waiting.notified().await;
+            if !std::mem::replace(&mut told, true) {
+                eprintln!("Der Modellserver antwortet nicht. Agento wartet auf ihn …");
+            }
+            if host.is_running() {
+                if let Err(failure) = host.connect(&mut endpoint, &loading).await {
+                    eprintln!("{}", failure.text);
+                }
             }
         }
-        std::future::pending::<Infallible>().await
     };
     let cancel = async {
         stop.await;
@@ -442,7 +446,7 @@ async fn work(
     };
     tokio::select! {
         done = run => done,
-        never = revive => match never {},
+        _ = revive => unreachable!("it waits forever"),
         never = cancel => match never {},
     }
 }

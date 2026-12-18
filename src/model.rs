@@ -456,7 +456,7 @@ impl Draft {
         call["function"]["name"].as_str().unwrap_or("").to_string()
     }
 
-    fn finish(self, mode: ToolMode, emit: Emit<'_>) -> Reply {
+    fn finish(mut self, mode: ToolMode, emit: Emit<'_>) -> Reply {
         let seconds = self.started.map_or(0.0, |t| t.elapsed().as_secs_f32());
         emit(Event::Usage {
             context: self.prompt_tokens + self.completion_tokens,
@@ -472,6 +472,13 @@ impl Draft {
             call.args = Err(CUT.into());
         }
         if !self.calls.is_empty() && mode == ToolMode::Native {
+            // Some servers refuse the next request if they cannot parse the
+            // arguments; the error reaches the model with the result.
+            for (sent, call) in self.calls.iter_mut().zip(&calls) {
+                if call.args.is_err() {
+                    sent["function"]["arguments"] = "{}".into();
+                }
+            }
             message["tool_calls"] = Value::Array(self.calls);
         }
         let first_token = self.first.zip(self.sent);
