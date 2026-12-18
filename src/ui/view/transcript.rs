@@ -496,7 +496,8 @@ fn markdown(text: &str, columns: usize) -> Vec<Row> {
     let mut code = false;
     for line in text.lines() {
         let content = line.trim_start();
-        let depth = line.len() - content.len();
+        // Deep indentation would leave no room for the text.
+        let depth = width(&line[..line.len() - content.len()]).min(columns / 2);
         if content.starts_with("```") {
             code = !code;
             continue;

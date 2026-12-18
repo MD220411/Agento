@@ -232,10 +232,17 @@ pub async fn run(mut setup: Setup) -> Result<()> {
     // The mouse moves all the time, but slowly.
     let mut idle = tokio::time::interval(Duration::from_millis(200));
     idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    while !app.quit {
+    let draw = |app: &mut App, screen: &mut Screen| {
         let (width, height) = crossterm::terminal::size()?;
-        let (rows, cursor) = view::frame(&mut app, width.into(), height.into());
-        screen.draw(rows, width.into(), cursor)?;
+        let (rows, cursor) = view::frame(app, width.into(), height.into());
+        screen.draw(rows, width.into(), cursor)
+    };
+    while !app.quit {
+        // A terminal that is gone, closed with its window, ends Agento the
+        // usual way: work is saved and containers stop.
+        if draw(&mut app, &mut screen).is_err() {
+            break;
+        }
         loop {
             tokio::select! {
                 Some(msg) = rx.recv() => {
@@ -267,12 +274,10 @@ pub async fn run(mut setup: Setup) -> Result<()> {
     }
     // A landing cut short would be finished on the next start, but only if
     // all its files had arrived.
-    let draw = |app: &mut App| {
-        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-        let (rows, cursor) = view::frame(app, width.into(), height.into());
-        let _ = screen.draw(rows, width.into(), cursor);
-    };
-    app.wait_for_landings(&mut rx, LANDINGS, draw).await;
+    app.wait_for_landings(&mut rx, LANDINGS, |app: &mut App| {
+        let _ = draw(app, &mut screen);
+    })
+    .await;
     drop(screen);
     if let Some(connecting) = app.connecting.take() {
         connecting.abort();
@@ -905,7 +910,8 @@ impl App {
             KeyCode::Char('n') if ctrl => self.input.recall(false),
             KeyCode::Char('a') if ctrl => self.input.home(),
             KeyCode::Char('e') if ctrl => self.input.end(),
-            KeyCode::Char('w') if ctrl => self.input.delete_word(),
+            // Many terminals send Ctrl+Backspace as Ctrl+H.
+            KeyCode::Char('w' | 'h') if ctrl => self.input.delete_word(),
             KeyCode::Char('u') if ctrl => self.input.delete_to_start(),
             KeyCode::Char('j') if ctrl => self.input.insert("\n"),
             KeyCode::Char(c @ '1'..='9') if alt && !ctrl => {

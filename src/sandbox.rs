@@ -302,6 +302,16 @@ impl Sandbox {
         } else {
             add("--mount", format!("type=tmpfs,target={ROOT}/.git,readonly"));
         }
+        // Projects with repositories inside are not copied.
+        if self.work == self.project {
+            for inner in workspace::repositories(&self.project) {
+                let target = format!("{ROOT}/{}", inner.to_string_lossy().replace('\\', "/"));
+                add(
+                    "--mount",
+                    bind(&self.project.join(inner), &target) + ",readonly",
+                );
+            }
+        }
         add("--workdir", ROOT.into());
         for (name, value) in ENV {
             add("--env", format!("{name}={value}"));
@@ -587,10 +597,24 @@ mod tests {
         assert!(options.contains("target=/work/.git,readonly"), "{options}");
         assert!(!options.contains("--network"), "{options}");
 
+        // Also repositories inside, even ignored ones, which Git runs as well.
+        for inner in ["sub/.git", "ignored/lib/.git"] {
+            std::fs::create_dir_all(sandbox.project.join(inner)).unwrap();
+        }
+        std::fs::write(sandbox.project.join(".gitignore"), "ignored/\n").unwrap();
+        let options = sandbox.options("a").join(" ");
+        assert_eq!(options.matches("type=bind").count(), 4, "{options}");
+        assert!(
+            options.contains("target=/work/sub/.git,readonly"),
+            "{options}"
+        );
+        assert!(options.contains("target=/work/ignored/lib/.git,readonly"));
+
         sandbox.work = sandbox.project.join("copy");
         let options = sandbox.options("a").join(" ");
         let project = format!("source={}\"", sandbox.project.display());
         assert!(!options.contains(&project), "{options}");
+        assert!(!options.contains("sub/.git"), "{options}");
     }
 
     #[test]

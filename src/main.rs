@@ -535,10 +535,7 @@ fn conclude(ran: Ran, folder: Option<&Path>) -> Result<String> {
         let outcome = match ran.settled {
             Some(settled) => settled.outcome?,
             // Cancelled before the copy began, which has changed nothing.
-            None => Outcome {
-                files: Vec::new(),
-                place: Place::Project,
-            },
+            None => Outcome::nothing(),
         };
         print_files("", &outcome.files);
         match outcome.place {
@@ -729,10 +726,7 @@ async fn job(
     let outcome = match ran.settled {
         Some(settled) => settled.outcome.ok(),
         // Cancelled before the copy began, which has changed nothing.
-        None => Some(Outcome {
-            files: Vec::new(),
-            place: Place::Project,
-        }),
+        None => Some(Outcome::nothing()),
     };
     let files = outcome.map_or_else(Vec::new, |outcome| {
         if let (Some(folder), Place::Project) = (&folder, &outcome.place) {

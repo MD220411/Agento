@@ -204,8 +204,7 @@ impl Tools {
 
     fn save(&self, path: &Path, name: &str, content: &str) -> Result<(), String> {
         // Checked again now that its folder exists, whatever that is called.
-        let folder = path.parent().and_then(|dir| dir.canonicalize().ok());
-        if folder.is_some_and(|dir| dir.components().any(|c| is_git(c.as_os_str()))) {
+        if self.in_git(path) {
             return Err(format!("{name}: .git is read-only"));
         }
         std::fs::write(path, content).map_err(|e| format!("{name}: {e}"))
@@ -290,26 +289,39 @@ impl Tools {
     /// Whether a path stays in the project when links are followed. A command
     /// in the container can create links to anywhere.
     fn is_inside(&self, path: &Path) -> bool {
+        self.real(path).is_some()
+    }
+
+    /// Where the part of a path that exists leads, relative to the project,
+    /// with links followed. None if it leads out of the project.
+    fn real(&self, path: &Path) -> Option<PathBuf> {
         let mut existing = path;
         while existing.symlink_metadata().is_err() {
-            match existing.parent() {
-                Some(parent) => existing = parent,
-                None => return false,
-            }
+            existing = existing.parent()?;
         }
-        match (existing.canonicalize(), self.root().canonicalize()) {
-            (Ok(path), Ok(root)) => path.starts_with(root),
-            _ => false,
-        }
+        let (path, root) = (
+            existing.canonicalize().ok()?,
+            self.root().canonicalize().ok()?,
+        );
+        path.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+
+    /// Whether a path is in Git's folder, by its name or where links lead.
+    fn in_git(&self, path: &Path) -> bool {
+        let root = self.root();
+        let named = path.strip_prefix(&root).unwrap_or(path).to_path_buf();
+        let real = self.real(path);
+        [Some(named), real]
+            .iter()
+            .flatten()
+            .any(|p| p.components().any(|c| is_git(c.as_os_str())))
     }
 
     /// Like `resolve`, for a file that is to be changed. Git runs programs
     /// that are named in its folder, so nothing may be changed there.
     fn writable(&self, name: &str) -> Result<PathBuf, String> {
         let path = self.resolve(name)?;
-        let root = self.root();
-        let inner = path.strip_prefix(&root).unwrap_or(&path);
-        if inner.components().any(|c| is_git(c.as_os_str())) {
+        if self.in_git(&path) {
             return Err(format!("{name}: .git is read-only"));
         }
         Ok(path)
@@ -794,6 +806,21 @@ mod tests {
             t.run("read", &Ok(json!({"path": "inner"}))).await,
             "1\tok\n"
         );
+        // A command may link to Git's folder, which then runs what it names.
+        std::fs::create_dir(t.root().join(".git")).unwrap();
+        std::fs::write(t.root().join(".git/config"), "a\n").unwrap();
+        symlink(".git/config", t.root().join("config")).unwrap();
+        symlink(".git", t.root().join("git")).unwrap();
+        for name in ["config", "git/hooks/pre-commit"] {
+            let args = json!({"path": name, "content": "x"});
+            let write = t.run("write", &Ok(args)).await;
+            assert!(write.contains("read-only"), "{name}: {write}");
+        }
+        let args = json!({"path": "config", "old": "a", "new": "b"});
+        assert!(t.run("edit", &Ok(args)).await.contains("read-only"));
+        assert!(!t.root().join(".git/hooks").exists());
+        let config = std::fs::read_to_string(t.root().join(".git/config"));
+        assert_eq!(config.unwrap(), "a\n");
     }
 
     fn container(project: &Path, work: &Path) -> Arc<Sandbox> {
