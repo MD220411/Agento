@@ -398,10 +398,10 @@ Tests mit 0.6 auf einem Linux-Rechner ohne Container (2026-12-18) haben gezeigt,
 
 **0.8: Planer und Prüfung.**
 
-- *Planer:* Jede Eingabe geht an den Planer. Er liest, schreibt nicht und erzeugt Aufgaben mit Akzeptanzkriterien, `deps` und `files`. Eine kleine Aufgabe wird zu genau einer Aufgabe und startet ohne Freigabe; mehrere Aufgaben zeigt Agento als Plan zur Freigabe. Die Berichte der Worker kommen in den Kontext des Planers zurück.
+- *Planer* (umgesetzt in 0.8.0 für `agento task`; die Oberfläche folgt): Jede Eingabe geht an den Planer. Er liest, schreibt nicht und erzeugt Aufgaben mit Akzeptanzkriterien, `deps` und `files`. Eine kleine Aufgabe wird zu genau einer Aufgabe und startet ohne Freigabe; mehrere Aufgaben zeigt Agento als Plan zur Freigabe. Die Berichte der Worker kommen in den Kontext des Planers zurück.
 - *Reviewer:* prüft den Diff gegen Aufgabe, `AGENTO.md` und Budgets, ohne den Bericht des Workers zu kennen.
 - *Budgets* nach Abschnitt 4.8, zuerst Codezeilen und Abhängigkeiten.
-- *Rückgabe:* Eine Aufgabe, die ihr Versuchslimit erreicht, geht mit den Fehlerberichten an den Planer, der sie kleiner zerlegt oder dem Menschen meldet.
+- *Rückgabe* (umgesetzt in 0.8.0): Eine Aufgabe, die ihr Versuchslimit erreicht, geht mit den Fehlerberichten an den Planer, der sie kleiner zerlegt oder dem Menschen meldet. Der Planer plant je Lauf höchstens einmal neu; die neuen Aufgaben laufen ohne weitere Freigabe.
 
 **Danach:** `agento probe` und mehrere Endpunkte.
 

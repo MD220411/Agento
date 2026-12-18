@@ -2,6 +2,7 @@ mod config;
 mod doctor;
 mod graph;
 mod model;
+mod planner;
 mod sandbox;
 mod scheduler;
 mod server;
@@ -43,6 +44,12 @@ enum Cmd {
         /// Was der Agent tun soll, je Aufgabe ein Text
         #[arg(required = true)]
         tasks: Vec<String>,
+        /// Einen Plan aus mehreren Aufgaben ohne Rückfrage ausführen
+        #[arg(long, short)]
+        yes: bool,
+        /// Die Texte ohne Planer als Aufgaben nehmen, wie sie sind
+        #[arg(long, conflicts_with = "yes")]
+        no_plan: bool,
     },
     /// Die Aufgaben bearbeiten, die im Aufgabengraphen des Projekts warten
     Run,
@@ -224,8 +231,21 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         None => ui::run(cli.options.setup(false)?).await,
-        Some(Cmd::Task { tasks }) => task::run(&tasks, cli.options).await,
-        Some(Cmd::Run) => task::run(&[], cli.options).await,
+        Some(Cmd::Task {
+            tasks,
+            yes,
+            no_plan,
+        }) => {
+            use std::io::IsTerminal;
+            let plan = match (no_plan, yes, std::io::stdin().is_terminal()) {
+                (true, ..) => None,
+                (_, true, _) => Some(task::Approval::Given),
+                (_, _, true) => Some(task::Approval::Asked),
+                _ => Some(task::Approval::Later),
+            };
+            task::run(&tasks, plan, cli.options).await
+        }
+        Some(Cmd::Run) => task::run(&[], None, cli.options).await,
         Some(Cmd::Status) => task::status(&cli.options.root()?),
         Some(Cmd::Doctor) => doctor::run(cli.options.setup(true)?).await,
         Some(Cmd::Clean) => doctor::clean(&cli.options.root()?),
@@ -271,7 +291,7 @@ mod tests {
             let cli = Cli::try_parse_from(line).unwrap();
             assert_eq!(cli.options.url.as_deref(), Some("u"), "{line:?}");
             assert_eq!(cli.options.steps, Some(7), "{line:?}");
-            assert!(matches!(cli.command, Some(Cmd::Task { tasks }) if tasks == ["a"]));
+            assert!(matches!(cli.command, Some(Cmd::Task { tasks, .. }) if tasks == ["a"]));
         }
         assert!(Cli::try_parse_from(["agento", "--network", "--no-container"]).is_err());
     }

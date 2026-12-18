@@ -29,6 +29,8 @@ pub struct Task {
     /// The task this one was made from, such as a goal.
     pub parent: Option<usize>,
     pub description: String,
+    /// How to check that it is done, as a command where possible.
+    pub acceptance: String,
     /// Tasks that have to be done before this one starts.
     pub deps: Vec<usize>,
     /// Files and folders it is expected to change. Two tasks that share one

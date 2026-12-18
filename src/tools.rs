@@ -45,6 +45,8 @@ pub struct Tools {
     scratch: Mutex<Option<PathBuf>>,
     /// Paths in the project that the agent may not change.
     protected: Vec<String>,
+    /// For a planner, which only looks.
+    read_only: bool,
 }
 
 /// Whether a file, named relative to the project, is one of the protected
@@ -178,7 +180,14 @@ impl Tools {
             demand: None,
             scratch: Mutex::default(),
             protected: limits.protected.clone(),
+            read_only: false,
         }
+    }
+
+    /// Leaves only the tools that change nothing.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Lets shell commands wait for a place in the queue.
@@ -266,6 +275,23 @@ impl Tools {
     }
 
     pub fn definitions(&self) -> Value {
+        let all = self.all_definitions();
+        if !self.read_only {
+            return all;
+        }
+        let reads = |tool: &&Value| {
+            let name = tool["function"]["name"].as_str();
+            name.is_some_and(|name| matches!(name, "read" | "search" | "done"))
+        };
+        all.as_array()
+            .into_iter()
+            .flatten()
+            .filter(reads)
+            .cloned()
+            .collect()
+    }
+
+    fn all_definitions(&self) -> Value {
         let Some(sandbox) = self.sandbox() else {
             let mut shell = shell().1.to_string();
             // In a copy of the project, as in a container.
@@ -325,6 +351,9 @@ impl Tools {
     ) -> String {
         let result = match (name, args) {
             (_, Err(e)) => Err(e.clone()),
+            ("write" | "edit" | "shell", _) if self.read_only => {
+                Err("you are planning: you can only read and search".into())
+            }
             ("read", Ok(a)) => self.read(a),
             ("write", Ok(a)) => self.write(a),
             ("edit", Ok(a)) => self.edit(a),
@@ -1106,6 +1135,39 @@ mod tests {
             .run("search", &Ok(json!({"pattern": "\\.md$", "names": true})))
             .await;
         assert_eq!(out, "notes.md\n");
+    }
+
+    #[tokio::test]
+    async fn a_planner_can_only_look() {
+        let project = temp_project("read-only");
+        std::fs::write(project.join("a.txt"), "a\n").unwrap();
+        let t = Tools::new(project.clone(), &Limits::default(), None).read_only();
+        let defs = t.definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["read", "search", "done"]);
+        let write = json!({ "path": "a.txt", "content": "b" });
+        assert!(t
+            .run("write", &Ok(write))
+            .await
+            .contains("you are planning"));
+        let shell = json!({ "command": "echo b > a.txt" });
+        assert!(t
+            .run("shell", &Ok(shell))
+            .await
+            .contains("you are planning"));
+        assert_eq!(
+            std::fs::read_to_string(project.join("a.txt")).unwrap(),
+            "a\n"
+        );
+        assert!(t
+            .run("read", &Ok(json!({ "path": "a.txt" })))
+            .await
+            .contains('a'));
     }
 
     #[tokio::test]

@@ -200,8 +200,10 @@ Befehle wie Builds und Tests warten in einer gemeinsamen Warteschlange, damit me
 Auch ohne Oberfläche arbeiten mehrere Agenten gleichzeitig:
 
 ```sh
-agento task "Schreibe Tests für parse" "Dokumentiere die Konfiguration" "Räume die Warnungen auf"
+agento task --no-plan "Schreibe Tests für parse" "Dokumentiere die Konfiguration" "Räume die Warnungen auf"
 ```
+
+Mit `--no-plan` ist jeder Text eine Aufgabe. Ohne den Schalter zerlegt der [Planer](#der-planer) die Ziele selbst.
 
 Jede Zeile trägt die Nummer ihres Agenten. Am Ende steht je Aufgabe, ob sie gelandet ist, einen Konflikt hat, offen ist oder gescheitert ist, dazu die Auslastung der Slots. Der Exit-Code ist 0, wenn alles gelandet ist.
 
@@ -286,6 +288,17 @@ Für Skripte gibt es denselben Agenten ohne Oberfläche. Das Ergebnis steht auf 
 ```sh
 agento task "Schreibe einen Test für die Funktion parse"
 ```
+
+### Der Planer
+
+Was du `agento task` gibst, ist ein Ziel. Ein Planer liest zuerst das Projekt, ohne etwas zu ändern, und macht daraus Aufgaben: jede mit einer Prüfung, den Dateien, die sie ändert, und den Aufgaben, auf denen sie aufbaut. Aufgaben ohne Abhängigkeit laufen gleichzeitig, jede mit eigenem Agenten; eine spätere bekommt die Berichte derer, auf denen sie aufbaut.
+
+- Ein kleines Ziel wird zu genau einer Aufgabe und startet sofort.
+- Mehrere Aufgaben zeigt Agento als Plan und fragt, ob er laufen soll. `--yes` startet ohne Rückfrage. Ohne Terminal, etwa in einem Skript, bleibt der Plan im Aufgabengraphen stehen, bis `agento run` ihn ausführt.
+- Landet nicht alles, bekommt der Planer die Berichte zurück und plant einmal neu, zum Beispiel kleinere Aufgaben. Danach meldet Agento, was offen ist.
+- Liefert der Planer keinen brauchbaren Plan, laufen die Texte als Aufgaben, wie sie eingegeben sind. `--no-plan` überspringt den Planer ganz.
+
+Die Oberfläche arbeitet noch ohne Planer: Dort ist jede Eingabe eine Aufgabe für den geöffneten Agenten.
 
 ### Konfiguration
 
