@@ -248,6 +248,8 @@ async fn unfinished_work_comes_back() {
     ] {
         assert!(screen.contains(part), "{part} fehlt in\n{screen}");
     }
+    // Where there can be no second agent, the open changes come first.
+    app.data = None;
     write(&mut app, "/new");
     press(&mut app, KeyCode::Enter);
     assert!(text(&mut app, 80, 30).contains("/apply übernimmt"));
@@ -455,7 +457,7 @@ fn command(app: &mut App, line: &str) {
 }
 
 /// An interface in a project with `a.txt` and a data folder of its own,
-/// whose agents work in copies without a container, and what its agents
+/// whose agents work in copies, without a container, and what its agents
 /// report. Returns the project too.
 fn agents(name: &str) -> (App, UnboundedReceiver<Msg>, PathBuf) {
     let root = crate::tools::temp_project(name);
@@ -484,8 +486,7 @@ fn agents_at(project: &Path, fresh: bool) -> (App, UnboundedReceiver<Msg>) {
         sandbox: None,
         space: Workspace::open(project, &data, fresh),
     };
-    let mut app = App::new(setup, Arc::new(Semaphore::new(1)), tx);
-    app.copies = true;
+    let app = App::new(setup, Arc::new(Semaphore::new(1)), tx);
     (app, rx)
 }
 
@@ -640,9 +641,9 @@ async fn close_waits_for_a_resting_agent_and_frees_its_folder() {
 }
 
 #[tokio::test]
-async fn without_a_container_there_is_no_second_agent() {
+async fn without_a_copy_there_is_no_second_agent() {
     let (mut app, _rx, _) = agents("ui-alone");
-    app.copies = false;
+    app.data = None;
     run(&mut app);
     command(&mut app, "/new");
     assert_eq!(app.lanes.len(), 1);

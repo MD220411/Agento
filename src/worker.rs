@@ -285,6 +285,7 @@ impl Session {
         // The system prompt stays byte-identical across tasks so the server
         // can reuse its prefix cache.
         let mut system = SYSTEM.to_string();
+        system.push_str(&self.tools.project_rules());
         if self.model.mode() == ToolMode::Text {
             system.push_str(&model::text_mode_prompt(defs));
         }
@@ -640,6 +641,24 @@ pub(crate) mod tests {
         assert!(run.requests[0].contains("\"tools\""));
         assert!(run.requests[1].contains("\"tool_call_id\":\"a1\""));
         assert!(run.requests[1].contains("wrote new.txt"));
+    }
+
+    #[tokio::test]
+    async fn the_rules_of_the_project_are_part_of_every_task() {
+        let root = crate::tools::temp_project("rules");
+        std::fs::write(
+            root.join("AGENTO.md"),
+            "Die Schnittstellen sind eingefroren.\n",
+        )
+        .unwrap();
+        let done = text_call("done", json!({ "result": "done", "summary": "ok" }));
+        let (url, seen) = mock(vec![done]).await;
+        let mut session = session(&root, url, ToolMode::Text, Limits::default()).await;
+        session.run("Change it.", &|_| {}).await.unwrap();
+        let seen = seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        assert!(request.contains("from its AGENTO.md"), "{request}");
+        assert!(request.contains("Die Schnittstellen sind eingefroren."));
     }
 
     #[tokio::test]

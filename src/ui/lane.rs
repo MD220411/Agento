@@ -270,9 +270,8 @@ impl Lane {
 
     /// Copies the project ahead of the first task.
     pub fn warm_up(&self) {
-        let in_copy = self.tools.sandbox().is_some();
         if let Some(space) = self.space.clone() {
-            tokio::spawn(async move { space.lock().await.warm_up(in_copy).await });
+            tokio::spawn(async move { space.lock().await.warm_up(true).await });
         }
     }
 
@@ -470,9 +469,8 @@ impl Lane {
     }
 
     /// Starts the next waiting task if nothing in the agent stands in the
-    /// way. With `copy` it works in its copy even without a container,
-    /// which only tests want.
-    pub fn start(&mut self, model: &Arc<Model>, limits: &Limits, text_mode: bool, copy: bool) {
+    /// way.
+    pub fn start(&mut self, model: &Arc<Model>, limits: &Limits, text_mode: bool) {
         if self.is_busy() || self.held {
             return;
         }
@@ -506,8 +504,8 @@ impl Lane {
         };
 
         let phase = match &self.space {
-            Some(_) if copy || self.tools.sandbox().is_some() => Phase::Copying,
-            _ => Phase::Reading,
+            Some(_) => Phase::Copying,
+            None => Phase::Reading,
         };
         let cancel = Arc::new(Notify::new());
         self.running = Some(Run {
@@ -525,7 +523,6 @@ impl Lane {
             session,
             tools: self.tools.clone(),
             space: self.space.clone(),
-            copy,
         };
         let (id, tx, open) = (self.key, self.tx.clone(), self.open);
         tokio::spawn(async move {

@@ -19,11 +19,12 @@ pub struct Agent {
     pub session: Session,
     /// The same as the session's, to point them at the copy.
     pub tools: Arc<Tools>,
-    /// Without one, the agent works in the project itself.
+    /// Its folder with a copy of the project, which keeps its work apart
+    /// from the project and from other agents until it is done. That holds
+    /// without a container too: a container protects the computer, the copy
+    /// separates the work. Without a folder, the agent works in the project
+    /// itself.
     pub space: Option<Space>,
-    /// Works in a copy even without a container, where a copy separates
-    /// nothing. Only tests want that.
-    pub copy: bool,
 }
 
 /// What became of a task.
@@ -58,11 +59,10 @@ impl Agent {
         let mut begun = None;
         let work = async {
             if let Some(space) = &self.space {
-                let in_copy = self.copy || self.tools.sandbox().is_some();
                 let mut space = space.lock().await;
                 let waited = space.waited();
                 let fresh = !space.is_open();
-                self.tools.set_root(space.begin(in_copy).await?);
+                self.tools.set_root(space.begin(true).await?);
                 self.tools.set_scratch(space.scratch(fresh));
                 begun = Some(waited);
             }
@@ -73,7 +73,7 @@ impl Agent {
             result = work => Some(result),
             () = cancel => None,
         };
-        let result = result.transpose()?;
+        let mut result = result.transpose()?;
         let settled = match (&self.space, begun) {
             // Otherwise a warm-up may still hold it while it copies.
             (Some(space), Some(waited)) => {
@@ -82,10 +82,35 @@ impl Agent {
                 // there anyway. With a human present they are taken over,
                 // so that `/undo` can take them back.
                 let take_over = self.session.is_interactive() && !space.is_open();
-                let outcome = if matches!(result, Some(Ok(_))) || take_over {
-                    space.finish().await
+                // A command can change what `write` and `edit` refuse to,
+                // so the changes are looked at before they land.
+                let touched = if matches!(result, Some(Ok(_))) && self.tools.protects() {
+                    let pending = space.pending().await;
+                    let names = |outcome: &Outcome| {
+                        let files = outcome.files.iter().map(|file| file.name.as_str());
+                        self.tools.protected_among(files)
+                    };
+                    let touched = pending.as_ref().map_or_else(|_| Vec::new(), names);
+                    Some(pending)
+                        .filter(|pending| pending.is_err() || !touched.is_empty())
+                        .map(|pending| (pending, touched))
                 } else {
-                    space.pending().await
+                    None
+                };
+                let outcome = match touched {
+                    Some((pending, touched)) => {
+                        if !touched.is_empty() {
+                            let touched = touched.join(", ");
+                            result = Some(Err(format!(
+                                "Die Aufgabe hat geschützte Dateien geändert: {touched}. Nichts \
+                                davon ist im Projekt."
+                            )
+                            .into()));
+                        }
+                        pending
+                    }
+                    None if matches!(result, Some(Ok(_))) || take_over => space.finish().await,
+                    None => space.pending().await,
                 };
                 self.session.stats.lock = space.waited().saturating_sub(waited);
                 Some(Settled {
@@ -290,6 +315,11 @@ mod tests {
     /// An agent that works in a copy of a project with `a.txt`, against a
     /// model server that answers with `replies`.
     async fn agent(name: &str, replies: Vec<Value>) -> (Agent, PathBuf) {
+        agent_with(name, replies, Limits::default()).await
+    }
+
+    /// The same with limits of its own.
+    async fn agent_with(name: &str, replies: Vec<Value>, limits: Limits) -> (Agent, PathBuf) {
         let root = temp_project(name);
         let project = root.join("project");
         std::fs::create_dir(&project).unwrap();
@@ -299,13 +329,11 @@ mod tests {
         let mut ep = Endpoint::new(url);
         ep.tools = ToolMode::Text;
         let model = Arc::new(Model::connect(ep, Arc::default()).await.unwrap());
-        let limits = Limits::default();
         let tools = Arc::new(Tools::new(project.clone(), &limits, None));
         let agent = Agent {
             session: Session::new(model, tools.clone(), limits, false),
             tools,
             space: Some(Arc::new(tokio::sync::Mutex::new(space))),
-            copy: true,
         };
         (agent, project)
     }
@@ -336,6 +364,36 @@ mod tests {
         assert_eq!(names(&settled), ["a.txt"]);
         assert!(!settled.open);
         assert_eq!(read(project.join("a.txt")), "agent\n");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_changes_a_protected_file_does_not_land() {
+        let limits = Limits {
+            protected: vec!["a.txt".into()],
+            ..Limits::default()
+        };
+        // Works in every shell, where `write` would be refused.
+        let command = text_call("shell", json!({ "command": "echo agent> a.txt" }));
+        let done = text_call("done", json!({ "result": "done", "summary": "changed" }));
+        let (mut agent, project) = agent_with("run-protected", vec![command, done], limits).await;
+        let pending = std::future::pending();
+        let ran = agent.run("Change a.", &|_| {}, pending).await.unwrap();
+        let error = ran
+            .result
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("geschützte Dateien geändert: a.txt"),
+            "{error}"
+        );
+        assert!(matches!(ran.end(), End::Open(_)));
+        let settled = ran.settled.unwrap();
+        assert_eq!(settled.outcome.as_ref().unwrap().place, Place::Copy);
+        assert!(settled.open);
+        assert_eq!(read(project.join("a.txt")), "a\n");
     }
 
     #[tokio::test]

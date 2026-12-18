@@ -15,6 +15,17 @@ pub struct Config {
     /// keys under [sandbox].
     #[serde(default)]
     pub exec: Exec,
+    #[serde(default)]
+    pub protect: Protect,
+}
+
+/// What no agent may change.
+#[derive(Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Protect {
+    /// Files and folders, relative to the project. A folder stands for
+    /// everything in it.
+    pub paths: Vec<String>,
 }
 
 /// How much runs at the same time.
@@ -179,6 +190,10 @@ pub struct Limits {
     pub shell_timeout: u64,
     /// Characters of tool output passed to the model.
     pub output_chars: usize,
+    /// Paths that a task may not change, from `[protect]` of the project
+    /// and of the user.
+    #[serde(skip)]
+    pub protected: Vec<String>,
 }
 
 impl Default for Limits {
@@ -187,6 +202,7 @@ impl Default for Limits {
             steps: 100,
             shell_timeout: 120,
             output_chars: 8000,
+            protected: Vec::new(),
         }
     }
 }

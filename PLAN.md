@@ -383,14 +383,14 @@ Tests mit 0.6 auf einem Linux-Rechner ohne Container (2026-12-18) haben gezeigt,
 
 **0.7: Worker und Merge-Queue.**
 
-- *Kopien immer.* Die Ausnahmen für sehr große Projekte und Projekte mit weiteren Repositorys bleiben; dort arbeitet ein Worker im Projekt, und Agento sagt es. Von Git ignorierte Ordner fehlen in der Kopie wie bisher im Container; der Prompt sagt es.
+- *Kopien immer* (umgesetzt). Die Ausnahmen für sehr große Projekte und Projekte mit weiteren Repositorys bleiben; dort arbeitet ein Worker im Projekt, und Agento sagt es. Von Git ignorierte Ordner fehlen in der Kopie wie bisher im Container; der Prompt sagt es.
 - *Schutzstufen:* Container, sonst unter Linux `bwrap`, wenn installiert (schreibbar sind nur Kopie und Hilfsordner, kein Netzwerk), sonst keine. Die Stufe steht in der Statuszeile. Ohne Stufe nennt Agento einmal den Befehl, der Podman installiert.
 - *`graph.json`* je Projekt mit den Feldern aus Abschnitt 4.1. `agento task "A" "B"` und die Eingaben der Oberfläche tragen Aufgaben dort ein.
 - *Worker:* ein Lauf an genau einer Aufgabe in eigener Kopie, mit dem Kurzbericht als Ergebnis. Der Agent aus 0.6 bleibt als Gespräch des Menschen bestehen und ist ein Worker mit Vorgeschichte.
 - *Scheduler:* Abhängigkeiten, keine gleichzeitigen Aufgaben mit überlappenden `files`, Versuchslimit.
 - *Merge-Queue:* einzeln auf den neuen Stand bringen, die Checks aus `[checks]` in der Kopie ausführen, übernehmen. Rote Checks lassen die Aufgabe offen und zählen als Versuch. Ein Konflikt erzeugt eine Aufgabe zur Auflösung, statt auf den Menschen zu warten; nach dem Versuchslimit wird er gemeldet.
-- *Geschützte Pfade:* `[protect] paths` in der `agento.toml`. `write` und `edit` lehnen sie ab, und die Übernahme prüft sie noch einmal, weil ein Befehl sie umgehen kann.
-- *`AGENTO.md`* kommt in den Kontext jedes Workers (Abschnitt 4.9).
+- *Geschützte Pfade* (umgesetzt): `[protect] paths` in der `agento.toml`. `write` und `edit` lehnen sie ab, und die Übernahme prüft sie noch einmal, weil ein Befehl sie umgehen kann.
+- *`AGENTO.md`* (umgesetzt) kommt in den Kontext jedes Workers (Abschnitt 4.9).
 - *Gemessene Abschlusszeile:* Dateien und Zeilen netto, Ergebnis der Checks.
 - *`agento doctor`* zeigt die Umgebung mit Begründung, *`agento clean`* löscht Statusordner, deren Projekt es nicht mehr gibt.
 

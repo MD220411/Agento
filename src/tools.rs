@@ -39,6 +39,29 @@ pub struct Tools {
     demand: Option<Arc<Demand>>,
     /// The agent's folder for files that do not belong in the project.
     scratch: Mutex<Option<PathBuf>>,
+    /// Paths in the project that the agent may not change.
+    protected: Vec<String>,
+}
+
+/// Whether a file, named relative to the project, is one of the protected
+/// paths or lies in one of them.
+fn is_protected(protected: &[String], file: &str) -> bool {
+    let plain = |path: &str| {
+        let path = path.trim().replace('\\', "/");
+        let path = path.trim_start_matches("./").trim_end_matches('/');
+        // Windows takes both spellings for the same file.
+        if cfg!(windows) {
+            path.to_lowercase()
+        } else {
+            path.to_string()
+        }
+    };
+    let file = plain(file);
+    let covers = |path: String| {
+        let inside = file.strip_prefix(&path);
+        !path.is_empty() && inside.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    protected.iter().map(|path| plain(path)).any(covers)
 }
 
 /// How many shell commands can run at once without slowing each other down
@@ -149,6 +172,7 @@ impl Tools {
             waited: Mutex::default(),
             demand: None,
             scratch: Mutex::default(),
+            protected: limits.protected.clone(),
         }
     }
 
@@ -182,6 +206,36 @@ impl Tools {
         *self.root.lock().unwrap() = root;
     }
 
+    /// Whether the project protects anything.
+    pub fn protects(&self) -> bool {
+        !self.protected.is_empty()
+    }
+
+    /// Those of the files that the project protects. A command can change
+    /// what `write` and `edit` refuse to.
+    pub fn protected_among<'a>(&self, files: impl Iterator<Item = &'a str>) -> Vec<String> {
+        let protected = files.filter(|file| is_protected(&self.protected, file));
+        protected.map(String::from).collect()
+    }
+
+    /// What the project wants every agent to know, for the system prompt:
+    /// the paths it protects and its `AGENTO.md`. Read from the project, so
+    /// that an agent cannot change its own rules.
+    pub fn project_rules(&self) -> String {
+        let mut rules = String::new();
+        if self.protects() {
+            rules += "\n\nThis project protects these paths. You cannot change them; if the \
+                task needs it, end with result `failed` and say so: ";
+            rules += &self.protected.join(", ");
+        }
+        let own = std::fs::read_to_string(self.project.join("AGENTO.md")).unwrap_or_default();
+        if !own.trim().is_empty() {
+            rules += "\n\nRules of this project, from its AGENTO.md:\n";
+            rules += &truncate(own.trim(), 6000);
+        }
+        rules
+    }
+
     /// Where commands outside a container put their scratch files.
     pub fn set_scratch(&self, scratch: Option<PathBuf>) {
         *self.scratch.lock().unwrap() = scratch;
@@ -197,7 +251,15 @@ impl Tools {
 
     pub fn definitions(&self) -> Value {
         let Some(sandbox) = self.sandbox() else {
-            return definitions(shell().1);
+            let shell = shell().1;
+            // In a copy of the project, as in a container.
+            return if self.root() == self.project {
+                definitions(shell)
+            } else {
+                definitions(&format!(
+                    "{shell} in a working copy of the project, where folders that Git ignores may be missing"
+                ))
+            };
         };
         let network = if sandbox.has_network() {
             "with network access"
@@ -326,6 +388,11 @@ impl Tools {
         let inner = path.strip_prefix(&root).unwrap_or(&path);
         if inner.components().any(|c| is_git(c.as_os_str())) {
             return Err(format!("{name}: .git is read-only"));
+        }
+        if is_protected(&self.protected, &inner.to_string_lossy()) {
+            return Err(format!(
+                "{name} is protected by the project and cannot be changed"
+            ));
         }
         Ok(path)
     }
@@ -948,6 +1015,47 @@ mod tests {
             .run("search", &Ok(json!({"pattern": "\\.md$", "names": true})))
             .await;
         assert_eq!(out, "notes.md\n");
+    }
+
+    #[tokio::test]
+    async fn protected_paths_cannot_be_written() {
+        let limits = Limits {
+            protected: vec!["docs/interfaces.md".into(), "./frozen/".into()],
+            ..Limits::default()
+        };
+        let t = Tools::new(temp_project("protected"), &limits, None);
+        std::fs::create_dir(t.root().join("docs")).unwrap();
+        std::fs::write(t.root().join("docs/interfaces.md"), "a\n").unwrap();
+        let write = |path: &str| Ok(json!({ "path": path, "content": "b" }));
+        for path in [
+            "docs/interfaces.md",
+            "./docs/../docs/interfaces.md",
+            "frozen/a/b.txt",
+        ] {
+            let out = t.run("write", &write(path)).await;
+            assert!(out.contains("is protected"), "{path}: {out}");
+        }
+        let edit = json!({ "path": "docs/interfaces.md", "old": "a", "new": "b" });
+        assert!(t.run("edit", &Ok(edit)).await.contains("is protected"));
+        assert_eq!(
+            std::fs::read_to_string(t.root().join("docs/interfaces.md")).unwrap(),
+            "a\n"
+        );
+        // Names that only begin alike are free.
+        assert_eq!(
+            t.run("write", &write("docs/interfaces.md.txt")).await,
+            "wrote docs/interfaces.md.txt"
+        );
+        assert_eq!(
+            t.run("write", &write("frozen.txt")).await,
+            "wrote frozen.txt"
+        );
+        assert_eq!(
+            t.protected_among(["a.txt", "frozen/x", "docs/interfaces.md"].into_iter()),
+            ["frozen/x", "docs/interfaces.md"]
+        );
+        assert!(t.project_rules().contains("docs/interfaces.md, ./frozen/"));
+        assert!(!is_protected(&["".into(), "/".into()], "a.txt"));
     }
 
     #[tokio::test]

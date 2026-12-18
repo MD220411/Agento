@@ -126,6 +126,7 @@ impl Options {
         if let Some(steps) = self.steps {
             limits.steps = steps;
         }
+        limits.protected = [config.protect.paths, shared.protect.paths.clone()].concat();
         let mut endpoint = match self.url {
             Some(url) => Endpoint::new(url),
             None => {
@@ -237,17 +238,9 @@ pub async fn closing() {
     std::future::pending().await
 }
 
-/// A switch for tests only: copies without a container, where a copy
-/// separates nothing. Only this exact value counts, so that nobody sets it
-/// by accident.
-pub fn test_copies() -> bool {
-    std::env::var_os("AGENTO_TEST_COPIES").is_some_and(|value| value == "1")
-}
-
 async fn run_task(tasks: &[String], options: Options) -> Result<()> {
     let setup = options.setup(true)?;
     let sandbox = setup.sandbox.clone();
-    let copies = test_copies();
     // Cancelling there instead of by the signal stops running commands and
     // the model server too.
     let stop = async {
@@ -256,7 +249,7 @@ async fn run_task(tasks: &[String], options: Options) -> Result<()> {
             () = closing() => {}
         }
     };
-    let result = work(tasks, setup, copies, stop).await;
+    let result = work(tasks, setup, stop).await;
     if let Some(sandbox) = sandbox {
         sandbox.close().await;
         sandbox.stop_machine().await;
@@ -291,8 +284,6 @@ struct Shared {
     demand: Option<Arc<Demand>>,
     limits: Limits,
     text_mode: bool,
-    /// Copies without a container, see `run_task`.
-    copies: bool,
     /// Told when an agent waits for the model server.
     waiting: Notify,
     stopped: watch::Receiver<bool>,
@@ -327,7 +318,6 @@ impl Shared {
             session,
             tools,
             space: space.map(|space| Arc::new(tokio::sync::Mutex::new(space))),
-            copy: self.copies,
         };
         (agent, folder)
     }
@@ -340,14 +330,9 @@ impl Shared {
     }
 }
 
-/// Works on the tasks: one as Agento always has, several at once. `copies`
-/// allows copies without a container. Stops the tasks when `stop` completes.
-async fn work(
-    tasks: &[String],
-    setup: Setup,
-    copies: bool,
-    stop: impl Future<Output = ()>,
-) -> Result<Done> {
+/// Works on the tasks: one as Agento always has, several at once. Stops
+/// the tasks when `stop` completes.
+async fn work(tasks: &[String], setup: Setup, stop: impl Future<Output = ()>) -> Result<Done> {
     let Setup {
         root,
         user,
@@ -374,12 +359,17 @@ async fn work(
             }
         }
     };
-    let in_copy = sandbox.is_some() || copies;
     let text_mode = endpoint.tools == ToolMode::Text;
-    let mut space = space.ok();
+    let (mut space, direct) = match space {
+        Ok(space) => (Some(space), None),
+        Err(why) => (None, Some(why)),
+    };
+    if let Some(why) = &direct {
+        eprintln!("Der Agent arbeitet direkt im Projekt, ohne Kopie: {why}");
+    }
     let copy = async {
         if let Some(space) = &mut space {
-            space.warm_up(in_copy).await;
+            space.warm_up(true).await;
         }
     };
     // Shared by all agents; it gets its places once the runtime has said
@@ -415,14 +405,17 @@ async fn work(
     };
     let slots = model.slots().in_use().1;
     eprintln!("{}", describe(&model, slots));
-    // Without a container, only a copy that tests ask for separates agents.
+    // Only a copy keeps the work of agents apart.
     let workers = match &space {
-        Some(_) if in_copy => exec.workers(scheduler::workers(slots)),
-        _ => 1,
+        Some(_) => exec.workers(scheduler::workers(slots)),
+        None => 1,
     };
     let several = tasks.len() > 1;
     if several {
-        eprintln!("{}", describe_agents(tasks.len(), workers, in_copy));
+        eprintln!(
+            "{}",
+            describe_agents(tasks.len(), workers, direct.is_none())
+        );
     }
     if several && workers > 1 && slots == 1 {
         hint_slots(&endpoint.start, user.as_deref());
@@ -434,7 +427,6 @@ async fn work(
         queue,
         limits,
         text_mode,
-        copies,
         waiting: Notify::new(),
         stopped,
     });
@@ -494,12 +486,9 @@ fn describe_agents(tasks: usize, workers: usize, in_copy: bool) -> String {
     if workers > 1 {
         format!("{tasks} Aufgaben, bis zu {workers} Agenten gleichzeitig, jeder in einer eigenen Kopie.")
     } else if !in_copy {
-        format!(
-            "{tasks} Aufgaben nacheinander: Ohne Container arbeitet nur ein Agent, direkt im \
-            Projekt. Mit Podman oder Docker arbeiten mehrere gleichzeitig in eigenen Kopien."
-        )
+        format!("{tasks} Aufgaben nacheinander: Ohne Kopie arbeitet nur ein Agent.")
     } else {
-        format!("{tasks} Aufgaben nacheinander: Es ist nur ein Agent gleichzeitig möglich oder eingestellt.")
+        format!("{tasks} Aufgaben nacheinander: Es ist nur ein Agent gleichzeitig eingestellt.")
     }
 }
 
@@ -897,10 +886,10 @@ mod tests {
         (setup, project)
     }
 
-    async fn run(tasks: &[&str], setup: Setup, copies: bool) -> Done {
+    async fn run(tasks: &[&str], setup: Setup) -> Done {
         let tasks: Vec<String> = tasks.iter().map(ToString::to_string).collect();
         let never = std::future::pending();
-        work(&tasks, setup, copies, never).await.unwrap()
+        work(&tasks, setup, never).await.unwrap()
     }
 
     fn read(path: PathBuf) -> String {
@@ -952,7 +941,7 @@ mod tests {
         let (url, load) = fake::agents(2, 2, own_file).await;
         let (setup, project) = setup("task-several", url, None);
         let tasks = ["eins", "zwei", "drei", "vier"];
-        let done = run(&tasks, setup, true).await;
+        let done = run(&tasks, setup).await;
         assert!(all_landed(&done), "{done:?}");
         for task in tasks {
             assert_eq!(
@@ -968,7 +957,7 @@ mod tests {
         let (url, _) = fake::agents(2, 2, same_line).await;
         let (setup, project) = setup("task-rivals", url, None);
         let tasks = ["eins", "zwei"];
-        let done = run(&tasks, setup, true).await;
+        let done = run(&tasks, setup).await;
         let Done::Many(ends) = &done else {
             panic!("{done:?}")
         };
@@ -991,7 +980,7 @@ mod tests {
     async fn one_task_works_as_before() {
         let (url, _) = fake::agents(1, 0, own_file).await;
         let (setup, project) = setup("task-one", url, None);
-        let done = run(&["eins"], setup, false).await;
+        let done = run(&["eins"], setup).await;
         assert!(
             matches!(&done, Done::One(answer) if answer == "eins fertig"),
             "{done:?}"
@@ -1003,7 +992,7 @@ mod tests {
     async fn one_worker_runs_the_tasks_one_after_another() {
         let (url, load) = fake::agents(2, 0, own_file).await;
         let (setup, project) = setup("task-serial", url, Some(1));
-        let done = run(&["eins", "zwei", "drei"], setup, true).await;
+        let done = run(&["eins", "zwei", "drei"], setup).await;
         assert!(all_landed(&done), "{done:?}");
         assert_eq!(read(project.join("drei.txt")), "drei\n");
         assert_eq!(load.lock().unwrap().most, 1);
@@ -1027,7 +1016,7 @@ mod tests {
     async fn a_task_that_gives_up_has_not_landed() {
         let (url, _) = fake::agents(2, 0, one_gives_up).await;
         let (setup, project) = setup("task-gives-up", url, None);
-        let done = run(&["eins", "zwei"], setup, false).await;
+        let done = run(&["eins", "zwei"], setup).await;
         let Done::Many(ends) = &done else {
             panic!("{done:?}")
         };
@@ -1040,15 +1029,16 @@ mod tests {
     #[test]
     fn several_tasks_are_told_how_many_run_at_once() {
         assert!(describe_agents(3, 4, true).contains("bis zu 4 Agenten"));
-        assert!(describe_agents(2, 1, false).contains("Ohne Container"));
-        assert!(!describe_agents(2, 1, true).contains("Container"));
+        assert!(describe_agents(2, 1, false).contains("Ohne Kopie"));
+        assert!(describe_agents(2, 1, true).contains("eingestellt"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn without_a_container_the_tasks_take_turns_in_the_project() {
+    async fn without_a_copy_the_tasks_take_turns_in_the_project() {
         let (url, load) = fake::agents(2, 0, own_file).await;
-        let (setup, project) = setup("task-direct", url, None);
-        let done = run(&["eins", "zwei"], setup, false).await;
+        let (mut setup, project) = setup("task-direct", url, None);
+        setup.space = Err("Es ist zu groß zum Kopieren.".into());
+        let done = run(&["eins", "zwei"], setup).await;
         assert!(all_landed(&done), "{done:?}");
         assert_eq!(read(project.join("zwei.txt")), "zwei\n");
         assert_eq!(load.lock().unwrap().most, 1);

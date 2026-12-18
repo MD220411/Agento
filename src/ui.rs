@@ -173,8 +173,6 @@ pub struct App {
     exec: config::Allowed,
     /// Where new agents get their folders; without it there is only one.
     data: Option<PathBuf>,
-    /// Copies without a container, see `crate::test_copies`.
-    copies: bool,
     /// Ctrl+C has just said that other agents still work.
     warned: bool,
     /// The oldest first.
@@ -213,7 +211,6 @@ pub async fn run(mut setup: Setup) -> Result<()> {
         places.add_permits(heavy.await);
     });
     let mut app = App::new(setup, queue, tx.clone());
-    app.copies = crate::test_copies();
     let mut screen = Screen::open()?;
     read_input(tx);
     app.connect();
@@ -361,7 +358,6 @@ impl App {
             queue,
             exec: setup.exec,
             data,
-            copies: false,
             warned: false,
             notices: Vec::new(),
             chosen: 0,
@@ -411,18 +407,15 @@ impl App {
         self.lanes.iter_mut().find(|lane| lane.key == key)
     }
 
-    /// Whether several agents can work: each needs a folder of its own and a
-    /// container, without which a copy separates nothing.
+    /// Whether several agents can work: each needs a folder of its own,
+    /// whose copy keeps its work apart from that of the others.
     fn can_add(&self) -> bool {
-        self.data.is_some() && (self.copies || self.lane().tools.sandbox().is_some())
+        self.data.is_some()
     }
 
     /// Why there is only one agent.
     fn alone(&self) -> &'static str {
-        match self.data {
-            None => "Ohne Arbeitskopie arbeitet nur ein Agent.",
-            Some(_) => "Ohne Container arbeitet nur ein Agent.",
-        }
+        "Ohne Arbeitskopie arbeitet nur ein Agent."
     }
 
     /// Agents at the same time.
@@ -463,10 +456,6 @@ impl App {
                 .map_err(|e| e.to_string())?,
             None => None,
         };
-        // A copy without a container would separate nothing.
-        if sandbox.is_none() && !self.copies {
-            return Err(self.alone().into());
-        }
         let tools = Tools::new(self.root.clone(), &self.limits, sandbox.map(Arc::new));
         let tools = tools.queue(self.queue.clone());
         Ok(Lane::new(
@@ -1035,7 +1024,7 @@ impl App {
     /// Starts waiting tasks where places are free: those of the opened agent
     /// first, then those of the others by number.
     fn start(&mut self) {
-        let (text_mode, copy) = (self.text_mode(), self.copies);
+        let text_mode = self.text_mode();
         // While Agento ends, nothing new begins.
         if self.quit {
             return;
@@ -1049,7 +1038,7 @@ impl App {
             if self.lanes[place].stale {
                 self.renew_sandbox(place);
             }
-            self.lanes[place].start(&model, &self.limits, text_mode, copy);
+            self.lanes[place].start(&model, &self.limits, text_mode);
         }
     }
 
