@@ -4,7 +4,7 @@
 use crate::config::{self, Isolation, Limits, Result, ToolMode};
 use crate::graph::{self, Status, Store};
 use crate::model::Model;
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Fence, Sandbox};
 use crate::scheduler::{self, Agent, Demand, End, Ran, Space};
 use crate::tools::{self, Tools};
 use crate::ui::screen::{span, Ink, Row};
@@ -104,6 +104,7 @@ struct Shared {
     /// Only with several agents.
     demand: Option<Arc<Demand>>,
     limits: Limits,
+    isolation: Isolation,
     text_mode: bool,
     /// Told when an agent waits for the model server.
     waiting: Notify,
@@ -120,6 +121,7 @@ impl Shared {
         task: &str,
     ) -> (Agent, Option<PathBuf>) {
         let tools = Tools::new(root, &self.limits, sandbox).queue(self.queue.clone());
+        tools.fence_as(&self.isolation);
         let tools = Arc::new(match &self.demand {
             Some(demand) => tools.track(demand.clone()),
             None => tools,
@@ -175,7 +177,7 @@ async fn work(tasks: &[String], setup: Setup, stop: impl Future<Output = ()>) ->
                 sandbox.prepare(&report).await.map(|_| ())
             }
             None => {
-                eprintln!("Befehle laufen ohne Container, mit deinen Rechten.");
+                eprintln!("{}", describe_protection(Fence::find(&isolation, false)));
                 Ok(())
             }
         }
@@ -251,6 +253,7 @@ async fn work(tasks: &[String], setup: Setup, stop: impl Future<Output = ()>) ->
         model,
         queue,
         limits,
+        isolation: isolation.clone(),
         text_mode,
         waiting: Notify::new(),
         stopped,
@@ -424,6 +427,21 @@ fn carry_on(ran: &Ran) -> Option<(String, String)> {
             are kept. Go on where you stopped.";
         ("Schrittlimit erreicht.".to_string(), remark.to_string())
     })
+}
+
+/// What keeps commands without a container apart from the computer.
+fn describe_protection(fence: Option<Fence>) -> String {
+    let network = match &fence {
+        Some(fence) if fence.has_network() => "mit Netzwerk",
+        _ => "ohne Netzwerk",
+    };
+    match fence {
+        Some(_) => format!(
+            "Befehle laufen ohne Container, mit bwrap abgeschirmt: Sie schreiben nur in den \
+            Arbeitsordner des Agenten, {network}."
+        ),
+        None => "Befehle laufen ohne Container, mit deinen Rechten.".into(),
+    }
 }
 
 /// The model and what an agent gets of it, with the reason if that is less

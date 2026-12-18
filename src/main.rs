@@ -161,6 +161,13 @@ impl Options {
         if self.no_container {
             isolation.runtime = Some(Runtime::None);
         }
+        let wants_fence = isolation.runtime == Some(Runtime::Bwrap);
+        if wants_fence && sandbox::Fence::find(&isolation, false).is_none() {
+            let text = "bwrap ist eingestellt, fehlt aber oder darf auf diesem System nicht \
+                arbeiten (unter Linux: Paket bubblewrap, und Namensräume für Benutzer müssen \
+                erlaubt sein).";
+            return Err(text.into());
+        }
         let exec = shared.exec.join(config.exec);
         let data = workspace::data_dir().ok_or("Der Ordner für Daten fehlt.".to_string());
         let space = data.and_then(|data| Workspace::open(&root, &data, fresh));

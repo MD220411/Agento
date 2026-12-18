@@ -235,8 +235,10 @@ Unter Windows startet Agento die Linux-Umgebung bei Bedarf und beendet sie danac
 [sandbox]
 image = "docker.io/library/rust:slim"   # auch in der agento.toml des Projekts
 network = true                          # nur in deiner eigenen Konfiguration
-runtime = "docker"                      # nur in deiner eigenen: "podman", "docker" oder "none"
+runtime = "docker"                      # nur in deiner eigenen: "podman", "docker", "bwrap" oder "none"
 ```
+
+**Ohne Podman und Docker** schirmt Agento Befehle unter Linux mit Bubblewrap (`bwrap`) ab, wenn es installiert ist: Sie sehen die Programme und Dateien des Rechners, schreiben aber nur in den Arbeitsordner des Agenten und nach `$TMPDIR`, haben kein Netzwerk und kommen nicht an `~/.ssh`, `~/.gnupg`, Cloud-Zugänge und Variablen mit Tokens. Das schützt weniger als ein Container, der nur das Projekt zeigt: Deine übrigen Dateien bleiben lesbar. In der Statuszeile steht dann `bwrap`. `runtime = "bwrap"` verlangt diese Stufe und bricht ab, wenn sie nicht geht.
 
 Für einen einzelnen Lauf gibt es `--network` und `--no-container`, in der Oberfläche `/network` und `/container`. Ist Podman oder Docker installiert, funktioniert aber nicht, führt Agento keine Befehle aus, statt sie ungeschützt zu starten.
 

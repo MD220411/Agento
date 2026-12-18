@@ -252,7 +252,11 @@ fn status(app: &App) -> Row {
         }
     }
     let note = match app.lane().tools.sandbox() {
-        None => Some(("ohne Container".into(), Ink::Copper)),
+        None => match app.lane().tools.fence() {
+            Some(fence) if fence.has_network() => Some(("bwrap, Netzwerk an".into(), Ink::Copper)),
+            Some(_) => Some(("bwrap".into(), Ink::Cream)),
+            None => Some(("ohne Container".into(), Ink::Copper)),
+        },
         Some(sandbox) => match sandbox.state() {
             // Its container starts with its first task.
             sandbox::State::Busy(_) if app.lane().preparing.is_none() => None,

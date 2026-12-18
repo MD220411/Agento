@@ -1,5 +1,5 @@
-use crate::config::Limits;
-use crate::sandbox::{self, Guard, Sandbox};
+use crate::config::{Isolation, Limits};
+use crate::sandbox::{self, Fence, Guard, Sandbox};
 use crate::scheduler::{Demand, Presence};
 use crate::tree::Tree;
 use ignore::WalkBuilder;
@@ -29,6 +29,8 @@ pub struct Tools {
     root: Mutex<PathBuf>,
     /// Without one, shell commands run directly on this computer.
     sandbox: Mutex<Option<Arc<Sandbox>>>,
+    /// What keeps commands without a container apart, if anything.
+    fence: Mutex<Option<Fence>>,
     shell_timeout: u64,
     max_out: usize,
     /// Places for shell commands, shared by all agents of the process, so
@@ -168,6 +170,7 @@ impl Tools {
             project: root.clone(),
             root: Mutex::new(root),
             sandbox: Mutex::new(sandbox),
+            fence: Mutex::default(),
             shell_timeout: limits.shell_timeout,
             max_out: limits.output_chars,
             queue: None,
@@ -251,17 +254,34 @@ impl Tools {
         *self.sandbox.lock().unwrap() = sandbox;
     }
 
+    pub fn fence(&self) -> Option<Fence> {
+        self.fence.lock().unwrap().clone()
+    }
+
+    /// Puts the protection for commands without a container into effect
+    /// that these settings ask for and this computer has.
+    pub fn fence_as(&self, wanted: &Isolation) {
+        let contained = self.sandbox().is_some();
+        *self.fence.lock().unwrap() = Fence::find(wanted, contained);
+    }
+
     pub fn definitions(&self) -> Value {
         let Some(sandbox) = self.sandbox() else {
-            let shell = shell().1;
+            let mut shell = shell().1.to_string();
             // In a copy of the project, as in a container.
-            return if self.root() == self.project {
-                definitions(shell)
-            } else {
-                definitions(&format!(
-                    "{shell} in a working copy of the project, where folders that Git ignores may be missing"
-                ))
-            };
+            if self.root() != self.project {
+                shell += " in a working copy of the project, where folders that Git ignores may be missing";
+            }
+            match self.fence() {
+                Some(fence) if fence.has_network() => {
+                    shell += ". Only the project and \"$TMPDIR\" can be written";
+                }
+                Some(_) => {
+                    shell += ". Only the project and \"$TMPDIR\" can be written, and there is no network access (only the user can allow it, with `/network an`)";
+                }
+                None => {}
+            }
+            return definitions(&shell);
         };
         let network = if sandbox.has_network() {
             "with network access"
@@ -589,10 +609,17 @@ impl Tools {
                 format!("no command can run until the user has fixed this: {e}")
             })?,
             None => {
-                let mut cmd = shell_command(command);
                 let scratch = self.scratch.lock().unwrap().clone();
-                cmd.env("TMPDIR", scratch.unwrap_or_else(std::env::temp_dir));
-                cmd
+                match self.fence() {
+                    Some(fence) => {
+                        fence.shell(&shell().0, command, &self.root(), scratch.as_deref())
+                    }
+                    None => {
+                        let mut cmd = shell_command(command);
+                        cmd.env("TMPDIR", scratch.unwrap_or_else(std::env::temp_dir));
+                        cmd
+                    }
+                }
             }
         };
         // Only now, so that starting a container takes no place from others.
