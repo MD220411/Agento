@@ -59,7 +59,8 @@ pub struct Endpoint {
     /// Empty: ask the server which model it serves.
     #[serde(default)]
     pub model: String,
-    #[serde(default = "default_slots")]
+    /// Requests the server works on at the same time. 0: ask the server.
+    #[serde(default)]
     pub slots: usize,
     /// Context window per slot in tokens. 0: ask the server.
     #[serde(default)]
@@ -76,16 +77,12 @@ impl Endpoint {
             url,
             start: Vec::new(),
             model: String::new(),
-            slots: default_slots(),
+            slots: 0,
             context: 0,
             tools: ToolMode::default(),
             api_key: String::new(),
         }
     }
-}
-
-fn default_slots() -> usize {
-    1
 }
 
 /// How tool calls travel: `native` uses the server's structured `tool_calls`,
@@ -275,6 +272,14 @@ mod tests {
         let config = load(&user_file(&dir)).unwrap();
         assert_eq!(config.endpoints[0].url, "http://127.0.0.1:9931/v1");
         assert_eq!(config.endpoints[0].start, start);
+    }
+
+    #[test]
+    fn slots_are_asked_for_unless_configured() {
+        let parse = |text: &str| toml::from_str::<Config>(text).unwrap().endpoints[0].slots;
+        assert_eq!(parse("[[endpoint]]\nurl = \"http://box/v1\""), 0);
+        assert_eq!(parse("[[endpoint]]\nurl = \"http://box/v1\"\nslots = 3"), 3);
+        assert_eq!(Endpoint::new("http://box/v1".into()).slots, 0);
     }
 
     #[test]

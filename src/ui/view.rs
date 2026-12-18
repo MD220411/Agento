@@ -9,7 +9,7 @@ use super::mascot::{wordmark, Mascot};
 use super::screen::{char_width, clean, fit, fit_row, row_width, span, width, Ink, Row, Span};
 use super::{App, Item, Link, Phase, State, Task, View, COMMANDS};
 use crate::model::{prose, Args};
-use crate::worker::Stats;
+use crate::worker::{Stats, Wait};
 use crate::workspace::FileChange;
 use crate::{sandbox, server};
 use std::time::Duration;
@@ -219,6 +219,10 @@ fn status(app: &App) -> Row {
             row.push(span("─".repeat(GAUGE - full), Ink::Tan));
             row.push(span(format!(" {percent} %"), ink));
         }
+        let (used, total) = model.slots().in_use();
+        if total > 1 {
+            row.push(span(format!("  Slots {used}/{total}"), Ink::Cream));
+        }
     }
     let note = match app.tools.sandbox() {
         None => Some(("ohne Container".into(), Ink::Copper)),
@@ -290,6 +294,9 @@ fn phase(phase: &Phase) -> String {
             _ => "wählt den nächsten Schritt".into(),
         },
         Phase::Tool => "führt aus".into(),
+        Phase::Waiting(Wait::Model) => "wartet aufs Modell".into(),
+        Phase::Waiting(Wait::Command) => "Befehl wartet".into(),
+        Phase::Waiting(Wait::Server) => "wartet auf den Modellserver".into(),
     }
 }
 
@@ -725,6 +732,13 @@ fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
             let mut figures = figures(stats, *elapsed);
             if detail {
                 figures += &format!(" · {} Tokens", number(stats.completion_tokens));
+                if stats.cached_tokens > 0 {
+                    figures += &format!(" · {} aus dem Cache", number(stats.cached_tokens));
+                }
+                let first = stats.first_token.checked_div(stats.steps as u32);
+                if let Some(first) = first.filter(|t| !t.is_zero()) {
+                    figures += &format!(" · erstes Token nach {}", seconds(first));
+                }
             }
             let title = vec![
                 span(format!("   {title}"), ink).bold(),
@@ -1172,7 +1186,12 @@ fn figures(stats: &Stats, elapsed: Duration) -> String {
     } else {
         "Schritte"
     };
-    format!("{} {steps} · {}", stats.steps, seconds(elapsed))
+    let mut text = format!("{} {steps} · {}", stats.steps, seconds(elapsed));
+    let waited = stats.slot_wait + stats.queue;
+    if waited >= Duration::from_secs(1) {
+        text += &format!(" · {} gewartet", seconds(waited));
+    }
+    text
 }
 
 fn seconds(d: Duration) -> String {
@@ -1350,6 +1369,36 @@ mod tests {
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[4], "   │ boom");
         assert!(call(&shell, 60, true).len() > 22);
+    }
+
+    #[test]
+    fn says_how_long_a_task_waited() {
+        let mut stats = Stats {
+            steps: 2,
+            slot_wait: Duration::from_millis(600),
+            ..Stats::default()
+        };
+        let elapsed = Duration::from_secs(12);
+        assert_eq!(figures(&stats, elapsed), "2 Schritte · 12 s");
+        stats.queue = Duration::from_millis(900);
+        assert_eq!(
+            figures(&stats, elapsed),
+            "2 Schritte · 12 s · 1,5 s gewartet"
+        );
+
+        (stats.cached_tokens, stats.first_token) = (3000, Duration::from_secs(1));
+        let end = Item::End {
+            state: State::Done,
+            text: String::new(),
+            stats,
+            elapsed,
+            files: Vec::new(),
+        };
+        let rows = text(&transcript(&[end], 110, true));
+        assert!(
+            rows[0].ends_with(" · 0 Tokens · 3.000 aus dem Cache · erstes Token nach 0,5 s"),
+            "{rows:?}"
+        );
     }
 
     #[test]

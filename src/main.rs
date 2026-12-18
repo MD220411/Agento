@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ui::{view, Setup};
-use worker::{Event, Session};
+use worker::{Event, Session, Wait};
 use workspace::{Place, Workspace};
 
 /// KI-Agenten, die mit lokalen Modellen Software entwickeln.
@@ -280,7 +280,9 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
 
     // Calls are printed once their result is known.
     let open = Mutex::new(HashMap::new());
+    let waiting = tokio::sync::Notify::new();
     let emit = |event| match event {
+        Event::Waiting(Wait::Server) => waiting.notify_one(),
         Event::Call { id, name, args } => {
             let call = view::Call {
                 name,
@@ -301,8 +303,19 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         }
         _ => {}
     };
+    // The first wait for the server starts our own llama.cpp again if it
+    // has ended. The session keeps its connection.
+    let revive = async {
+        waiting.notified().await;
+        eprintln!("Der Modellserver antwortet nicht. Agento wartet auf ihn …");
+        if let Err(failure) = host.connect(&mut setup.endpoint, &loading).await {
+            eprintln!("{}", failure.text);
+        }
+        std::future::pending().await
+    };
     let result = tokio::select! {
         result = session.run(task, &emit) => result,
+        result = revive => result,
         () = &mut stop => Err("abgebrochen".into()),
     };
     let stats = &session.stats;

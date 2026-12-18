@@ -11,7 +11,7 @@ use crate::model::Model;
 use crate::sandbox::Sandbox;
 use crate::server::{self, Failure, Found, Host};
 use crate::tools::Tools;
-use crate::worker::{self, Session, Stats};
+use crate::worker::{self, Session, Stats, Wait};
 use crate::workspace::{git, FileChange, Outcome, Place, Workspace};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use input::Input;
@@ -196,6 +196,7 @@ pub struct Task {
     figures: Option<(Stats, Duration)>,
 }
 
+#[derive(PartialEq)]
 enum Phase {
     /// Before the first step.
     Copying,
@@ -204,6 +205,7 @@ enum Phase {
     Answering,
     Drafting(String, usize),
     Tool,
+    Waiting(Wait),
 }
 
 struct Run {
@@ -212,6 +214,10 @@ struct Run {
     phase: Phase,
     started: Instant,
     cancel: Arc<Notify>,
+    /// The run has waited for the server, which was then asked to come back.
+    revived: bool,
+    /// Where the items of the current step begin, so a retry drops only those.
+    shown: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1263,6 +1269,8 @@ impl App {
             phase,
             started: Instant::now(),
             cancel: cancel.clone(),
+            revived: false,
+            shown: self.items.len(),
         });
         self.save();
         let (tx, tools, space) = (self.tx.clone(), self.tools.clone(), self.space.clone());
@@ -1319,11 +1327,29 @@ impl App {
             worker::Event::Step(step) => {
                 run.step = step;
                 run.phase = Phase::Reading;
+                run.shown = self.items.len();
                 self.save();
+            }
+            worker::Event::Retry => {
+                run.phase = Phase::Reading;
+                // Only a reply streams, and its calls come after it; notes stay.
+                let streamed = |item: &Item| matches!(item, Item::Thought(_) | Item::Text(_));
+                let step = self.items.split_off(run.shown.min(self.items.len()));
+                self.items
+                    .extend(step.into_iter().filter(|item| !streamed(item)));
+            }
+            worker::Event::Waiting(wait) => {
+                run.phase = Phase::Waiting(wait);
+                // Our own llama.cpp may have ended; connecting starts it again.
+                let first = wait == Wait::Server && !std::mem::replace(&mut run.revived, true);
+                if first && self.host.is_running() {
+                    self.connect();
+                }
             }
             worker::Event::Thought(more) => {
                 run.phase = Phase::Thinking;
-                if let Some(Item::Thought(text)) = self.items.last_mut() {
+                let last = self.items.get_mut(run.shown..).and_then(<[_]>::last_mut);
+                if let Some(Item::Thought(text)) = last {
                     text.push_str(&more);
                 } else {
                     self.push(Item::Thought(more));
@@ -1331,7 +1357,8 @@ impl App {
             }
             worker::Event::Text(more) => {
                 run.phase = Phase::Answering;
-                if let Some(Item::Text(text)) = self.items.last_mut() {
+                let last = self.items.get_mut(run.shown..).and_then(<[_]>::last_mut);
+                if let Some(Item::Text(text)) = last {
                     text.push_str(&more);
                 } else {
                     self.push(Item::Text(more));
@@ -1356,6 +1383,10 @@ impl App {
                 output,
                 elapsed,
             } => {
+                // A command that waited for its place has had it.
+                if run.phase == Phase::Waiting(Wait::Command) {
+                    run.phase = Phase::Tool;
+                }
                 let Some(open) = self.calls.iter().position(|(call, _)| *call == id) else {
                     return;
                 };
@@ -1640,6 +1671,8 @@ mod tests {
             phase: Phase::Reading,
             started: Instant::now(),
             cancel: Arc::default(),
+            revived: false,
+            shown: app.items.len(),
         });
     }
 
@@ -1713,6 +1746,42 @@ mod tests {
             screen.contains("Geheim") && screen.contains("fn main"),
             "{screen}"
         );
+    }
+
+    #[tokio::test]
+    async fn shows_what_an_agent_waits_for() {
+        let mut app = app("waiting");
+        run(&mut app);
+        // An earlier step that only thought belongs to that step.
+        app.handle(Msg::Agent(worker::Event::Thought("Vorher".into())));
+        app.handle(Msg::Agent(worker::Event::Step(2)));
+        app.handle(Msg::Agent(worker::Event::Waiting(Wait::Model)));
+        assert!(text(&mut app, 80, 24).contains("wartet aufs Modell"));
+        app.handle(Msg::Agent(worker::Event::Thought("Hm".into())));
+        app.handle(Msg::Agent(worker::Event::Text("Ich beg".into())));
+        app.handle(Msg::Agent(worker::Event::Waiting(Wait::Server)));
+        let screen = text(&mut app, 80, 24);
+        assert!(screen.contains("wartet auf den Modellserver"), "{screen}");
+        // The step starts over and forgets what it has shown.
+        app.handle(Msg::Agent(worker::Event::Retry));
+        let screen = text(&mut app, 80, 24);
+        assert!(!screen.contains("Ich beg"), "{screen}");
+        assert!(screen.contains("▌ Baue etwas") && screen.contains("liest den Kontext"));
+        assert!(matches!(&app.items[..], [Item::User(_), Item::Thought(t)] if t == "Vorher"));
+
+        app.handle(Msg::Agent(worker::Event::Call {
+            id: 1,
+            name: "shell".into(),
+            args: Ok(json!({ "command": "cargo test" })),
+        }));
+        app.handle(Msg::Agent(worker::Event::Waiting(Wait::Command)));
+        assert!(text(&mut app, 80, 24).contains("Befehl wartet"));
+        app.handle(Msg::Agent(worker::Event::Result {
+            id: 1,
+            output: "exit code 0\n".into(),
+            elapsed: Duration::ZERO,
+        }));
+        assert!(text(&mut app, 80, 24).contains("führt aus"));
     }
 
     #[tokio::test]
