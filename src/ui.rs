@@ -216,6 +216,8 @@ struct Run {
     cancel: Arc<Notify>,
     /// The run has waited for the server, which was then asked to come back.
     revived: bool,
+    /// Where the items of the current step begin, so a retry drops only those.
+    shown: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1268,6 +1270,7 @@ impl App {
             started: Instant::now(),
             cancel: cancel.clone(),
             revived: false,
+            shown: self.items.len(),
         });
         self.save();
         let (tx, tools, space) = (self.tx.clone(), self.tools.clone(), self.space.clone());
@@ -1324,14 +1327,16 @@ impl App {
             worker::Event::Step(step) => {
                 run.step = step;
                 run.phase = Phase::Reading;
+                run.shown = self.items.len();
                 self.save();
             }
             worker::Event::Retry => {
                 run.phase = Phase::Reading;
-                // Only a reply streams, and its calls come after it.
-                while let Some(Item::Thought(_) | Item::Text(_)) = self.items.last() {
-                    self.items.pop();
-                }
+                // Only a reply streams, and its calls come after it; notes stay.
+                let streamed = |item: &Item| matches!(item, Item::Thought(_) | Item::Text(_));
+                let step = self.items.split_off(run.shown.min(self.items.len()));
+                self.items
+                    .extend(step.into_iter().filter(|item| !streamed(item)));
             }
             worker::Event::Waiting(wait) => {
                 run.phase = Phase::Waiting(wait);
@@ -1343,7 +1348,8 @@ impl App {
             }
             worker::Event::Thought(more) => {
                 run.phase = Phase::Thinking;
-                if let Some(Item::Thought(text)) = self.items.last_mut() {
+                let last = self.items.get_mut(run.shown..).and_then(<[_]>::last_mut);
+                if let Some(Item::Thought(text)) = last {
                     text.push_str(&more);
                 } else {
                     self.push(Item::Thought(more));
@@ -1351,7 +1357,8 @@ impl App {
             }
             worker::Event::Text(more) => {
                 run.phase = Phase::Answering;
-                if let Some(Item::Text(text)) = self.items.last_mut() {
+                let last = self.items.get_mut(run.shown..).and_then(<[_]>::last_mut);
+                if let Some(Item::Text(text)) = last {
                     text.push_str(&more);
                 } else {
                     self.push(Item::Text(more));
@@ -1665,6 +1672,7 @@ mod tests {
             started: Instant::now(),
             cancel: Arc::default(),
             revived: false,
+            shown: app.items.len(),
         });
     }
 
@@ -1744,6 +1752,9 @@ mod tests {
     async fn shows_what_an_agent_waits_for() {
         let mut app = app("waiting");
         run(&mut app);
+        // An earlier step that only thought belongs to that step.
+        app.handle(Msg::Agent(worker::Event::Thought("Vorher".into())));
+        app.handle(Msg::Agent(worker::Event::Step(2)));
         app.handle(Msg::Agent(worker::Event::Waiting(Wait::Model)));
         assert!(text(&mut app, 80, 24).contains("wartet aufs Modell"));
         app.handle(Msg::Agent(worker::Event::Thought("Hm".into())));
@@ -1756,6 +1767,7 @@ mod tests {
         let screen = text(&mut app, 80, 24);
         assert!(!screen.contains("Ich beg"), "{screen}");
         assert!(screen.contains("▌ Baue etwas") && screen.contains("liest den Kontext"));
+        assert!(matches!(&app.items[..], [Item::User(_), Item::Thought(t)] if t == "Vorher"));
 
         app.handle(Msg::Agent(worker::Event::Call {
             id: 1,
