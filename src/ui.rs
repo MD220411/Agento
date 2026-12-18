@@ -355,6 +355,7 @@ impl App {
         };
         let data = setup.space.as_ref().ok().map(|s| s.data().to_path_buf());
         let tools = Tools::new(setup.root.clone(), &setup.limits, setup.sandbox);
+        tools.fence_as(&setup.isolation);
         let tools = tools.queue(queue.clone());
         let lane = Lane::new(setup.root.clone(), tools, setup.space, tx.clone());
         App {
@@ -462,6 +463,7 @@ impl App {
             None => None,
         };
         let tools = Tools::new(self.root.clone(), &self.limits, sandbox.map(Arc::new));
+        tools.fence_as(&self.isolation);
         let tools = tools.queue(self.queue.clone());
         Ok(Lane::new(
             self.root.clone(),
@@ -660,6 +662,7 @@ impl App {
             Ok(new) => {
                 let old = lane.tools.sandbox();
                 lane.tools.set_sandbox(new.map(Arc::new));
+                lane.tools.fence_as(&self.isolation);
                 lane.prepare(old);
             }
             Err(e) => lane.note(&e.to_string(), Ink::Red),

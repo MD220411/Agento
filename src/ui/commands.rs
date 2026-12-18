@@ -3,7 +3,7 @@
 use super::screen::{self, Ink};
 use super::{view, App, Link, View};
 use crate::config::{self, Endpoint, Isolation, Runtime, ToolMode};
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Fence, Sandbox};
 use crate::server;
 use std::path::PathBuf;
 
@@ -146,7 +146,8 @@ impl App {
                     network: Some(arg == "an"),
                     ..self.isolation.clone()
                 };
-                if self.lane().tools.sandbox().is_none() {
+                let tools = &self.lane().tools;
+                if tools.sandbox().is_none() && tools.fence().is_none() {
                     let text = "Ohne Container gilt das nicht: Befehle haben deine Rechte.";
                     self.note(text, Ink::Copper);
                 } else if self.isolate(wanted) {
@@ -164,7 +165,12 @@ impl App {
                     ..self.isolation.clone()
                 };
                 if self.isolate(wanted) {
-                    let text = format!("Container für Befehle: {arg}.{later}");
+                    let found = Sandbox::find(&self.root, &self.lane().work, &self.isolation);
+                    let fenced = arg == "an" && matches!(found, Ok(None));
+                    let text = match fenced {
+                        true => format!("Befehle laufen mit bwrap abgeschirmt.{later}"),
+                        false => format!("Container für Befehle: {arg}.{later}"),
+                    };
                     self.note(&text, Ink::Orange);
                 }
             }
@@ -246,8 +252,13 @@ impl App {
                 return false;
             }
         };
-        if new.is_none() && isolation.runtime != Some(Runtime::None) {
-            self.note("Dafür braucht Agento Podman oder Docker.", Ink::Copper);
+        let fenced = Fence::find(&isolation, new.is_some()).is_some();
+        if new.is_none() && !fenced && isolation.runtime != Some(Runtime::None) {
+            let text = match cfg!(target_os = "linux") {
+                true => "Dafür braucht Agento Podman, Docker oder bwrap.",
+                false => "Dafür braucht Agento Podman oder Docker.",
+            };
+            self.note(text, Ink::Copper);
             return false;
         }
         if new.is_none() && self.lanes.len() > 1 {

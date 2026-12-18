@@ -133,6 +133,8 @@ pub struct Isolation {
 pub enum Runtime {
     Podman,
     Docker,
+    /// No container, but Bubblewrap around every command. Linux only.
+    Bwrap,
     /// Run commands directly, with the rights of the user.
     None,
 }

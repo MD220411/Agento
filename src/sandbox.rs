@@ -1,4 +1,5 @@
-//! Runs shell commands in a container that sees nothing but the project.
+//! Runs shell commands in a container that sees nothing but the project,
+//! or, where there is no program for containers, behind a `Fence`.
 //!
 //! The container's main program only waits for the end of its input, and that
 //! is tied to Agento. However Agento ends, the container ends with it.
@@ -9,7 +10,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -109,7 +110,7 @@ impl Sandbox {
     /// Nothing if it is switched off or there is no program for containers.
     pub fn find(project: &Path, work: &Path, wanted: &Isolation) -> config::Result<Option<Self>> {
         let (name, program) = match wanted.runtime {
-            Some(Runtime::None) => return Ok(None),
+            Some(Runtime::None | Runtime::Bwrap) => return Ok(None),
             Some(runtime) => {
                 let name = match runtime {
                     Runtime::Docker => "docker",
@@ -547,6 +548,142 @@ fn is_absent(git: &Path) -> bool {
     }
 }
 
+/// Keeps commands apart from the rest of the computer without a container,
+/// with Bubblewrap on Linux. They see the programs and files of the
+/// computer, but write only where the agent works, do not get to the keys
+/// of the user and reach no network unless that is allowed. This protects
+/// less than a container, which shows nothing but the project.
+#[derive(Clone)]
+pub struct Fence {
+    program: PathBuf,
+    network: bool,
+}
+
+/// What every fenced command starts with. `/tmp` is its own, so that it
+/// finds nothing other programs have left there.
+const FENCE: &[&str] = &[
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+    "--tmpfs",
+    "/tmp",
+    "--unshare-pid",
+    "--die-with-parent",
+    // Without its own session it could type into the terminal of Agento.
+    "--new-session",
+];
+
+/// Folders and files at home that hold keys and logins.
+const SECRETS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".config/gh",
+    ".config/gcloud",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials.toml",
+];
+
+/// Parts of the names of variables that hold keys and logins.
+const SECRET_NAMES: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "API_KEY", "SSH_AUTH_SOCK"];
+
+impl Fence {
+    /// Nothing if commands run in a container, if the user wants no
+    /// protection, or if Bubblewrap is missing or not allowed to work here.
+    pub fn find(wanted: &Isolation, contained: bool) -> Option<Fence> {
+        let wants = matches!(wanted.runtime, None | Some(Runtime::Bwrap));
+        if contained || !wants || !cfg!(target_os = "linux") {
+            return None;
+        }
+        // Some systems install it but forbid what it needs, so try it.
+        static USABLE: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let usable = USABLE.get_or_init(|| {
+            let program = find_program("bwrap")?;
+            let mut probe = std::process::Command::new(&program);
+            probe.args(FENCE).args(["--unshare-net", "true"]);
+            probe.stdin(Stdio::null()).stdout(Stdio::null());
+            let works = probe.stderr(Stdio::null()).status();
+            works
+                .is_ok_and(|status| status.success())
+                .then_some(program)
+        });
+        Some(Fence {
+            program: usable.clone()?,
+            network: wanted.network.unwrap_or(false),
+        })
+    }
+
+    pub fn has_network(&self) -> bool {
+        self.network
+    }
+
+    /// What Bubblewrap is told before the command: `root` and `scratch`
+    /// can be written, the keys under `home` and the sockets of the user's
+    /// other programs are hidden.
+    fn args(&self, root: &Path, scratch: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
+        let mut args: Vec<PathBuf> = FENCE.iter().map(PathBuf::from).collect();
+        let mut add = |parts: &[&Path]| args.extend(parts.iter().map(PathBuf::from));
+        if !self.network {
+            add(&["--unshare-net".as_ref()]);
+        }
+        let secrets = SECRETS.iter().filter_map(|name| Some(home?.join(name)));
+        // Through a socket, a command could have the user's other programs
+        // act for it: the agent for keys, or the service for containers.
+        let sockets = ["/run/user", "/run/docker.sock"].map(PathBuf::from);
+        for path in secrets.chain(sockets) {
+            // What is there may be a link, and hiding that would fail.
+            let Ok(real) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            match real.is_dir() {
+                true => add(&["--tmpfs".as_ref(), &real]),
+                false => add(&["--ro-bind".as_ref(), "/dev/null".as_ref(), &real]),
+            }
+        }
+        for place in [Some(root), scratch].into_iter().flatten() {
+            add(&["--bind".as_ref(), place, place]);
+        }
+        // As in a container: hooks and settings there would run later with
+        // the rights of the user.
+        let git = root.join(".git");
+        if git.exists() {
+            add(&["--ro-bind".as_ref(), &git, &git]);
+        }
+        add(&["--chdir".as_ref(), root]);
+        args
+    }
+
+    /// A command that runs a line of the model's with `shell` behind the
+    /// fence.
+    pub fn shell(&self, shell: &Path, line: &str, root: &Path, scratch: Option<&Path>) -> Command {
+        let mut cmd = Command::new(&self.program);
+        // Own process group, so a timeout can stop everything it started.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        cmd.args(self.args(root, scratch, home.as_deref()));
+        cmd.arg("--").arg(shell).arg("-c").arg(line);
+        cmd.env("TMPDIR", scratch.unwrap_or(Path::new("/tmp")));
+        for (name, _) in std::env::vars_os() {
+            let upper = name.to_string_lossy().to_uppercase();
+            if SECRET_NAMES.iter().any(|part| upper.contains(part)) {
+                cmd.env_remove(name);
+            }
+        }
+        cmd
+    }
+}
+
 fn find_program(name: &str) -> Option<PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -563,6 +700,108 @@ fn find_program(name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::tools::temp_project;
+
+    #[test]
+    fn a_fence_lets_write_only_where_the_agent_works() {
+        let home = temp_project("fence-args");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".netrc"), "login").unwrap();
+        let root = home.join("copy");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let scratch = home.join("tmp");
+        let fence = Fence {
+            program: "bwrap".into(),
+            network: false,
+        };
+        let args = fence.args(&root, Some(&scratch), Some(&home));
+        let args: Vec<String> = args.iter().map(|arg| arg.display().to_string()).collect();
+        let has = |part: &[&Path]| {
+            let part: Vec<String> = part.iter().map(|arg| arg.display().to_string()).collect();
+            args.windows(part.len()).any(|window| window == part)
+        };
+        let real = |path: PathBuf| std::fs::canonicalize(path).unwrap();
+        assert!(args.starts_with(&["--ro-bind".to_string(), "/".into(), "/".into()]));
+        assert!(has(&["--unshare-net".as_ref()]));
+        assert!(has(&["--tmpfs".as_ref(), &real(home.join(".ssh"))]));
+        let netrc = real(home.join(".netrc"));
+        assert!(has(&["--ro-bind".as_ref(), "/dev/null".as_ref(), &netrc]));
+        assert!(has(&["--bind".as_ref(), &root, &root]));
+        assert!(has(&["--bind".as_ref(), &scratch, &scratch]));
+        let git = root.join(".git");
+        assert!(has(&["--ro-bind".as_ref(), &git, &git]));
+        // Keys that are not there are not named: hiding them would fail.
+        assert!(!args.iter().any(|arg| arg.contains(".gnupg")));
+        // What can be written comes after what is hidden.
+        let place = |name: &str| args.iter().position(|arg| arg == name).unwrap();
+        assert!(place("--bind") > place("--tmpfs") && place("--chdir") > place("--bind"));
+
+        let open = Fence {
+            network: true,
+            ..fence
+        };
+        let args = open.args(&root, None, None);
+        assert!(!args.iter().any(|arg| arg.as_os_str() == "--unshare-net"));
+    }
+
+    #[test]
+    fn a_fence_is_only_for_commands_without_a_container() {
+        let wanted = |runtime| Isolation {
+            runtime,
+            ..Isolation::default()
+        };
+        assert!(Fence::find(&wanted(None), true).is_none());
+        assert!(Fence::find(&wanted(Some(Runtime::None)), false).is_none());
+        assert!(Fence::find(&wanted(Some(Runtime::Podman)), false).is_none());
+    }
+
+    /// Needs a Linux on which Bubblewrap works.
+    #[tokio::test]
+    #[ignore]
+    async fn fenced_commands_write_only_where_the_agent_works() {
+        let home = temp_project("fence-run");
+        let (root, scratch) = (home.join("copy"), home.join("tmp"));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(home.join("outside.txt"), "old").unwrap();
+        let wanted = Isolation {
+            runtime: Some(Runtime::Bwrap),
+            ..Isolation::default()
+        };
+        let fence = Fence::find(&wanted, false).expect("bwrap works here");
+        // The home folder is outside of the fence's own `/tmp`. What is
+        // written next to the copy lands there and not on the computer.
+        let line = "pwd; echo in > in.txt; echo tmp > \"$TMPDIR/t.txt\"; \
+            echo new > ../outside.txt; \
+            touch \"$HOME/.agento-fence-test\" 2>/dev/null || echo home refused; \
+            echo hook > .git/hook 2>/dev/null || echo git refused; \
+            grep -c : /proc/net/dev";
+        let mut cmd = fence.shell(Path::new("sh"), line, &root, Some(&scratch));
+        let output = cmd.output().await.unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(text.starts_with(&root.display().to_string()), "{text}");
+        assert!(
+            text.contains("home refused") && text.contains("git refused"),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().last(),
+            Some("1"),
+            "no network but its own: {text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("in.txt")).unwrap(),
+            "in\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("t.txt")).unwrap(),
+            "tmp\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("outside.txt")).unwrap(),
+            "old"
+        );
+    }
 
     fn sandbox(name: &str) -> Sandbox {
         let project = temp_project(name);

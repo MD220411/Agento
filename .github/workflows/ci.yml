@@ -19,11 +19,14 @@ jobs:
       - uses: actions/checkout@v7
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - name: Run commands in real containers
+      - name: Run commands in real containers and behind Bubblewrap
         if: runner.os == 'Linux'
         env:
           AGENTO_TEST_IMAGE: docker.io/library/debian:stable-slim
+        # Bubblewrap needs user namespaces, which Ubuntu forbids by default.
         run: |
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           AGENTO_TEST_RUNTIME=podman cargo test --locked -- --ignored
           AGENTO_TEST_RUNTIME=docker cargo test --locked -- --ignored
       - run: cargo fmt --check
