@@ -18,7 +18,12 @@ pub async fn run(check_only: bool) -> Result<()> {
     )) {
         return Err("Für dieses System gibt es keine fertigen Programme".into());
     }
-    let http = reqwest::Client::builder().user_agent("agento").build()?;
+    // A download that stalls would otherwise wait forever.
+    let http = reqwest::Client::builder()
+        .user_agent("agento")
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()?;
     let release: Value = http
         .get(format!(
             "https://api.github.com/repos/{REPO}/releases/latest"
@@ -46,11 +51,7 @@ pub async fn run(check_only: bool) -> Result<()> {
     let sums = get("SHA256SUMS").await?.error_for_status()?.text().await?;
     let binary = get(ASSET).await?.error_for_status()?.bytes().await?;
     let expected = checksum(&sums, ASSET).ok_or("Für dieses Programm fehlt die Prüfsumme")?;
-    let actual: String = Sha256::digest(&binary)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if actual != expected {
+    if format!("{:x}", Sha256::digest(&binary)) != expected {
         return Err("Die Prüfsumme stimmt nicht; nichts wurde geändert".into());
     }
     let exe = std::env::current_exe()?.canonicalize()?;
@@ -80,22 +81,33 @@ fn checksum<'a>(sums: &'a str, file: &str) -> Option<&'a str> {
 /// working program in place.
 fn replace(exe: &Path, binary: &[u8]) -> std::io::Result<()> {
     let new = exe.with_extension("new");
-    std::fs::write(&new, binary)?;
+    let result = swap(exe, &new, binary);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    result
+}
+
+fn swap(exe: &Path, new: &Path, binary: &[u8]) -> std::io::Result<()> {
+    std::fs::write(new, binary)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o755))?;
     }
     // Windows cannot overwrite a running program, but it can rename it.
     if cfg!(windows) {
-        let old = exe.with_extension("old");
-        let _ = std::fs::remove_file(&old);
+        let mut old = exe.with_extension("old");
+        // The one of the previous update may still run.
+        if std::fs::remove_file(&old).is_err() && old.exists() {
+            old = exe.with_extension(format!("old-{}", std::process::id()));
+        }
         std::fs::rename(exe, &old)?;
-        return std::fs::rename(&new, exe).inspect_err(|_| {
+        return std::fs::rename(new, exe).inspect_err(|_| {
             let _ = std::fs::rename(&old, exe);
         });
     }
-    std::fs::rename(&new, exe)
+    std::fs::rename(new, exe)
 }
 
 #[cfg(test)]

@@ -17,6 +17,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 const MAX_MATCHES: usize = 50;
 const MAX_SEARCH_FILE: u64 = 1_000_000;
+/// Larger files are read with commands, in parts.
+const MAX_READ_FILE: u64 = 20_000_000;
 
 type ToolResult = Result<String, String>;
 
@@ -281,8 +283,7 @@ impl Tools {
 
     fn save(&self, path: &Path, name: &str, content: &str) -> Result<(), String> {
         // Checked again now that its folder exists, whatever that is called.
-        let folder = path.parent().and_then(|dir| dir.canonicalize().ok());
-        if folder.is_some_and(|dir| dir.components().any(|c| is_git(c.as_os_str()))) {
+        if self.in_git(path) {
             return Err(format!("{name}: .git is read-only"));
         }
         std::fs::write(path, content).map_err(|e| format!("{name}: {e}"))
@@ -367,29 +368,48 @@ impl Tools {
     /// Whether a path stays in the project when links are followed. A command
     /// in the container can create links to anywhere.
     fn is_inside(&self, path: &Path) -> bool {
+        self.real(path).is_some()
+    }
+
+    /// Where the part of a path that exists leads, relative to the project,
+    /// with links followed. None if it leads out of the project.
+    fn real(&self, path: &Path) -> Option<PathBuf> {
         let mut existing = path;
         while existing.symlink_metadata().is_err() {
-            match existing.parent() {
-                Some(parent) => existing = parent,
-                None => return false,
-            }
+            existing = existing.parent()?;
         }
-        match (existing.canonicalize(), self.root().canonicalize()) {
-            (Ok(path), Ok(root)) => path.starts_with(root),
-            _ => false,
-        }
+        let (path, root) = (
+            existing.canonicalize().ok()?,
+            self.root().canonicalize().ok()?,
+        );
+        path.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+
+    /// Whether a path is in Git's folder, by its name or where links lead.
+    fn in_git(&self, path: &Path) -> bool {
+        let root = self.root();
+        let named = path.strip_prefix(&root).unwrap_or(path).to_path_buf();
+        let real = self.real(path);
+        [Some(named), real]
+            .iter()
+            .flatten()
+            .any(|p| p.components().any(|c| is_git(c.as_os_str())))
     }
 
     /// Like `resolve`, for a file that is to be changed. Git runs programs
     /// that are named in its folder, so nothing may be changed there.
     fn writable(&self, name: &str) -> Result<PathBuf, String> {
         let path = self.resolve(name)?;
-        let root = self.root();
-        let inner = path.strip_prefix(&root).unwrap_or(&path);
-        if inner.components().any(|c| is_git(c.as_os_str())) {
+        if self.in_git(&path) {
             return Err(format!("{name}: .git is read-only"));
         }
-        if is_protected(&self.protected, &inner.to_string_lossy()) {
+        // By its name or where links lead, as with Git's folder.
+        let real = self
+            .real(&path)
+            .map(|real| real.to_string_lossy().into_owned());
+        let names = [Some(self.relative(&path)), real];
+        let mut names = names.iter().flatten();
+        if names.any(|name| is_protected(&self.protected, name)) {
             return Err(format!(
                 "{name} is protected by the project and cannot be changed"
             ));
@@ -399,8 +419,13 @@ impl Tools {
 
     fn read(&self, args: &Value) -> ToolResult {
         let name = text(args, "path")?;
-        let content =
-            std::fs::read_to_string(self.resolve(name)?).map_err(|e| format!("{name}: {e}"))?;
+        let path = self.resolve(name)?;
+        if path.metadata().is_ok_and(|m| m.len() > MAX_READ_FILE) {
+            return Err(format!(
+                "{name} is too large; read parts with shell commands"
+            ));
+        }
+        let content = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
         let start = number(args, "start").unwrap_or(1).max(1) as usize;
         let limit = number(args, "limit").unwrap_or(200).max(1) as usize;
         let total = content.lines().count();
@@ -436,6 +461,11 @@ impl Tools {
             content.push('\n');
         }
         let path = self.writable(name)?;
+        // A file with CRLF keeps it, as with `edit`.
+        let old = std::fs::read(&path).unwrap_or_default();
+        if old.windows(2).any(|pair| pair == b"\r\n") && !content.contains("\r\n") {
+            content = content.replace('\n', "\r\n");
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
         }
@@ -482,7 +512,12 @@ impl Tools {
         let names = matches!(&args["names"], Value::Bool(true)) || args["names"] == "true";
         let mut out = String::new();
         let mut hits = 0;
+        // Hidden files count, such as .github; .gitignore counts also where
+        // a copy has no repository.
         let walk = WalkBuilder::new(&dir)
+            .hidden(false)
+            .require_git(false)
+            .filter_entry(|entry| entry.file_name() != ".git")
             .sort_by_file_name(|a, b| a.cmp(b))
             .build();
         for entry in walk.flatten() {
@@ -887,6 +922,21 @@ mod tests {
             t.run("read", &Ok(json!({"path": "inner"}))).await,
             "1\tok\n"
         );
+        // A command may link to Git's folder, which then runs what it names.
+        std::fs::create_dir(t.root().join(".git")).unwrap();
+        std::fs::write(t.root().join(".git/config"), "a\n").unwrap();
+        symlink(".git/config", t.root().join("config")).unwrap();
+        symlink(".git", t.root().join("git")).unwrap();
+        for name in ["config", "git/hooks/pre-commit"] {
+            let args = json!({"path": name, "content": "x"});
+            let write = t.run("write", &Ok(args)).await;
+            assert!(write.contains("read-only"), "{name}: {write}");
+        }
+        let args = json!({"path": "config", "old": "a", "new": "b"});
+        assert!(t.run("edit", &Ok(args)).await.contains("read-only"));
+        assert!(!t.root().join(".git/hooks").exists());
+        let config = std::fs::read_to_string(t.root().join(".git/config"));
+        assert_eq!(config.unwrap(), "a\n");
     }
 
     fn container(project: &Path, work: &Path) -> Arc<Sandbox> {
@@ -1009,8 +1059,17 @@ mod tests {
         std::fs::create_dir_all(t.root().join("src")).unwrap();
         std::fs::write(t.root().join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(t.root().join("notes.md"), "nothing\n").unwrap();
+        // Without a repository: hidden files count, ignored ones and Git's do not.
+        for folder in [".github", "target", ".git"] {
+            std::fs::create_dir_all(t.root().join(folder)).unwrap();
+            std::fs::write(t.root().join(folder).join("x.rs"), "fn x() {}\n").unwrap();
+        }
+        std::fs::write(t.root().join(".gitignore"), "target/\n").unwrap();
         let out = t.run("search", &Ok(json!({"pattern": "fn \\w+"}))).await;
-        assert_eq!(out, "src/main.rs:1: fn main() {}\n");
+        assert_eq!(
+            out,
+            ".github/x.rs:1: fn x() {}\nsrc/main.rs:1: fn main() {}\n"
+        );
         let out = t
             .run("search", &Ok(json!({"pattern": "\\.md$", "names": true})))
             .await;

@@ -120,6 +120,19 @@ impl Host {
                 waits -= 1;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // Otherwise it would be waited for forever on the wrong port.
+            let other = setting(&ep.start, &["--port"], "PORT").filter(|p| *p != port.to_string());
+            if let Some(other) = other {
+                let text = format!(
+                    "Der Startbefehl wählt Port {other}, die Adresse ist aber {}",
+                    ep.url
+                );
+                ep.start.clear();
+                return Err(Failure {
+                    text,
+                    absent: false,
+                });
+            }
             if !listening(port).await {
                 let started = self.start(&ep.start);
                 *server = Some(started.map_err(|text| {
@@ -279,9 +292,7 @@ async fn answering(port: u16) -> Option<String> {
 
 /// The port a command of llama.cpp chooses, if it chooses one.
 fn port_of(command: &[String]) -> Option<u16> {
-    let mut arguments = command.iter();
-    let variable = arguments.find_map(|a| a.strip_prefix("LLAMA_ARG_PORT="));
-    option(command, &["--port"]).or(variable)?.parse().ok()
+    setting(command, &["--port"], "PORT")?.parse().ok()
 }
 
 /// The address of the server without the part for the OpenAI API.
@@ -330,9 +341,7 @@ async fn props(ep: &Endpoint) -> Props {
 /// reports all of it, which only the `-c` of the command tells apart from
 /// a large context of its own.
 fn shares_context(command: &[String], props: &Props) -> bool {
-    let mut arguments = command.iter();
-    let variable = arguments.find_map(|a| a.strip_prefix("LLAMA_ARG_CTX_SIZE="));
-    let size = option(command, &["-c", "--ctx-size"]).or(variable);
+    let size = setting(command, &["-c", "--ctx-size"], "CTX_SIZE");
     props.slots > 1 && size.and_then(|s| s.parse().ok()) == Some(props.context)
 }
 
@@ -395,6 +404,14 @@ fn serves(command: &[String], port: u16) -> bool {
         Some(chosen) => chosen == port,
         None => PORTS.contains(&port),
     }
+}
+
+/// A setting of llama.cpp in a command, as an option or in its variable.
+fn setting<'a>(command: &'a [String], names: &[&str], variable: &str) -> Option<&'a str> {
+    let variable = format!("LLAMA_ARG_{variable}=");
+    let mut arguments = command.iter();
+    let set = arguments.find_map(|a| a.strip_prefix(&variable));
+    option(command, names).or(set)
 }
 
 fn is_llama(program: &Path) -> bool {

@@ -6,6 +6,7 @@ use crate::ui::screen::{char_width, clean, fit, row_width, span, width, Ink, Row
 use crate::ui::{Item, State};
 use crate::worker::Stats;
 use crate::workspace::FileChange;
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// A tool call as shown in the history.
@@ -175,17 +176,18 @@ impl Call {
     /// Numbers of added and removed lines, as Git would count them: lines
     /// that were only replaced by themselves do not matter.
     fn size(&self) -> (usize, usize) {
-        let (mut added, mut removed) = (0, Vec::new());
+        let (mut added, mut removed) = (0, HashMap::<&str, usize>::new());
+        // All removed lines come first.
         for (sign, line) in self.diff() {
             if sign == '−' {
-                removed.push(line);
-            } else if let Some(same) = removed.iter().position(|old| *old == line) {
-                removed.swap_remove(same);
+                *removed.entry(line).or_default() += 1;
+            } else if let Some(same) = removed.get_mut(line).filter(|n| **n > 0) {
+                *same -= 1;
             } else {
                 added += 1;
             }
         }
-        (added, removed.len())
+        (added, removed.values().sum())
     }
 
     /// Whether the next call is more of the same and fits into one row.
@@ -349,11 +351,10 @@ pub fn call(call: &Call, columns: usize, detail: bool) -> Vec<Row> {
 
     let changes = matches!(&*call.name, "write" | "edit");
     if changes && detail {
-        let diff = call.diff().into_iter().map(|(sign, line)| {
+        push_limited(&mut rows, call.diff(), DETAILED, false, |(sign, line)| {
             let ink = if sign == '+' { Ink::Green } else { Ink::Red };
             vec![span(format!("     {sign} {}", clean(line)), ink)]
         });
-        push_limited(&mut rows, diff.collect(), DETAILED, false);
     }
     let bar = |ink| span("   │ ", ink);
     if failed {
@@ -366,35 +367,43 @@ pub fn call(call: &Call, columns: usize, detail: bool) -> Vec<Row> {
         let command = call.argument("command").trim();
         if command.contains('\n') {
             let command = clean(command);
-            let lines = command
-                .lines()
-                .map(|l| vec![bar(Ink::Gold), span(l, Ink::Gold)]);
-            push_limited(&mut rows, lines.collect(), DETAILED, false);
+            let lines = command.lines().collect();
+            push_limited(&mut rows, lines, DETAILED, false, |l| {
+                vec![bar(Ink::Gold), span(l, Ink::Gold)]
+            });
         }
         let text = clean(output);
-        let lines = text.lines().map(|l| vec![bar(ink), span(l, Ink::Cream)]);
-        push_limited(&mut rows, lines.collect(), DETAILED, false);
+        push_limited(&mut rows, text.lines().collect(), DETAILED, false, |l| {
+            vec![bar(ink), span(l, Ink::Cream)]
+        });
     } else if code.is_some() {
         // The last lines usually say what went wrong.
         let text = clean(output);
         let lines = text.lines().skip(1).filter(|l| !l.trim().is_empty());
-        let lines = lines.map(|l| vec![bar(Ink::Red), span(l, Ink::Cream)]);
-        push_limited(&mut rows, lines.collect(), 4, true);
+        push_limited(&mut rows, lines.collect(), 4, true, |l| {
+            vec![bar(Ink::Red), span(l, Ink::Cream)]
+        });
     }
     rows
 }
 
-/// Appends at most `limit` rows, from the start or the end, and says how
-/// many are missing.
-fn push_limited(rows: &mut Vec<Row>, mut more: Vec<Row>, limit: usize, end: bool) {
+/// Appends rows for at most `limit` lines, from the start or the end, and
+/// says how many are missing. Only those shown are made into rows: a file
+/// can have many thousand lines, and this runs for every frame.
+fn push_limited<T>(
+    rows: &mut Vec<Row>,
+    mut more: Vec<T>,
+    limit: usize,
+    end: bool,
+    row: impl Fn(T) -> Row,
+) {
     let hidden = more.len().saturating_sub(limit);
     if end {
-        more.drain(..hidden);
-        rows.extend(more);
+        rows.extend(more.drain(hidden..).map(row));
         return;
     }
     more.truncate(limit);
-    rows.extend(more);
+    rows.extend(more.into_iter().map(row));
     if hidden > 0 {
         rows.push(vec![span(
             format!("     … {hidden} weitere Zeilen"),
@@ -496,7 +505,8 @@ fn markdown(text: &str, columns: usize) -> Vec<Row> {
     let mut code = false;
     for line in text.lines() {
         let content = line.trim_start();
-        let depth = line.len() - content.len();
+        // Deep indentation would leave no room for the text.
+        let depth = width(&line[..line.len() - content.len()]).min(columns / 2);
         if content.starts_with("```") {
             code = !code;
             continue;

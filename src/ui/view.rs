@@ -392,7 +392,9 @@ fn notices(app: &App, columns: usize, height: usize) -> Vec<Row> {
 }
 
 fn menu(app: &App, columns: usize, height: usize) -> Vec<Row> {
-    let entries = app.menu();
+    // Model names come from the server.
+    let line = |text: &str| clean(text).replace('\n', " ");
+    let entries: Vec<_> = app.menu().iter().map(|(n, a)| (line(n), line(a))).collect();
     let first = (app.selected + 1).saturating_sub(height);
     let name_width = entries.iter().map(|(n, _)| width(n)).max().unwrap_or(0);
     entries

@@ -368,7 +368,7 @@ Tests mit 0.6 auf einem Linux-Rechner ohne Container (2026-12-18) haben gezeigt,
 - **Agento misst, das Modell berichtet nur.** Was sich zählen lässt (Zeilen, Dateien, Ergebnis der Checks), zeigt Agento selbst an. Der Bericht eines Workers ist eine Angabe, kein Urteil.
 - **Parallelität entsteht im Graphen.** Kein Modell startet Agenten. Ein Ziel wird in Aufgaben zerlegt, und der Scheduler vergibt sie an Worker.
 
-**0.6.1: ehrliche Umgebung.** Kleine Korrekturen, ohne neues Konzept.
+**0.6.1: ehrliche Umgebung** (umgesetzt 2026-12-18, noch nicht mit Qwen 4 abgenommen). Kleine Korrekturen, ohne neues Konzept.
 
 - *Serversuche:* Zuerst die laufenden llama.cpp-Prozesse des Benutzers und deren Port, dann die Standardports. Findet sich nichts, nennt die Meldung die geprüften Ports und `--url`.
 - *Shell:* Ohne Container unter Linux `bash`, wenn vorhanden, sonst `sh` mit dem Hinweis, dass es keine Bash ist. Die Tool-Beschreibung sagt, dass jeder Befehl in einer neuen Shell beginnt und `cd` nicht erhalten bleibt.
@@ -559,6 +559,7 @@ Ein einzelnes Crate mit Modulen. Ein Workspace kommt erst, wenn es einen konkret
 ```
 src/
   main.rs        CLI
+  task.rs        `agento task`: Aufgaben ohne Oberfläche
   config.rs      agento.toml
   server.rs      llama.cpp finden, starten und beenden
   model.rs       OpenAI-kompatibler Client, Slot-Begrenzung, Tool-Call-Parser
