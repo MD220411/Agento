@@ -252,6 +252,11 @@ impl Model {
         self.ep.context
     }
 
+    /// The context that the slots share, or 0 if each has its own.
+    pub fn pool(&self) -> usize {
+        self.ep.pool
+    }
+
     pub fn slots(&self) -> &Slots {
         &self.slots
     }

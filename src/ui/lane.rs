@@ -728,6 +728,13 @@ impl Lane {
         });
     }
 
+    /// Removes its folder when Agento ends, if nothing was ever asked there.
+    pub fn discard_unused(&self) {
+        if let Some(Ok(mut space)) = self.space.as_ref().map(|space| space.try_lock()) {
+            super::saved::discard_unused(&mut space);
+        }
+    }
+
     /// What stays in the terminal after closing: the history in brief.
     pub fn farewell(&self) {
         let is_task = |item: &Item| matches!(item, Item::User(_));

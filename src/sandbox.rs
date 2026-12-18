@@ -40,8 +40,9 @@ const OTHER_IMAGE: &str = "docker.io/library/python:3";
 /// Keeps packages out of the project, where those for Linux would get in the
 /// way of those for Windows. Caches for downloads are made for use by several
 /// at once, so all agents share them.
-const ENV: [(&str, &str); 8] = [
+const ENV: [(&str, &str); 9] = [
     ("LANG", "C.UTF-8"),
+    ("TMPDIR", "/tmp"),
     ("CARGO_HOME", "/var/tmp/home/.cargo"),
     ("GOPATH", "/var/tmp/home/go"),
     ("GOCACHE", "/var/tmp/home/.cache/go-build"),

@@ -141,7 +141,7 @@ Ist eine Aufgabe fertig, bleiben im Verlauf die Frage, die Antwort und die geän
 
 ### Start von llama.cpp
 
-1. Läuft schon ein Server, benutzt Agento ihn. Ohne eingestellte Adresse sucht es auf Port 8080 und 9931, den Standardports von llama.cpp.
+1. Läuft schon ein Server, benutzt Agento ihn. Ohne eingestellte Adresse sucht es auf Port 8080 und 9931, den Standardports von llama.cpp, und danach dort, wo ein laufender `llama-server` laut seinem Startbefehl lauscht.
 2. Sonst führt es den gemerkten Startbefehl aus.
 3. Ist keiner bekannt, sucht es `llama-server` und GGUF-Modelle an den üblichen Orten. Ein einziges Modell startet sofort, bei mehreren wählst du.
 
@@ -302,14 +302,14 @@ url = "http://localhost:8080/v1"
 # heavy = 2             # Befehle gleichzeitig, Standard: nach Kernen und Speicher
 
 [limits]                # optional, hier die Standardwerte
-steps = 40
+steps = 100
 shell_timeout = 120
 output_chars = 8000
 ```
 
 - Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange.
 - `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento --steps 5`.
-- Ohne Container führt Agento Befehle unter Windows mit der Bash aus Git for Windows aus, falls Git installiert ist, sonst mit `cmd`.
+- Ohne Container führt Agento Befehle unter Linux mit `bash` aus, falls vorhanden, sonst mit `sh`; unter Windows mit der Bash aus Git for Windows, falls Git installiert ist, sonst mit `cmd`. Hilfsdateien des Agenten gehören in `$TMPDIR`, einen Ordner je Agent außerhalb des Projekts.
 
 ## Entwicklung
 

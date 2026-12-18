@@ -61,7 +61,9 @@ impl Agent {
                 let in_copy = self.copy || self.tools.sandbox().is_some();
                 let mut space = space.lock().await;
                 let waited = space.waited();
+                let fresh = !space.is_open();
                 self.tools.set_root(space.begin(in_copy).await?);
+                self.tools.set_scratch(space.scratch(fresh));
                 begun = Some(waited);
             }
             let _ready = self.tools.ready();

@@ -37,6 +37,8 @@ pub struct Tools {
     waited: Mutex<Duration>,
     /// Where the agent counts as running or ready, if anywhere.
     demand: Option<Arc<Demand>>,
+    /// The agent's folder for files that do not belong in the project.
+    scratch: Mutex<Option<PathBuf>>,
 }
 
 /// How many shell commands can run at once without slowing each other down
@@ -111,7 +113,7 @@ fn definitions(shell: &str) -> Value {
         tool(
             "shell",
             &format!(
-                "Run a command with {shell}. It starts in the project root, no cd needed. Returns exit code and output."
+                "Run a command with {shell}. Every command starts in a new shell in the project root: `cd` and variables do not carry over. Put scratch files in \"$TMPDIR\", not in the project. Returns exit code and output."
             ),
             json!({
                 "command": string("Command line"),
@@ -121,9 +123,16 @@ fn definitions(shell: &str) -> Value {
         ),
         tool(
             "done",
-            "Finish the task.",
-            json!({ "summary": string("What you changed and how you verified it") }),
-            &["summary"],
+            "End the task.",
+            json!({
+                "result": {
+                    "type": "string",
+                    "enum": ["done", "failed"],
+                    "description": "`done` only if the task is complete, `failed` if it is not",
+                },
+                "summary": string("What you changed and how you verified it, or what is missing and why"),
+            }),
+            &["result", "summary"],
         ),
     ])
 }
@@ -139,6 +148,7 @@ impl Tools {
             queue: None,
             waited: Mutex::default(),
             demand: None,
+            scratch: Mutex::default(),
         }
     }
 
@@ -170,6 +180,11 @@ impl Tools {
 
     pub fn set_root(&self, root: PathBuf) {
         *self.root.lock().unwrap() = root;
+    }
+
+    /// Where commands outside a container put their scratch files.
+    pub fn set_scratch(&self, scratch: Option<PathBuf>) {
+        *self.scratch.lock().unwrap() = scratch;
     }
 
     pub fn sandbox(&self) -> Option<Arc<Sandbox>> {
@@ -471,7 +486,12 @@ impl Tools {
                 // Models tend to try a failed command again in other ways.
                 format!("no command can run until the user has fixed this: {e}")
             })?,
-            None => shell_command(command),
+            None => {
+                let mut cmd = shell_command(command);
+                let scratch = self.scratch.lock().unwrap().clone();
+                cmd.env("TMPDIR", scratch.unwrap_or_else(std::env::temp_dir));
+                cmd
+            }
         };
         // Only now, so that starting a container takes no place from others.
         // The timeout begins after it, and the place is kept to the end.
@@ -568,11 +588,17 @@ fn shell() -> &'static (PathBuf, &'static str) {
     static SHELL: OnceLock<(PathBuf, &str)> = OnceLock::new();
     SHELL.get_or_init(|| {
         if !cfg!(windows) {
-            ("sh".into(), "sh")
+            // `sh` is often dash, where the Bash that models write fails.
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut places = std::env::split_paths(&path);
+            match places.find(|dir| dir.join("bash").is_file()) {
+                Some(_) => ("bash".into(), "bash"),
+                None => ("sh".into(), "sh (POSIX only, no Bash syntax)"),
+            }
         } else if let Some(bash) = git_bash() {
             (bash, "bash (Git for Windows)")
         } else {
-            ("cmd".into(), "Windows cmd.exe, not a POSIX shell,")
+            ("cmd".into(), "Windows cmd.exe (not a POSIX shell)")
         }
     })
 }
@@ -922,6 +948,21 @@ mod tests {
             .run("search", &Ok(json!({"pattern": "\\.md$", "names": true})))
             .await;
         assert_eq!(out, "notes.md\n");
+    }
+
+    #[tokio::test]
+    async fn scratch_files_go_to_the_folder_of_the_agent() {
+        if shell().1.contains("cmd") {
+            return;
+        }
+        let t = tools("scratch");
+        let scratch = temp_project("scratch-folder");
+        t.set_scratch(Some(scratch.clone()));
+        let command = json!({"command": "echo probe > \"$TMPDIR/probe.txt\" && echo ok"});
+        let out = t.run("shell", &Ok(command)).await;
+        assert!(out.starts_with("exit code 0\n"), "{out}");
+        assert!(scratch.join("probe.txt").exists());
+        assert!(!t.root().join("probe.txt").exists());
     }
 
     #[tokio::test]

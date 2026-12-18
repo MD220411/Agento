@@ -139,6 +139,10 @@ pub struct Endpoint {
     pub tools: ToolMode,
     #[serde(default)]
     pub api_key: String,
+    /// The context that all slots share, if `context` is a share of it.
+    /// Found out from the server, never configured.
+    #[serde(skip)]
+    pub pool: usize,
 }
 
 impl Endpoint {
@@ -151,6 +155,7 @@ impl Endpoint {
             context: 0,
             tools: ToolMode::default(),
             api_key: String::new(),
+            pool: 0,
         }
     }
 }
@@ -179,7 +184,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            steps: 40,
+            steps: 100,
             shell_timeout: 120,
             output_chars: 8000,
         }

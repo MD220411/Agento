@@ -298,6 +298,10 @@ pub async fn run(mut setup: Setup) -> Result<()> {
         }
     };
     tokio::join!(app.host.stop(), close);
+    // Only now: a container sees the copy in the folder.
+    for lane in &app.lanes {
+        lane.discard_unused();
+    }
     Ok(())
 }
 

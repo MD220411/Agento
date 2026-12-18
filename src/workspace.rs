@@ -62,8 +62,8 @@ pub struct Workspace {
     state: Saved,
     /// Bytes in the project that are copied.
     size: u64,
-    /// Held as long as this exists, so that nobody else uses the folder.
-    _lock: File,
+    /// Held as long as the folder exists, so that nobody else uses it.
+    lock: Option<File>,
     /// How long this folder has waited for the project lock, in total.
     waited: Mutex<Duration>,
     /// Told when a task begins to wait for the project lock and when it has it.
@@ -187,7 +187,7 @@ impl Workspace {
             state: state.unwrap_or_default(),
             dir,
             size,
-            _lock: lock,
+            lock: Some(lock),
             waited: Mutex::default(),
             watch: None,
         };
@@ -314,6 +314,45 @@ impl Workspace {
 
     pub fn copy(&self) -> PathBuf {
         self.dir.join("copy")
+    }
+
+    /// Removes the folder if no task has ever begun in it, so that a start
+    /// that came to nothing leaves nothing behind. `talked` says that a
+    /// conversation is kept there. The workspace is of no use afterwards.
+    pub fn discard_unused(&mut self, talked: bool) {
+        let state = &self.state;
+        let used = state.base.is_some() || !state.applied.is_empty() || state.landing.is_some();
+        if talked || used || self.lock.is_none() {
+            return;
+        }
+        // The lock goes last, so that nobody takes the folder meanwhile.
+        let lock = self.dir.join("lock");
+        let entries = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        for path in entries
+            .map(|entry| entry.path())
+            .filter(|path| *path != lock)
+        {
+            let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+        }
+        let _ = std::fs::remove_file(lock);
+        self.lock = None;
+        let _ = std::fs::remove_dir(&self.dir);
+        // The folder of the project goes with its last folder.
+        if let Some(home) = self.dir.parent() {
+            let _ = std::fs::remove_dir(home);
+        }
+    }
+
+    /// The folder for files of the agent that do not belong in the project,
+    /// such as scripts to try something out. Empty for a `fresh` task; one
+    /// that is continued finds what it left there.
+    pub fn scratch(&self, fresh: bool) -> Option<PathBuf> {
+        let scratch = self.dir.join("tmp");
+        if fresh {
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+        std::fs::create_dir_all(&scratch).ok()?;
+        Some(scratch)
     }
 
     /// Forgets the finished tasks, so that a new agent in this folder never
@@ -1888,6 +1927,28 @@ mod tests {
         assert!(written.any(|content| content == text), "{text}");
         // Nothing is left behind.
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_folder_in_which_nothing_began_leaves_nothing_behind() {
+        let root = temp_project("space-unused");
+        let (project, data) = (root.join("project"), root.join("data"));
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("a.txt"), "a\n").unwrap();
+        let home = data.join(name_of(&project));
+
+        let mut space = Workspace::open(&project, &data, true).unwrap();
+        assert!(space.scratch(true).is_some_and(|scratch| scratch.is_dir()));
+        // A conversation is worth keeping, even without changes.
+        space.discard_unused(true);
+        assert!(space.dir().join("repo").exists());
+        space.discard_unused(false);
+        assert!(!home.exists(), "{:?}", std::fs::read_dir(&home).ok());
+
+        let mut space = Workspace::open(&project, &data, true).unwrap();
+        space.begin(false).await.unwrap();
+        space.discard_unused(false);
+        assert!(space.dir().join("repo").exists());
     }
 
     #[test]

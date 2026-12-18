@@ -34,7 +34,7 @@ use workspace::{FileChange, Outcome, Place, Workspace};
 ///
 /// Ohne Unterbefehl öffnet sich die Oberfläche im Terminal.
 #[derive(Parser)]
-#[command(version, args_conflicts_with_subcommands = true)]
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -50,8 +50,6 @@ enum Cmd {
         /// Was der Agent tun soll, je Aufgabe ein Text
         #[arg(required = true)]
         tasks: Vec<String>,
-        #[command(flatten)]
-        options: Options,
     },
     /// Auf die neueste Version von GitHub aktualisieren
     Update {
@@ -64,31 +62,31 @@ enum Cmd {
 #[derive(clap::Args)]
 struct Options {
     /// Projektverzeichnis
-    #[arg(long, default_value = ".")]
+    #[arg(long, global = true, default_value = ".")]
     dir: PathBuf,
     /// Konfigurationsdatei [Standard: agento.toml im Projektverzeichnis]
-    #[arg(long)]
+    #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Modellserver [Standard: aus der Konfiguration, sonst llama.cpp auf diesem Rechner]
-    #[arg(long)]
+    #[arg(long, global = true)]
     url: Option<String>,
     /// Modellname [Standard: das erste Modell, das der Server meldet]
-    #[arg(long)]
+    #[arg(long, global = true)]
     model: Option<String>,
     /// Kontextfenster je Slot in Tokens [Standard: Angabe des Servers]
-    #[arg(long)]
+    #[arg(long, global = true)]
     context: Option<usize>,
     /// Wie Tool-Aufrufe übertragen werden
-    #[arg(long, value_enum)]
+    #[arg(long, global = true, value_enum)]
     tools: Option<ToolMode>,
     /// Schrittlimit je Aufgabe (ersetzt `limits.steps` aus der Konfiguration)
-    #[arg(long)]
+    #[arg(long, global = true)]
     steps: Option<usize>,
     /// Befehlen im Container Zugriff auf das Netzwerk geben
-    #[arg(long)]
+    #[arg(long, global = true)]
     network: bool,
     /// Befehle ohne Container ausführen, mit den eigenen Rechten
-    #[arg(long, conflicts_with = "network")]
+    #[arg(long, global = true, conflicts_with = "network")]
     no_container: bool,
 }
 
@@ -100,6 +98,14 @@ impl Options {
         }
         let root: PathBuf = std::path::absolute(&self.dir)?.components().collect();
         let path = self.config.unwrap_or_else(|| root.join("agento.toml"));
+        if is_no_project(&root, &path) {
+            return Err(format!(
+                "{} ist kein Projekt, sondern dein Home-Ordner oder die Wurzel des Laufwerks. \
+                Wechsle in ein Projekt oder nenne es mit `--dir`.",
+                root.display()
+            )
+            .into());
+        }
         let config = config::load(&path)?;
         let user = config::user_dir();
         let shared = match &user {
@@ -169,6 +175,15 @@ impl Options {
     }
 }
 
+/// Whether Agento would treat all files of the user or of the drive as one
+/// project: it would read them all and keep a copy. A repository or a config
+/// there says that this is meant.
+fn is_no_project(root: &Path, config: &Path) -> bool {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let is_home = home.is_some_and(|home| Path::new(&home) == root);
+    (is_home || root.parent().is_none()) && !root.join(".git").exists() && !config.exists()
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let runtime = match tokio::runtime::Runtime::new() {
@@ -193,7 +208,7 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         None => ui::run(cli.options.setup(false)?).await,
-        Some(Cmd::Task { tasks, options }) => run_task(&tasks, options).await,
+        Some(Cmd::Task { tasks }) => run_task(&tasks, cli.options).await,
         Some(Cmd::Update { check }) => update::run(check).await,
     }
 }
@@ -374,29 +389,41 @@ async fn work(
         let heavy = exec.heavy(tools::heavy(sandbox.as_deref()));
         queue.add_permits(heavy.await);
     };
+    let searched = endpoint.url.is_empty();
     let connect = host.connect(&mut endpoint, &loading);
-    let model = tokio::select! {
+    let model: Result<Model> = tokio::select! {
         (result, prepared, (), ()) = async { tokio::join!(connect, prepared, copy, places) } => match result {
-            Ok(model) => {
-                prepared?;
-                Arc::new(model)
-            }
+            Ok(model) => prepared.map(|()| model).map_err(Into::into),
             Err(e) if e.absent => {
-                let hint = "Öffne einmal `agento`, um llama.cpp einzurichten.";
-                return Err(format!("{}. {hint}", e.text).into());
+                let elsewhere = "Läuft er woanders, nenne ihn mit `--url http://<Rechner>:<Port>/v1`. Sonst öffne";
+                let open = if searched { elsewhere } else { "Öffne" };
+                Err(format!("{}. {open} einmal `agento`, um llama.cpp einzurichten.", e.text).into())
             }
-            Err(e) => return Err(e.text.into()),
+            Err(e) => Err(e.text.into()),
         },
-        () = &mut stop => return Err("abgebrochen".into()),
+        () = &mut stop => Err("abgebrochen".into()),
     };
-    eprintln!("Modell {}, Kontext {}", model.name(), model.context());
+    let model = match model {
+        Ok(model) => Arc::new(model),
+        Err(e) => {
+            // Nothing has begun in the folder that was taken for the task.
+            if let Some(space) = &mut space {
+                ui::saved::discard_unused(space);
+            }
+            return Err(e);
+        }
+    };
     let slots = model.slots().in_use().1;
+    eprintln!("{}", describe(&model, slots));
     // Without a container, only a copy that tests ask for separates agents.
     let workers = match &space {
         Some(_) if in_copy => exec.workers(scheduler::workers(slots)),
         _ => 1,
     };
     let several = tasks.len() > 1;
+    if several {
+        eprintln!("{}", describe_agents(tasks.len(), workers, in_copy));
+    }
     if several && workers > 1 && slots == 1 {
         hint_slots(&endpoint.start, user.as_deref());
     }
@@ -444,6 +471,35 @@ async fn work(
         done = run => done,
         never = revive => match never {},
         never = cancel => match never {},
+    }
+}
+
+/// The model and what an agent gets of it, with the reason if that is less
+/// than the server reports.
+fn describe(model: &Model, slots: usize) -> String {
+    let context = match model.pool() {
+        0 => model.context().to_string(),
+        pool => format!("{} ({pool} geteilt durch {slots} Slots)", model.context()),
+    };
+    let slots = if slots == 1 {
+        "1 Slot".into()
+    } else {
+        format!("{slots} Slots")
+    };
+    format!("Modell {}, Kontext {context}, {slots}", model.name())
+}
+
+/// How many of several tasks run at once, and why not more.
+fn describe_agents(tasks: usize, workers: usize, in_copy: bool) -> String {
+    if workers > 1 {
+        format!("{tasks} Aufgaben, bis zu {workers} Agenten gleichzeitig, jeder in einer eigenen Kopie.")
+    } else if !in_copy {
+        format!(
+            "{tasks} Aufgaben nacheinander: Ohne Container arbeitet nur ein Agent, direkt im \
+            Projekt. Mit Podman oder Docker arbeiten mehrere gleichzeitig in eigenen Kopien."
+        )
+    } else {
+        format!("{tasks} Aufgaben nacheinander: Es ist nur ein Agent gleichzeitig möglich oder eingestellt.")
     }
 }
 
@@ -856,6 +912,31 @@ mod tests {
     }
 
     #[test]
+    fn options_count_before_and_after_the_subcommand() {
+        for line in [
+            ["agento", "--url", "u", "--steps", "7", "task", "a"],
+            ["agento", "task", "a", "--url", "u", "--steps", "7"],
+            ["agento", "--url", "u", "task", "a", "--steps", "7"],
+        ] {
+            let cli = Cli::try_parse_from(line).unwrap();
+            assert_eq!(cli.options.url.as_deref(), Some("u"), "{line:?}");
+            assert_eq!(cli.options.steps, Some(7), "{line:?}");
+            assert!(matches!(cli.command, Some(Cmd::Task { tasks }) if tasks == ["a"]));
+        }
+        assert!(Cli::try_parse_from(["agento", "--network", "--no-container"]).is_err());
+    }
+
+    #[test]
+    fn a_home_folder_is_no_project() {
+        let root = tools::temp_project("no-project");
+        let config = root.join("agento.toml");
+        assert!(!is_no_project(&root, &config));
+        let drive = root.ancestors().last().unwrap();
+        assert!(is_no_project(drive, &root.join("missing.toml")));
+        assert!(!is_no_project(drive, &root));
+    }
+
+    #[test]
     fn every_line_of_a_summary_carries_the_agent_number() {
         let summary = "Erledigt:\n- a.txt angelegt\r\n- Test ergänzt\n";
         assert_eq!(
@@ -929,6 +1010,38 @@ mod tests {
         let data = project.parent().unwrap().join("data");
         let folders = std::fs::read_dir(data.join(workspace::name_of(&project))).unwrap();
         assert_eq!(folders.count(), 3, "a folder for each agent");
+    }
+
+    /// `zwei` gives up, every other task writes its file.
+    fn one_gives_up(task: &str, step: usize) -> Value {
+        match task {
+            "zwei" => text_call(
+                "done",
+                json!({ "result": "failed", "summary": "geht nicht" }),
+            ),
+            _ => own_file(task, step),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_task_that_gives_up_has_not_landed() {
+        let (url, _) = fake::agents(2, 0, one_gives_up).await;
+        let (setup, project) = setup("task-gives-up", url, None);
+        let done = run(&["eins", "zwei"], setup, false).await;
+        let Done::Many(ends) = &done else {
+            panic!("{done:?}")
+        };
+        assert_eq!(ends[0], End::Landed);
+        assert_eq!(ends[1], End::Failed("geht nicht".into()));
+        assert_eq!(read(project.join("eins.txt")), "eins\n");
+        assert!(show(done).is_err());
+    }
+
+    #[test]
+    fn several_tasks_are_told_how_many_run_at_once() {
+        assert!(describe_agents(3, 4, true).contains("bis zu 4 Agenten"));
+        assert!(describe_agents(2, 1, false).contains("Ohne Container"));
+        assert!(!describe_agents(2, 1, true).contains("Container"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

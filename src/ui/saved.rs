@@ -53,6 +53,13 @@ pub fn save(folder: &Path, tasks: &[Task], items: &[Item], used: u64, text_mode:
     Workspace::set_unfinished(folder, is_unfinished(tasks));
 }
 
+/// Removes the folder of a start in which nothing was ever asked.
+pub fn discard_unused(space: &mut Workspace) {
+    let kept = space.dir().join("session.json").exists();
+    let empty = load(space.dir()).is_some_and(|saved| saved.tasks.is_empty());
+    space.discard_unused(kept && !empty);
+}
+
 /// Records a task that runs without the interface, which can then continue
 /// it if it fails.
 pub fn start(folder: &Path, text: &str, text_mode: bool) {

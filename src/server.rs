@@ -104,7 +104,11 @@ impl Host {
         }
         if ep.url.is_empty() {
             ep.url = find().await.ok_or_else(|| Failure {
-                text: "Kein Modellserver gefunden".into(),
+                text: format!(
+                    "Kein Modellserver gefunden: Auf den Ports {} und {} antwortet keiner, \
+                    und kein laufender llama-server nennt einen anderen",
+                    PORTS[0], PORTS[1]
+                ),
                 absent: true,
             })?;
         }
@@ -246,17 +250,38 @@ async fn status(url: &str) -> Option<u16> {
     Some(response.ok()?.status().as_u16())
 }
 
-/// The address of a server that already runs.
+/// The address of a server that already runs: on the usual ports, or where
+/// a llama.cpp of this user says it listens. Looking at the processes takes
+/// longer, so the usual ports come first.
 async fn find() -> Option<String> {
     for port in PORTS {
-        let url = address(port);
-        if listening(port).await {
-            if let Some(200 | 503) = status(&format!("{url}/models")).await {
-                return Some(url);
-            }
+        if let Some(url) = answering(port).await {
+            return Some(url);
+        }
+    }
+    let chosen = || processes().iter().filter_map(|c| port_of(c)).collect();
+    let chosen: Vec<u16> = tokio::task::spawn_blocking(chosen).await.ok()?;
+    for port in chosen {
+        if let Some(url) = answering(port).await {
+            return Some(url);
         }
     }
     None
+}
+
+/// The address for a port on which a model server answers.
+async fn answering(port: u16) -> Option<String> {
+    let url = address(port);
+    let answers =
+        listening(port).await && matches!(status(&format!("{url}/models")).await, Some(200 | 503));
+    answers.then_some(url)
+}
+
+/// The port a command of llama.cpp chooses, if it chooses one.
+fn port_of(command: &[String]) -> Option<u16> {
+    let mut arguments = command.iter();
+    let variable = arguments.find_map(|a| a.strip_prefix("LLAMA_ARG_PORT="));
+    option(command, &["--port"]).or(variable)?.parse().ok()
 }
 
 /// The address of the server without the part for the OpenAI API.
@@ -321,8 +346,20 @@ async fn fill(mut ep: Endpoint) -> Endpoint {
     if ep.slots == 0 {
         ep.slots = props.slots;
     }
-    if ep.context == 0 && shares_context(&ep.start, &props) {
-        ep.context = props.context / props.slots;
+    if ep.context == 0 && props.slots > 1 {
+        // Without a command of its own, that of the running server tells,
+        // so that the same server always gets the same context.
+        let command = match local_port(&ep.url).filter(|_| ep.start.is_empty()) {
+            Some(port) => {
+                let running = tokio::task::spawn_blocking(move || running(port));
+                running.await.ok().flatten().unwrap_or_default()
+            }
+            None => ep.start.clone(),
+        };
+        if shares_context(&command, &props) {
+            ep.pool = props.context;
+            ep.context = props.context / props.slots;
+        }
     }
     ep
 }
@@ -354,10 +391,8 @@ pub fn running(port: u16) -> Option<Vec<String>> {
 }
 
 fn serves(command: &[String], port: u16) -> bool {
-    let mut arguments = command.iter();
-    let variable = arguments.find_map(|a| a.strip_prefix("LLAMA_ARG_PORT="));
-    match option(command, &["--port"]).or(variable) {
-        Some(chosen) => chosen == port.to_string(),
+    match port_of(command) {
+        Some(chosen) => chosen == port,
         None => PORTS.contains(&port),
     }
 }
@@ -637,6 +672,10 @@ mod tests {
         assert!(serves(&variable, 81) && !serves(&variable, 8080));
         let default = strings(&["llama-server"]);
         assert!(serves(&default, 8080) && serves(&default, 9931) && !serves(&default, 81));
+        // Where to look for a server that is on none of the usual ports.
+        assert_eq!(port_of(&explicit), Some(81));
+        assert_eq!(port_of(&variable), Some(81));
+        assert_eq!(port_of(&default), None);
     }
 
     #[test]
