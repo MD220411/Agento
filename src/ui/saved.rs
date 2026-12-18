@@ -110,7 +110,7 @@ mod tests {
         let saved = load(&folder).unwrap();
         let (stats, _) = saved.tasks[0].figures.clone().unwrap();
         assert_eq!((stats.steps, stats.cached_tokens), (2, 0));
-        assert!(stats.slot_wait.is_zero() && stats.queue.is_zero());
+        assert!(stats.slot_wait.is_zero() && stats.queue.is_zero() && stats.lock.is_zero());
         assert_eq!(saved.items.len(), 2);
     }
 }

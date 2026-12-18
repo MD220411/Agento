@@ -3,11 +3,13 @@
 //! run side by side.
 
 use crate::config::Result;
+use crate::model::Model;
 use crate::tools::Tools;
 use crate::worker::{Emit, Session, Stats};
-use crate::workspace::{Outcome, Workspace};
+use crate::workspace::{Outcome, Place, Workspace};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Shared with the interface, which shows the changes while a task runs.
 pub type Space = Arc<tokio::sync::Mutex<Workspace>>;
@@ -51,14 +53,18 @@ impl Agent {
         emit: Emit<'_>,
         cancel: impl Future<Output = ()>,
     ) -> Result<Ran> {
-        let mut begun = false;
+        // Once the copy has begun: how long the folder had waited for the
+        // project lock before.
+        let mut begun = None;
         let work = async {
             if let Some(space) = &self.space {
                 let in_copy = self.copy || self.tools.sandbox().is_some();
-                self.tools
-                    .set_root(space.lock().await.begin(in_copy).await?);
-                begun = true;
+                let mut space = space.lock().await;
+                let waited = space.waited();
+                self.tools.set_root(space.begin(in_copy).await?);
+                begun = Some(waited);
             }
+            let _ready = self.tools.ready();
             Ok::<_, String>(self.session.run(task, emit).await)
         };
         let result = tokio::select! {
@@ -66,9 +72,9 @@ impl Agent {
             () = cancel => None,
         };
         let result = result.transpose()?;
-        let settled = match &self.space {
+        let settled = match (&self.space, begun) {
             // Otherwise a warm-up may still hold it while it copies.
-            Some(space) if begun => {
+            (Some(space), Some(waited)) => {
                 let mut space = space.lock().await;
                 // The changes of a failed task in the project itself are
                 // there anyway. With a human present they are taken over,
@@ -79,6 +85,7 @@ impl Agent {
                 } else {
                     space.pending().await
                 };
+                self.session.stats.lock = space.waited().saturating_sub(waited);
                 Some(Settled {
                     outcome,
                     open: space.is_open(),
@@ -94,11 +101,150 @@ impl Agent {
     }
 }
 
+/// How a task ended, as `agento task` reports it.
+#[derive(Debug, PartialEq)]
+pub enum End {
+    /// Done, and its changes are in the project.
+    Landed,
+    /// Done, but its changes contradict those of another in these files.
+    Conflict(Vec<String>),
+    /// Not done, and its changes wait in the copy; the reason.
+    Open(String),
+    /// Not done, and nothing of it is left open; the reason.
+    Failed(String),
+}
+
+impl Ran {
+    /// A task without a folder works in the project itself, where whatever
+    /// it changed is there anyway.
+    pub fn end(&self) -> End {
+        let reason = match &self.result {
+            Some(Ok(_)) => None,
+            Some(Err(e)) => Some(e.to_string()),
+            None => Some("abgebrochen".to_string()),
+        };
+        let outcome = self.settled.as_ref().map(|settled| &settled.outcome);
+        match (outcome, reason) {
+            (Some(Err(e)), _) => End::Failed(e.clone()),
+            (Some(Ok(outcome)), reason) => match (&outcome.place, reason) {
+                (Place::Conflict(files), _) => End::Conflict(files.clone()),
+                (Place::Copy, reason) => End::Open(reason.unwrap_or_default()),
+                (Place::Project, None) => End::Landed,
+                (Place::Project, Some(reason)) => End::Failed(reason),
+            },
+            // Without a folder, in the project itself.
+            (None, None) => End::Landed,
+            (None, Some(reason)) => End::Failed(reason),
+        }
+    }
+}
+
+/// Agents at the same time unless the user says otherwise: more agents than
+/// slots keep the model busy, but each costs a copy and a container.
+pub fn workers(slots: usize) -> usize {
+    (2 * slots).clamp(2, 8)
+}
+
+/// How many agents are running or ready, to judge how well they use the
+/// model's slots. An agent is running or ready from the start to the end of
+/// `Session::run`, except while one of its commands waits for a place in
+/// the queue for heavy commands. Waiting for the project lock happens
+/// outside `Session::run` and does not count. Waiting for a slot or for the
+/// model server does: the agent then wants the model.
+pub struct Demand {
+    model: Arc<Model>,
+    load: Mutex<Load>,
+}
+
+#[derive(Default)]
+struct Load {
+    agents: usize,
+    /// The time with at least as many agents as slots and the slot time in
+    /// it, without the current such time.
+    full: Duration,
+    busy: Duration,
+    /// When the current such time began, and the slot time until then.
+    since: Option<(Instant, Duration)>,
+}
+
+impl Demand {
+    pub fn new(model: Arc<Model>) -> Self {
+        Demand {
+            model,
+            load: Mutex::default(),
+        }
+    }
+
+    /// Counts an agent until the guard is dropped.
+    pub fn enter(&self) -> Presence<'_> {
+        self.change(true);
+        Presence {
+            demand: self,
+            present: true,
+        }
+    }
+
+    /// Stops counting an agent until the guard is dropped.
+    pub fn leave(&self) -> Presence<'_> {
+        self.change(false);
+        Presence {
+            demand: self,
+            present: false,
+        }
+    }
+
+    fn change(&self, more: bool) {
+        let mut load = self.load.lock().unwrap();
+        let slots = self.model.slots().in_use().1.max(1);
+        let was_full = load.agents >= slots;
+        if more {
+            load.agents += 1;
+        } else {
+            load.agents -= 1;
+        }
+        match (was_full, load.agents >= slots) {
+            (false, true) => load.since = Some((Instant::now(), self.model.slots().busy())),
+            (true, false) => self.close(&mut load),
+            _ => {}
+        }
+    }
+
+    /// Adds the current time with an agent for every slot.
+    fn close(&self, load: &mut Load) {
+        if let Some((since, busy)) = load.since.take() {
+            load.full += since.elapsed();
+            load.busy += self.model.slots().busy().saturating_sub(busy);
+        }
+    }
+
+    /// The time in which at least as many agents were running or ready as
+    /// there are slots, and the slot time used in it.
+    pub fn full(&self) -> (Duration, Duration) {
+        let mut load = self.load.lock().unwrap();
+        if load.since.is_some() {
+            self.close(&mut load);
+            load.since = Some((Instant::now(), self.model.slots().busy()));
+        }
+        (load.full, load.busy)
+    }
+}
+
+/// Undoes `Demand::enter` or `Demand::leave` when dropped.
+pub struct Presence<'a> {
+    demand: &'a Demand,
+    present: bool,
+}
+
+impl Drop for Presence<'_> {
+    fn drop(&mut self) {
+        self.demand.change(!self.present);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{Endpoint, Limits, ToolMode};
-    use crate::model::Model;
     use crate::tools::temp_project;
     use crate::worker::tests::{mock, text_call};
     use crate::worker::Event;
@@ -200,5 +346,48 @@ mod tests {
         assert!(ran.result.is_none() && ran.settled.is_none());
         let space = agent.space.unwrap();
         assert!(!space.lock().await.is_open());
+    }
+
+    #[tokio::test]
+    async fn a_task_knows_how_long_it_waited_for_the_project_lock() {
+        let done = text_call("done", json!({ "summary": "changed" }));
+        let (mut agent, _) = agent("run-lock", vec![write_a(), done]).await;
+        let pending = std::future::pending();
+        let ran = agent.run("Change a.", &|_| {}, pending).await.unwrap();
+        assert_eq!(ran.end(), End::Landed);
+        let space = agent.space.unwrap();
+        assert!(ran.stats.lock <= space.lock().await.waited());
+    }
+
+    #[tokio::test]
+    async fn demand_counts_the_time_with_an_agent_for_every_slot() {
+        let (url, _) = mock(Vec::new()).await;
+        let mut ep = Endpoint::new(url);
+        ep.slots = 2;
+        let model = Arc::new(Model::connect(ep, Arc::default()).await.unwrap());
+        let demand = Demand::new(model.clone());
+        let pause = Duration::from_millis(50);
+        let started = Instant::now();
+        let one = demand.enter();
+        tokio::time::sleep(pause).await;
+        assert_eq!(demand.full(), (Duration::ZERO, Duration::ZERO));
+        let two = demand.enter();
+        let slot = model.slots().try_take();
+        tokio::time::sleep(pause).await;
+        // A command of the second waits in the queue.
+        let away = demand.leave();
+        tokio::time::sleep(pause).await;
+        drop((away, slot, two, one));
+        let (full, busy) = demand.full();
+        assert!(
+            full >= pause && full + 2 * pause <= started.elapsed(),
+            "{full:?}"
+        );
+        let tolerance = Duration::from_millis(1);
+        assert!(
+            busy >= pause && busy <= full + tolerance,
+            "{busy:?} {full:?}"
+        );
+        assert_eq!(demand.full().0, full);
     }
 }

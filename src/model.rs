@@ -102,7 +102,6 @@ impl Slots {
     }
 
     /// How long slots were held so far, added up.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the utilisation comes later"))]
     pub fn busy(&self) -> Duration {
         let mut count = self.count.lock().unwrap();
         count.tick();
@@ -874,8 +873,86 @@ mod tests {
 /// Pieces of a model server for tests.
 #[cfg(test)]
 pub mod fake {
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+
+    /// Chats a server works on right now, and the most at once so far.
+    #[derive(Default, Clone, Copy, Debug)]
+    pub struct Load {
+        pub now: usize,
+        pub most: usize,
+    }
+
+    /// A llama.cpp with `slots` slots for several agents at once. It works
+    /// on all requests at the same time and answers a chat with what
+    /// `reply` gives for its task and step, counted from 1. First steps wait
+    /// until `gather` of them have come, so that so many agents have begun
+    /// before any is done. Returns the address and the load.
+    pub async fn agents<F>(slots: usize, gather: usize, reply: F) -> (String, Arc<Mutex<Load>>)
+    where
+        F: Fn(&str, usize) -> Value + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let load = Arc::new(Mutex::new(Load::default()));
+        let server = Arc::new((reply, load.clone(), watch::Sender::new(0)));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    // Asking whether the port is open sends nothing.
+                    let Some((path, body)) = read(&mut sock).await else {
+                        return;
+                    };
+                    let (reply, load, first) = &*server;
+                    let body = if path.ends_with("/models") {
+                        json!({ "data": [{ "id": "test" }] })
+                    } else if path.ends_with("/props") {
+                        json!({ "total_slots": slots })
+                    } else if path.ends_with("/chat/completions") {
+                        chat(&body, gather, reply, load, first).await
+                    } else {
+                        json!({ "status": "ok" })
+                    };
+                    answer(sock, "200 OK", &body.to_string()).await;
+                });
+            }
+        });
+        (url, load)
+    }
+
+    async fn chat(
+        body: &str,
+        gather: usize,
+        reply: &(dyn Fn(&str, usize) -> Value + Send + Sync),
+        load: &Mutex<Load>,
+        first: &watch::Sender<usize>,
+    ) -> Value {
+        let request: Value = serde_json::from_str(body).unwrap_or_default();
+        let messages = request["messages"].as_array().cloned().unwrap_or_default();
+        let task = messages.iter().find(|m| m["role"] == "user");
+        let task = task.and_then(|m| m["content"].as_str()).unwrap_or("");
+        let step = 1 + messages.iter().filter(|m| m["role"] == "assistant").count();
+        {
+            let mut load = load.lock().unwrap();
+            load.now += 1;
+            load.most = load.most.max(load.now);
+        }
+        if step == 1 {
+            first.send_modify(|n| *n += 1);
+            let _ = first.subscribe().wait_for(|n| *n >= gather).await;
+        }
+        let message = reply(task, step);
+        // Before the answer: only with it can the client send the next.
+        load.lock().unwrap().now -= 1;
+        json!({
+            "choices": [{ "message": message }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 },
+        })
+    }
 
     /// The path and body of the request on a connection, or None if the
     /// client gives up before it has sent all of it.

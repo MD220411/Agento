@@ -99,6 +99,8 @@ pub struct Stats {
     pub first_token: Duration,
     /// Prompt tokens the server took from its cache.
     pub cached_tokens: u64,
+    /// Time spent waiting for the project lock, to begin and to land.
+    pub lock: Duration,
 }
 
 /// One agent and its conversation. Later tasks build on earlier ones.

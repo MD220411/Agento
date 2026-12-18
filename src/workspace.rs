@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -53,6 +53,8 @@ pub struct Workspace {
     size: u64,
     /// Held as long as this exists, so that nobody else uses the folder.
     _lock: File,
+    /// How long this folder has waited for the project lock, in total.
+    waited: Mutex<Duration>,
 }
 
 /// What must survive the end of Agento. All strings are Git trees.
@@ -173,6 +175,7 @@ impl Workspace {
             dir,
             size,
             _lock: lock,
+            waited: Mutex::default(),
         };
         space.set_up()?;
         Ok(Some(space))
@@ -228,6 +231,18 @@ impl Workspace {
         self.dir.join("copy")
     }
 
+    /// The folder with the folders of all projects, in which `open` finds
+    /// another one for this project.
+    pub fn data(&self) -> &Path {
+        // The folder is <data>/<project>/<number>.
+        self.dir.ancestors().nth(2).unwrap_or(&self.dir)
+    }
+
+    /// How long this folder has waited for the project lock so far.
+    pub fn waited(&self) -> Duration {
+        *self.waited.lock().unwrap()
+    }
+
     /// Whether there are changes that the project does not have yet.
     pub fn is_open(&self) -> bool {
         self.state.base.is_some() && self.state.in_copy
@@ -274,6 +289,7 @@ impl Workspace {
     /// Waits until this task alone may read or change the project: first in
     /// line in this process, then against other processes.
     async fn lock_project(&self) -> Result<Held> {
+        let started = Instant::now();
         let path = self.lock_path();
         let queue = QUEUES
             .lock()
@@ -292,6 +308,7 @@ impl Workspace {
                 Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
             }
         }
+        *self.waited.lock().unwrap() += started.elapsed();
         Ok(Held {
             file,
             _queue: queue,
@@ -302,9 +319,7 @@ impl Workspace {
     /// gets the same lock, while its folders keep the names they had in 0.5.
     fn lock_path(&self) -> PathBuf {
         let real = std::fs::canonicalize(&self.project).unwrap_or_else(|_| self.project.clone());
-        // The folder is <data>/<project>/<number>.
-        let data = self.dir.ancestors().nth(2).unwrap_or(&self.dir);
-        data.join(format!("{}.lock", name_of(&real)))
+        self.data().join(format!("{}.lock", name_of(&real)))
     }
 
     /// The project as it is. Only the holder of the lock may look, so that
@@ -704,7 +719,7 @@ impl Workspace {
         };
         let mut paths = Vec::new();
         for (label, entry) in [
-            ("user", Some(ours)),
+            ("project", Some(ours)),
             ("before", base.as_ref()),
             ("agent", Some(theirs)),
         ] {
@@ -719,7 +734,7 @@ impl Workspace {
             std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
             paths.push(path.to_string_lossy().into_owned());
         }
-        let labels = ["-L", "user", "-L", "before", "-L", "agent"];
+        let labels = ["-L", "project", "-L", "before", "-L", "agent"];
         let files: Vec<&str> = paths.iter().map(String::as_str).collect();
         let args = [&["merge-file", "-p"][..], &labels, &files].concat();
         let output = self.run(Side::Merge, &args, b"").await?;
@@ -969,11 +984,13 @@ fn create_private(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-/// Whether a file still contains both versions of a place.
+/// Whether a file still contains both versions of a place. The side of
+/// the project was called `user` up to 0.5, and its conflicts may still be
+/// open.
 fn has_markers(path: &Path) -> bool {
     let content = std::fs::read(path).unwrap_or_default();
     let mut lines = content.split(|b| *b == b'\n');
-    lines.any(|line| line.trim_ascii_end() == b"<<<<<<< user")
+    lines.any(|line| matches!(line.trim_ascii_end(), b"<<<<<<< project" | b"<<<<<<< user"))
 }
 
 const NESTED: &str =
@@ -1151,7 +1168,7 @@ mod tests {
         );
         let both = t.copy("a.txt");
         assert!(
-            both.contains("<<<<<<< user\nuser\n") && both.contains("agent\n>>>>>>> agent"),
+            both.contains("<<<<<<< project\nuser\n") && both.contains("agent\n>>>>>>> agent"),
             "{both}"
         );
         assert_eq!(
@@ -1424,6 +1441,19 @@ mod tests {
         assert!(two.is_open() && has_markers(&two.copy().join("a.txt")));
     }
 
+    #[test]
+    fn open_conflicts_of_0_5_are_still_recognised() {
+        let root = temp_project("space-markers");
+        let file = root.join("a.txt");
+        for (head, marked) in [("project", true), ("user", true), ("agent", false)] {
+            write(
+                &file,
+                &format!("<<<<<<< {head}\n1\n=======\n2\n>>>>>>> agent\n"),
+            );
+            assert_eq!(has_markers(&file), marked, "{head}");
+        }
+    }
+
     #[tokio::test]
     async fn an_earlier_task_can_be_taken_back_after_a_later_one_landed() {
         let t = Test::new("space-order", &[("a.txt", "a\n")]);
@@ -1518,7 +1548,10 @@ mod tests {
         let mut two = t.agent();
         let dir = two.begin(true).await.unwrap();
         write(&dir.join("two.txt"), "new\n");
-        let wait = std::time::Duration::from_millis(400);
+        // Long enough to get to the lock before it is cancelled, also on a
+        // busy computer. Windows keeps the files of a git cancelled earlier
+        // for a moment, so that the next one fails.
+        let wait = std::time::Duration::from_millis(1500);
 
         // In this process.
         let held = t.space.lock_project().await.unwrap();

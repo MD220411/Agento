@@ -63,6 +63,13 @@ pub struct Allowed {
 }
 
 impl Allowed {
+    /// Agents at the same time. `default` counts when the user has set no
+    /// number.
+    pub fn workers(&self, default: usize) -> usize {
+        let own = self.user.workers.unwrap_or(default);
+        own.min(self.project.workers.unwrap_or(own))
+    }
+
     /// Shell commands at the same time. `default` is only asked when the
     /// user has set no number.
     pub async fn heavy(&self, default: impl std::future::Future<Output = usize>) -> usize {
@@ -315,6 +322,11 @@ mod tests {
         assert_eq!(heavy(Exec::default(), "").await, 5);
         assert_eq!(heavy(Exec::default(), "[exec]\nheavy = 2").await, 2);
         assert_eq!(heavy(Exec::default(), "[exec]\nheavy = 8").await, 5);
+        let workers = |user: Exec, project: &str| user.join(parse(project)).workers(6);
+        assert_eq!(workers(user, ""), 4);
+        assert_eq!(workers(user, "[exec]\nworkers = 2"), 2);
+        assert_eq!(workers(user, "[exec]\nworkers = 8"), 4);
+        assert_eq!(workers(Exec::default(), "[exec]\nworkers = 8"), 6);
 
         for text in [
             "[exec]\nheavvy = 2",

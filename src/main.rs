@@ -11,18 +11,24 @@ mod worker;
 mod workspace;
 
 use clap::{Parser, Subcommand};
-use config::{Config, Endpoint, Result, Runtime, ToolMode};
+use config::{Config, Endpoint, Isolation, Limits, Result, Runtime, ToolMode};
+use model::Model;
 use sandbox::Sandbox;
-use scheduler::Agent;
+use scheduler::{Agent, Demand, End, Ran, Space};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::convert::Infallible;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::Semaphore;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Notify, Semaphore};
+use tokio::task::JoinSet;
+use tools::Tools;
+use ui::screen::{span, Ink, Row};
 use ui::{view, Setup};
-use worker::{Event, Session, Wait};
-use workspace::{Outcome, Place, Workspace};
+use worker::{Event, Session, Stats, Wait};
+use workspace::{FileChange, Outcome, Place, Workspace};
 
 /// KI-Agenten, die mit lokalen Modellen Software entwickeln.
 ///
@@ -38,10 +44,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Eine Aufgabe ohne Oberfläche bearbeiten, zum Beispiel in Skripten
+    /// Aufgaben ohne Oberfläche bearbeiten, zum Beispiel in Skripten; mehrere
+    /// gleichzeitig, jede mit eigenem Agenten
     Task {
-        /// Was der Agent tun soll
-        task: String,
+        /// Was der Agent tun soll, je Aufgabe ein Text
+        #[arg(required = true)]
+        tasks: Vec<String>,
         #[command(flatten)]
         options: Options,
     },
@@ -185,7 +193,7 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         None => ui::run(cli.options.setup(false)?).await,
-        Some(Cmd::Task { task, options }) => run_task(&task, options).await,
+        Some(Cmd::Task { tasks, options }) => run_task(&tasks, options).await,
         Some(Cmd::Update { check }) => update::run(check).await,
     }
 }
@@ -214,20 +222,14 @@ pub async fn closing() {
     std::future::pending().await
 }
 
-async fn run_task(task: &str, options: Options) -> Result<()> {
+async fn run_task(tasks: &[String], options: Options) -> Result<()> {
     let setup = options.setup(true)?;
     let sandbox = setup.sandbox.clone();
-    let result = work(task, setup).await;
-    if let Some(sandbox) = sandbox {
-        sandbox.close().await;
-        sandbox.stop_machine().await;
-    }
-    println!("{}", result?);
-    Ok(())
-}
-
-async fn work(task: &str, mut setup: Setup) -> Result<String> {
-    // Cancelling here instead of by the signal stops running commands and
+    // A switch for tests only: copies without a container, where a copy
+    // separates nothing. Only this exact value counts, so that nobody sets
+    // it by accident.
+    let copies = std::env::var_os("AGENTO_TEST_COPIES").is_some_and(|value| value == "1");
+    // Cancelling there instead of by the signal stops running commands and
     // the model server too.
     let stop = async {
         tokio::select! {
@@ -235,12 +237,114 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
             () = closing() => {}
         }
     };
-    tokio::pin!(stop);
+    let result = work(tasks, setup, copies, stop).await;
+    if let Some(sandbox) = sandbox {
+        sandbox.close().await;
+        sandbox.stop_machine().await;
+    }
+    show(result?)
+}
 
-    let host = server::Host::new(setup.user);
+/// Prints the answer to one task. Fails unless all tasks have landed.
+fn show(done: Done) -> Result<()> {
+    match done {
+        Done::One(answer) => println!("{answer}"),
+        Done::Many(ends) if ends.iter().all(|end| *end == End::Landed) => {}
+        Done::Many(_) => return Err("Nicht alle Aufgaben sind gelandet.".into()),
+    }
+    Ok(())
+}
+
+/// What `agento task` has to show at the end.
+#[derive(Debug)]
+enum Done {
+    /// The answer to the one task.
+    One(String),
+    /// How each of several tasks ended, in their order.
+    Many(Vec<End>),
+}
+
+/// What the agents of `agento task` share.
+struct Shared {
+    model: Arc<Model>,
+    queue: Arc<Semaphore>,
+    /// Only with several agents.
+    demand: Option<Arc<Demand>>,
+    limits: Limits,
+    text_mode: bool,
+    /// Copies without a container, see `run_task`.
+    copies: bool,
+    /// Told when an agent waits for the model server.
+    waiting: Notify,
+    stopped: watch::Receiver<bool>,
+}
+
+impl Shared {
+    /// An agent for a task, and its folder if it has one.
+    fn agent(
+        &self,
+        root: PathBuf,
+        sandbox: Option<Arc<Sandbox>>,
+        space: Option<Workspace>,
+        task: &str,
+    ) -> (Agent, Option<PathBuf>) {
+        let tools = Tools::new(root, &self.limits, sandbox).queue(self.queue.clone());
+        let tools = Arc::new(match &self.demand {
+            Some(demand) => tools.track(demand.clone()),
+            None => tools,
+        });
+        let mut session = Session::new(
+            self.model.clone(),
+            tools.clone(),
+            self.limits.clone(),
+            false,
+        );
+        let folder = space.as_ref().map(|space| space.dir().to_path_buf());
+        if let Some(folder) = &folder {
+            ui::saved::start(folder, task, self.text_mode);
+            session.keep(ui::saved::conversation(folder));
+        }
+        let agent = Agent {
+            session,
+            tools,
+            space: space.map(|space| Arc::new(tokio::sync::Mutex::new(space))),
+            copy: self.copies,
+        };
+        (agent, folder)
+    }
+
+    /// Completes when `agento task` is cancelled.
+    async fn stopped(&self) {
+        let mut stopped = self.stopped.clone();
+        // The sender lives until all agents have ended.
+        let _ = stopped.wait_for(|stopped| *stopped).await;
+    }
+}
+
+/// Works on the tasks: one as Agento always has, several at once. `copies`
+/// allows copies without a container. Stops the tasks when `stop` completes.
+async fn work(
+    tasks: &[String],
+    setup: Setup,
+    copies: bool,
+    stop: impl Future<Output = ()>,
+) -> Result<Done> {
+    let Setup {
+        root,
+        user,
+        mut endpoint,
+        limits,
+        isolation,
+        exec,
+        sandbox,
+        space,
+        ..
+    } = setup;
+    tokio::pin!(stop);
+    let host = server::Host::new(user.clone());
     let loading = || eprintln!("llama.cpp startet …");
-    let sandbox = async {
-        match &setup.sandbox {
+    let prepared = async {
+        match &sandbox {
             Some(sandbox) => {
                 let report = |text: &str| eprintln!("{text} …");
                 sandbox.prepare(&report).await.map(|_| ())
@@ -251,9 +355,9 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
             }
         }
     };
-    let in_copy = setup.sandbox.is_some();
-    let text_mode = setup.endpoint.tools == ToolMode::Text;
-    let mut space = setup.space.ok();
+    let in_copy = sandbox.is_some() || copies;
+    let text_mode = endpoint.tools == ToolMode::Text;
+    let mut space = space.ok();
     let copy = async {
         if let Some(space) = &mut space {
             space.warm_up(in_copy).await;
@@ -263,14 +367,14 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
     // what it can carry.
     let queue = Arc::new(Semaphore::new(0));
     let places = async {
-        let heavy = setup.exec.heavy(tools::heavy(setup.sandbox.as_deref()));
+        let heavy = exec.heavy(tools::heavy(sandbox.as_deref()));
         queue.add_permits(heavy.await);
     };
-    let connect = host.connect(&mut setup.endpoint, &loading);
+    let connect = host.connect(&mut endpoint, &loading);
     let model = tokio::select! {
-        (result, sandbox, (), ()) = async { tokio::join!(connect, sandbox, copy, places) } => match result {
+        (result, prepared, (), ()) = async { tokio::join!(connect, prepared, copy, places) } => match result {
             Ok(model) => {
-                sandbox?;
+                prepared?;
                 Arc::new(model)
             }
             Err(e) if e.absent => {
@@ -282,26 +386,83 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         () = &mut stop => return Err("abgebrochen".into()),
     };
     eprintln!("Modell {}, Kontext {}", model.name(), model.context());
-    let tools = tools::Tools::new(setup.root, &setup.limits, setup.sandbox);
-    let tools = Arc::new(tools.queue(queue));
-    let mut session = Session::new(model, tools.clone(), setup.limits, false);
-    let folder = space.as_ref().map(|space| space.dir().to_path_buf());
-    if let Some(folder) = &folder {
-        ui::saved::start(folder, task, text_mode);
-        session.keep(ui::saved::conversation(folder));
-    }
-    let mut agent = Agent {
-        session,
-        tools,
-        space: space.map(|space| Arc::new(tokio::sync::Mutex::new(space))),
-        copy: false,
+    let slots = model.slots().in_use().1;
+    // Without a container, only a copy that tests ask for separates agents.
+    let workers = match &space {
+        Some(_) if in_copy => exec.workers(scheduler::workers(slots)),
+        _ => 1,
     };
+    let several = tasks.len() > 1;
+    if several && workers > 1 && slots == 1 {
+        hint_slots(&endpoint.start, user.as_deref());
+    }
+    let (stopping, stopped) = watch::channel(false);
+    let shared = Arc::new(Shared {
+        demand: several.then(|| Arc::new(Demand::new(model.clone()))),
+        model,
+        queue,
+        limits,
+        text_mode,
+        copies,
+        waiting: Notify::new(),
+        stopped,
+    });
 
+    // The first wait for the server starts our own llama.cpp again if it
+    // has ended; a foreign one is only waited for. The agents keep their
+    // connection.
+    let revive = async {
+        shared.waiting.notified().await;
+        eprintln!("Der Modellserver antwortet nicht. Agento wartet auf ihn …");
+        if host.is_running() {
+            if let Err(failure) = host.connect(&mut endpoint, &loading).await {
+                eprintln!("{}", failure.text);
+            }
+        }
+        std::future::pending::<Infallible>().await
+    };
+    let cancel = async {
+        stop.await;
+        stopping.send_replace(true);
+        std::future::pending::<Infallible>().await
+    };
+    let run = async {
+        if several {
+            let first = (sandbox, space);
+            let ends = batch(tasks, root, &isolation, first, workers, shared.clone()).await;
+            return Ok(Done::Many(ends));
+        }
+        let (mut agent, folder) = shared.agent(root, sandbox, space, &tasks[0]);
+        let ran = perform(&mut agent, &tasks[0], "", &shared).await?;
+        conclude(ran, folder.as_deref()).map(Done::One)
+    };
+    tokio::select! {
+        done = run => done,
+        never = revive => match never {},
+        never = cancel => match never {},
+    }
+}
+
+/// Several agents could work at once, but the model server has one slot.
+/// Its start command is the user's, so Agento only says what to change.
+fn hint_slots(start: &[String], user: Option<&Path>) {
+    let only = "Der Modellserver hat nur einen Slot, die Agenten warten aufeinander.";
+    match user.filter(|_| !start.is_empty()) {
+        Some(dir) => eprintln!(
+            "{only} Für mehr setze im Startbefehl in {} `-np` auf 2 oder mehr und erhöhe \
+            `-c` im selben Maß.",
+            config::user_file(dir).display()
+        ),
+        None => eprintln!("{only} Für mehr starte ihn mit `-np 2` oder mehr."),
+    }
+}
+
+/// Runs the task of an agent and prints its calls, each line after `tag`.
+async fn perform(agent: &mut Agent, task: &str, tag: &str, shared: &Shared) -> Result<Ran> {
     // Calls are printed once their result is known.
     let open = Mutex::new(HashMap::new());
-    let waiting = tokio::sync::Notify::new();
     let emit = |event| match event {
-        Event::Waiting(Wait::Server) => waiting.notify_one(),
+        Event::Waiting(Wait::Server) => shared.waiting.notify_one(),
         Event::Call { id, name, args } => {
             let call = view::Call {
                 name,
@@ -317,42 +478,46 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         } => {
             if let Some(mut call) = open.lock().unwrap().remove(&id) {
                 call.result = Some((output, elapsed));
-                ui::screen::print(&view::call(&call, 120, false));
+                ui::screen::print(&tagged(tag, view::call(&call, 120, false)));
             }
         }
         _ => {}
     };
-    // The first wait for the server starts our own llama.cpp again if it
-    // has ended; a foreign one is only waited for. The session keeps its
-    // connection.
-    let revive = async {
-        waiting.notified().await;
-        eprintln!("Der Modellserver antwortet nicht. Agento wartet auf ihn …");
-        if host.is_running() {
-            if let Err(failure) = host.connect(&mut setup.endpoint, &loading).await {
-                eprintln!("{}", failure.text);
-            }
+    agent.run(task, &emit, shared.stopped()).await
+}
+
+/// Puts the number of an agent in front of each row, if there is one.
+fn tagged(tag: &str, mut rows: Vec<Row>) -> Vec<Row> {
+    if !tag.is_empty() {
+        for row in &mut rows {
+            row.insert(0, span(tag, Ink::Tan));
         }
-        std::future::pending().await
-    };
-    let cancel = async {
-        tokio::select! {
-            () = revive => {}
-            () = &mut stop => {}
-        }
-    };
-    let ran = agent.run(task, &emit, cancel).await?;
-    let result = ran.result.unwrap_or_else(|| Err("abgebrochen".into()));
-    let stats = &ran.stats;
+    }
+    rows
+}
+
+fn print_stats(tag: &str, stats: &Stats) {
     eprintln!(
-        "{} Schritte, Modell {:.1} s, Tools {:.1} s, {} Tokens gelesen, {} geschrieben",
+        "{tag}{} Schritte, Modell {:.1} s, Tools {:.1} s, {} Tokens gelesen, {} geschrieben",
         stats.steps,
         stats.model.as_secs_f32(),
         stats.tools.as_secs_f32(),
         stats.prompt_tokens,
         stats.completion_tokens
     );
-    if let Some(folder) = &folder {
+}
+
+fn print_files(tag: &str, files: &[FileChange]) {
+    for file in files {
+        eprintln!("{tag}   {}  +{}  −{}", file.name, file.added, file.removed);
+    }
+}
+
+/// Prints the figures and changes of the one task and returns its answer.
+fn conclude(ran: Ran, folder: Option<&Path>) -> Result<String> {
+    let result = ran.result.unwrap_or_else(|| Err("abgebrochen".into()));
+    print_stats("", &ran.stats);
+    if let Some(folder) = folder {
         let outcome = match ran.settled {
             Some(settled) => settled.outcome?,
             // Cancelled before the copy began, which has changed nothing.
@@ -361,9 +526,7 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
                 place: Place::Project,
             },
         };
-        for file in &outcome.files {
-            eprintln!("   {}  +{}  −{}", file.name, file.added, file.removed);
-        }
+        print_files("", &outcome.files);
         match outcome.place {
             // Changes in the project without success: an Agento that ended
             // while it wrote them.
@@ -380,4 +543,368 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         }
     }
     result
+}
+
+/// How one of several tasks went.
+struct Report {
+    /// Its agent, or nothing if it never began.
+    number: Option<usize>,
+    end: End,
+    files: Vec<FileChange>,
+    stats: Stats,
+    /// Held until all tasks have ended, so that no later agent gets the
+    /// same number.
+    _folder: Option<Space>,
+}
+
+impl Report {
+    fn failed(number: Option<usize>, reason: String) -> Self {
+        Report {
+            number,
+            end: End::Failed(reason),
+            files: Vec::new(),
+            stats: Stats::default(),
+            _folder: None,
+        }
+    }
+}
+
+/// Works on several tasks, each with an agent of its own: up to `workers`
+/// at once, the others in their order. The first agent gets the folder and
+/// the container that are there already. Prints how each task ended and how
+/// well the agents used the model.
+async fn batch(
+    tasks: &[String],
+    root: PathBuf,
+    isolation: &Isolation,
+    first: (Option<Arc<Sandbox>>, Option<Workspace>),
+    workers: usize,
+    shared: Arc<Shared>,
+) -> Vec<End> {
+    let (started, busy) = (Instant::now(), shared.model.slots().busy());
+    let data = first.1.as_ref().map(|space| space.data().to_path_buf());
+    let sandbox = first.0.clone();
+    let mut first = Some(first);
+    let seats = Arc::new(Semaphore::new(workers));
+    let mut jobs = JoinSet::new();
+    let mut reports: Vec<Option<Report>> = tasks.iter().map(|_| None).collect();
+    for (i, task) in tasks.iter().enumerate() {
+        let seat = tokio::select! {
+            biased;
+            () = shared.stopped() => break,
+            seat = seats.clone().acquire_owned() => seat.expect("seats stay open"),
+        };
+        let place = match first.take() {
+            Some(first) => Ok(first),
+            None => place(&root, data.as_deref(), isolation, &sandbox),
+        };
+        let (sandbox, space) = match place {
+            Ok(place) => place,
+            Err(e) => {
+                eprintln!("[{}] Fehler: {e}", i + 1);
+                reports[i] = Some(Report::failed(Some(i + 1), e));
+                continue;
+            }
+        };
+        // The number of its folder, which stays the same.
+        let folder = space
+            .as_ref()
+            .and_then(|space| space.dir().file_name()?.to_str()?.parse().ok());
+        let number = folder.unwrap_or(i + 1);
+        let (task, root, shared) = (task.clone(), root.clone(), shared.clone());
+        jobs.spawn(async move {
+            let report = job(number, &task, root, sandbox, space, &shared).await;
+            drop(seat);
+            (i, report)
+        });
+    }
+    while let Some(joined) = jobs.join_next().await {
+        if let Ok((i, report)) = joined {
+            reports[i] = Some(report);
+        }
+    }
+    let reports: Vec<Report> = reports
+        .into_iter()
+        .map(|report| report.unwrap_or_else(|| Report::failed(None, "nicht begonnen".into())))
+        .collect();
+    for (report, task) in reports.iter().zip(tasks) {
+        let state = match &report.end {
+            End::Landed => "gelandet".to_string(),
+            End::Conflict(files) => format!("Konflikt in {}", files.join(", ")),
+            End::Open(reason) => format!("offen: {reason}"),
+            End::Failed(reason) => format!("gescheitert: {reason}"),
+        };
+        match report.number {
+            Some(number) => eprintln!("[{number}] {state}"),
+            None => eprintln!("{state}: {task}"),
+        }
+        let tag = report
+            .number
+            .map_or_else(String::new, |n| format!("[{n}] "));
+        print_files(&tag, &report.files);
+    }
+    let kept = |report: &Report| matches!(report.end, End::Conflict(_) | End::Open(_));
+    if reports.iter().any(kept) {
+        eprintln!("Offene Änderungen und Konflikte sind nicht im Projekt. `agento` zeigt sie.");
+    }
+    utilisation(&shared, started.elapsed(), busy, &reports);
+    reports.into_iter().map(|report| report.end).collect()
+}
+
+/// The folder and the container for one more agent. Without folders, the
+/// agents work in the project itself, one after the other.
+fn place(
+    root: &Path,
+    data: Option<&Path>,
+    isolation: &Isolation,
+    sandbox: &Option<Arc<Sandbox>>,
+) -> std::result::Result<(Option<Arc<Sandbox>>, Option<Workspace>), String> {
+    let Some(data) = data else {
+        return Ok((sandbox.clone(), None));
+    };
+    let space = Workspace::open(root, data, true)?;
+    let sandbox = match sandbox {
+        Some(_) => Sandbox::find(root, &space.copy(), isolation).map_err(|e| e.to_string())?,
+        None => None,
+    };
+    Ok((sandbox.map(Arc::new), Some(space)))
+}
+
+/// One of several tasks, from its start to the lines about how it went.
+/// Its container lives as long as the task.
+async fn job(
+    number: usize,
+    task: &str,
+    root: PathBuf,
+    sandbox: Option<Arc<Sandbox>>,
+    space: Option<Workspace>,
+    shared: &Shared,
+) -> Report {
+    let tag = format!("[{number}] ");
+    let (mut agent, folder) = shared.agent(root, sandbox.clone(), space, task);
+    let ran = perform(&mut agent, task, &tag, shared).await;
+    if let Some(sandbox) = sandbox {
+        sandbox.close().await;
+    }
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(e) => {
+            eprintln!("{tag}Fehler: {e}");
+            let failed = Report::failed(Some(number), e.to_string());
+            return Report {
+                _folder: agent.space,
+                ..failed
+            };
+        }
+    };
+    let end = ran.end();
+    print_stats(&tag, &ran.stats);
+    match &ran.result {
+        Some(Ok(answer)) => println!("{tag}{answer}"),
+        Some(Err(e)) => eprintln!("{tag}Fehler: {e}"),
+        None => {}
+    }
+    let outcome = match ran.settled {
+        Some(settled) => settled.outcome.ok(),
+        // Cancelled before the copy began, which has changed nothing.
+        None => Some(Outcome {
+            files: Vec::new(),
+            place: Place::Project,
+        }),
+    };
+    let files = outcome.map_or_else(Vec::new, |outcome| {
+        if let (Some(folder), Place::Project) = (&folder, &outcome.place) {
+            ui::saved::end(folder, end == End::Landed || !outcome.files.is_empty());
+        }
+        outcome.files
+    });
+    Report {
+        number: Some(number),
+        end,
+        files,
+        stats: ran.stats,
+        _folder: agent.space,
+    }
+}
+
+/// Prints how well the agents used the slots of the model: while at least
+/// as many were running or ready as there are slots, and over the whole
+/// run. Then what they waited for, added up.
+fn utilisation(shared: &Shared, elapsed: Duration, busy: Duration, reports: &[Report]) {
+    let slots = shared.model.slots();
+    let busy = slots.busy().saturating_sub(busy);
+    let count = slots.in_use().1.max(1) as f64;
+    let share = |busy: Duration, time: Duration| {
+        if time.is_zero() {
+            "–".to_string()
+        } else {
+            let share = busy.as_secs_f64() / (count * time.as_secs_f64());
+            format!("{:.0} %", 100.0 * share)
+        }
+    };
+    let (full, used) = shared
+        .demand
+        .as_ref()
+        .map_or_else(Default::default, |d| d.full());
+    let tokens: u64 = reports.iter().map(|r| r.stats.completion_tokens).sum();
+    let speed = tokens as f64 / elapsed.as_secs_f64().max(0.001);
+    eprintln!(
+        "Auslastung der Slots: {} bei voller Last, {} insgesamt, {speed:.1} Tokens/s",
+        share(used, full),
+        share(busy, elapsed)
+    );
+    let sum = |wait: fn(&Stats) -> Duration| {
+        let waited: Duration = reports.iter().map(|r| wait(&r.stats)).sum();
+        waited.as_secs_f32()
+    };
+    eprintln!(
+        "Gewartet: {:.1} s auf Slots, {:.1} s auf Befehle, {:.1} s auf die Übernahme",
+        sum(|s| s.slot_wait),
+        sum(|s| s.queue),
+        sum(|s| s.lock)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use config::Exec;
+    use model::fake;
+    use serde_json::{json, Value};
+    use worker::tests::text_call;
+
+    /// Step 1 writes a file named after the task, step 2 is done.
+    fn own_file(task: &str, step: usize) -> Value {
+        match step {
+            1 => text_call(
+                "write",
+                json!({ "path": format!("{task}.txt"), "content": task }),
+            ),
+            _ => text_call("done", json!({ "summary": format!("{task} fertig") })),
+        }
+    }
+
+    /// Step 1 writes the task into `a.txt`, step 2 is done.
+    fn same_line(task: &str, step: usize) -> Value {
+        match step {
+            1 => text_call("write", json!({ "path": "a.txt", "content": task })),
+            _ => text_call("done", json!({ "summary": "geändert" })),
+        }
+    }
+
+    /// `agento task` in a project with `a.txt` and a data folder of its
+    /// own, against the model server at `url`. Returns the project too.
+    fn setup(name: &str, url: String, workers: Option<usize>) -> (Setup, PathBuf) {
+        let root = tools::temp_project(name);
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("a.txt"), "a\n").unwrap();
+        let mut endpoint = Endpoint::new(url);
+        endpoint.tools = ToolMode::Text;
+        let user = Exec {
+            workers,
+            heavy: None,
+        };
+        let setup = Setup {
+            space: Workspace::open(&project, &root.join("data"), true),
+            root: project.clone(),
+            config: project.join("agento.toml"),
+            user: None,
+            endpoint,
+            limits: Limits::default(),
+            isolation: Isolation::default(),
+            exec: user.join(Exec::default()),
+            sandbox: None,
+        };
+        (setup, project)
+    }
+
+    async fn run(tasks: &[&str], setup: Setup, copies: bool) -> Done {
+        let tasks: Vec<String> = tasks.iter().map(ToString::to_string).collect();
+        let never = std::future::pending();
+        work(&tasks, setup, copies, never).await.unwrap()
+    }
+
+    fn read(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    fn all_landed(done: &Done) -> bool {
+        matches!(done, Done::Many(ends) if ends.iter().all(|end| *end == End::Landed))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn several_tasks_land_and_share_the_slots() {
+        let (url, load) = fake::agents(2, 2, own_file).await;
+        let (setup, project) = setup("task-several", url, None);
+        let tasks = ["eins", "zwei", "drei", "vier"];
+        let done = run(&tasks, setup, true).await;
+        assert!(all_landed(&done), "{done:?}");
+        for task in tasks {
+            assert_eq!(
+                read(project.join(format!("{task}.txt"))),
+                format!("{task}\n")
+            );
+        }
+        assert_eq!(load.lock().unwrap().most, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_later_of_two_changes_to_the_same_line_stops() {
+        let (url, _) = fake::agents(2, 2, same_line).await;
+        let (setup, project) = setup("task-rivals", url, None);
+        let tasks = ["eins", "zwei"];
+        let done = run(&tasks, setup, true).await;
+        let Done::Many(ends) = &done else {
+            panic!("{done:?}")
+        };
+        let first = ends.iter().position(|end| *end == End::Landed);
+        let first = first.unwrap_or_else(|| panic!("{ends:?}"));
+        assert_eq!(ends[1 - first], End::Conflict(vec!["a.txt".into()]));
+        assert_eq!(read(project.join("a.txt")), format!("{}\n", tasks[first]));
+        assert!(show(done).is_err());
+        // Its folder keeps the conflict for the next start.
+        let data = project.parent().unwrap().join("data");
+        let folders = std::fs::read_dir(data.join(workspace::name_of(&project))).unwrap();
+        let kept = folders.flatten().map(|entry| entry.path()).any(|folder| {
+            let marked = read(folder.join("copy").join("a.txt")).contains("<<<<<<< project");
+            marked && Workspace::is_unfinished(&folder)
+        });
+        assert!(kept);
+    }
+
+    #[tokio::test]
+    async fn one_task_works_as_before() {
+        let (url, _) = fake::agents(1, 0, own_file).await;
+        let (setup, project) = setup("task-one", url, None);
+        let done = run(&["eins"], setup, false).await;
+        assert!(
+            matches!(&done, Done::One(answer) if answer == "eins fertig"),
+            "{done:?}"
+        );
+        assert_eq!(read(project.join("eins.txt")), "eins\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_worker_runs_the_tasks_one_after_another() {
+        let (url, load) = fake::agents(2, 0, own_file).await;
+        let (setup, project) = setup("task-serial", url, Some(1));
+        let done = run(&["eins", "zwei", "drei"], setup, true).await;
+        assert!(all_landed(&done), "{done:?}");
+        assert_eq!(read(project.join("drei.txt")), "drei\n");
+        assert_eq!(load.lock().unwrap().most, 1);
+        let data = project.parent().unwrap().join("data");
+        let folders = std::fs::read_dir(data.join(workspace::name_of(&project))).unwrap();
+        assert_eq!(folders.count(), 3, "a folder for each agent");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn without_a_container_the_tasks_take_turns_in_the_project() {
+        let (url, load) = fake::agents(2, 0, own_file).await;
+        let (setup, project) = setup("task-direct", url, None);
+        let done = run(&["eins", "zwei"], setup, false).await;
+        assert!(all_landed(&done), "{done:?}");
+        assert_eq!(read(project.join("zwei.txt")), "zwei\n");
+        assert_eq!(load.lock().unwrap().most, 1);
+    }
 }

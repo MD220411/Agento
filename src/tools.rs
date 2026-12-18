@@ -1,5 +1,6 @@
 use crate::config::Limits;
 use crate::sandbox::{self, Guard, Sandbox};
+use crate::scheduler::{Demand, Presence};
 use crate::tree::Tree;
 use ignore::WalkBuilder;
 use regex::Regex;
@@ -34,6 +35,8 @@ pub struct Tools {
     queue: Option<Arc<Semaphore>>,
     /// How long commands have waited for a place, in total.
     waited: Mutex<Duration>,
+    /// Where the agent counts as running or ready, if anywhere.
+    demand: Option<Arc<Demand>>,
 }
 
 /// How many shell commands can run at once without slowing each other down
@@ -135,6 +138,7 @@ impl Tools {
             max_out: limits.output_chars,
             queue: None,
             waited: Mutex::default(),
+            demand: None,
         }
     }
 
@@ -142,6 +146,17 @@ impl Tools {
     pub fn queue(mut self, queue: Arc<Semaphore>) -> Self {
         self.queue = Some(queue);
         self
+    }
+
+    /// Counts the agent in the demand for the model while it works.
+    pub fn track(mut self, demand: Arc<Demand>) -> Self {
+        self.demand = Some(demand);
+        self
+    }
+
+    /// The agent counts as running or ready until the guard is dropped.
+    pub fn ready(&self) -> Option<Presence<'_>> {
+        self.demand.as_deref().map(Demand::enter)
     }
 
     /// How long commands have waited for a place so far.
@@ -437,6 +452,7 @@ impl Tools {
         }
         waiting();
         let started = Instant::now();
+        let _away = self.demand.as_deref().map(Demand::leave);
         let place = queue.acquire().await.ok();
         *self.waited.lock().unwrap() += started.elapsed();
         place
