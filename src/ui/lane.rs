@@ -1,0 +1,646 @@
+//! One agent in the interface: its conversation and tasks, its folder and
+//! container, and what becomes of its work. The interface shows one of them
+//! at a time.
+
+use super::changes::Changes;
+use super::saved::{self, Saved};
+use super::screen::{self, Ink};
+use super::{view, Msg};
+use crate::config::{Limits, Result};
+use crate::model::Model;
+use crate::sandbox::Sandbox;
+use crate::scheduler::{Agent, Space};
+use crate::tools::Tools;
+use crate::worker::{self, Session, Stats, Wait};
+use crate::workspace::{FileChange, Outcome, Place, Workspace};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
+
+pub const OPEN: &str =
+    "Die Änderungen der letzten Aufgabe sind noch nicht im Projekt. „weiter“ setzt die \
+    Arbeit fort, /apply übernimmt sie so, /undo verwirft sie.";
+
+/// What became of the changes of a task.
+pub struct Settled {
+    outcome: std::result::Result<Option<Outcome>, String>,
+    /// There are changes that the project does not have.
+    open: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum State {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Task {
+    pub text: String,
+    pub state: State,
+    pub figures: Option<(Stats, Duration)>,
+}
+
+#[derive(PartialEq)]
+pub enum Phase {
+    /// Before the first step.
+    Copying,
+    Reading,
+    Thinking,
+    Answering,
+    Drafting(String, usize),
+    Tool,
+    Waiting(Wait),
+}
+
+pub struct Run {
+    pub task: usize,
+    pub step: usize,
+    pub phase: Phase,
+    pub started: Instant,
+    pub cancel: Arc<Notify>,
+    /// The run has waited for the server, which was then asked to come back.
+    pub revived: bool,
+    /// Where the items of the current step begin, so a retry drops only those.
+    pub shown: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Item {
+    User(String),
+    Thought(String),
+    Text(String),
+    Call(view::Call),
+    End {
+        state: State,
+        text: String,
+        stats: Stats,
+        elapsed: Duration,
+        files: Vec<FileChange>,
+    },
+    Note(String, Ink),
+}
+
+/// An agent as the interface knows it.
+pub struct Lane {
+    /// Messages of its tasks carry it, because its place among the others
+    /// changes when one closes. The number of its folder; without a folder
+    /// there is only one agent, and it is 0.
+    pub id: usize,
+    /// The project.
+    root: PathBuf,
+    pub tools: Arc<Tools>,
+    space: Option<Space>,
+    /// Why there is none.
+    pub no_space: Option<String>,
+    /// The folder of the copy, or the project without one.
+    pub work: PathBuf,
+    /// The folder for the saved conversation.
+    folder: Option<PathBuf>,
+    /// There are changes that the project does not have.
+    pub open: bool,
+    /// Changes are being taken over or back.
+    settling: bool,
+    /// The next session continues the saved conversation.
+    pub restored: bool,
+    pub can_resume: bool,
+    pub session: Option<Session>,
+    /// Told to the model with the next task.
+    remark: Option<String>,
+    pub tasks: Vec<Task>,
+    /// After a cancelled or failed task the queue waits for the human.
+    pub held: bool,
+    pub running: Option<Run>,
+    pub items: Vec<Item>,
+    pub past: view::Past,
+    /// Calls without a result yet: their number and position in `items`.
+    calls: Vec<(usize, usize)>,
+    pub changes: Changes,
+    pub used: u64,
+    pub speed: f32,
+    /// Starts the container.
+    pub preparing: Option<AbortHandle>,
+    tx: UnboundedSender<Msg>,
+}
+
+impl Lane {
+    /// `space` is the folder, or why the agent has to work in the project
+    /// itself.
+    pub fn new(
+        root: PathBuf,
+        tools: Tools,
+        space: std::result::Result<Workspace, String>,
+        tx: UnboundedSender<Msg>,
+    ) -> Self {
+        let (space, no_space) = match space {
+            Ok(space) => (Some(space), None),
+            Err(e) => (None, Some(e)),
+        };
+        Lane {
+            id: space.as_ref().and_then(number).unwrap_or(0),
+            work: space.as_ref().map_or(root.clone(), Workspace::copy),
+            folder: space.as_ref().map(|s| s.dir().to_path_buf()),
+            open: space.as_ref().is_some_and(Workspace::is_open),
+            space: space.map(|space| Arc::new(tokio::sync::Mutex::new(space))),
+            no_space,
+            root,
+            tools: Arc::new(tools),
+            settling: false,
+            restored: false,
+            can_resume: false,
+            session: None,
+            remark: None,
+            tasks: Vec::new(),
+            held: false,
+            running: None,
+            items: Vec::new(),
+            past: view::Past::default(),
+            calls: Vec::new(),
+            changes: Changes::default(),
+            used: 0,
+            speed: 0.0,
+            preparing: None,
+            tx,
+        }
+    }
+
+    pub fn note(&mut self, text: &str, ink: Ink) {
+        self.push(Item::Note(text.into(), ink));
+    }
+
+    pub fn push(&mut self, item: Item) {
+        self.items.push(item);
+    }
+
+    pub fn waiting(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(|t| t.state == State::Waiting)
+    }
+
+    /// Whether tasks wait for the human to continue.
+    pub fn is_held(&self) -> bool {
+        self.held && self.waiting().next().is_some()
+    }
+
+    /// Whether a task runs or changes are being taken over or back.
+    pub fn is_busy(&self) -> bool {
+        self.running.is_some() || self.settling
+    }
+
+    /// Puts a task into the queue. After a cancelled task the new one is
+    /// most likely its correction, so it goes before those already waiting.
+    pub fn add(&mut self, text: String) {
+        let next = self.tasks.iter().position(|t| t.state == State::Waiting);
+        let place = next.filter(|_| self.held).unwrap_or(self.tasks.len());
+        let task = Task {
+            text,
+            state: State::Waiting,
+            figures: None,
+        };
+        self.tasks.insert(place, task);
+    }
+
+    /// Forgets the conversation, so that the next task begins a new one.
+    pub fn clear(&mut self) {
+        self.session = None;
+        self.remark = None;
+        self.tasks.clear();
+        self.items.clear();
+        self.past = view::Past::default();
+        self.calls.clear();
+        self.used = 0;
+        self.held = false;
+        self.restored = false;
+        if let Some(folder) = &self.folder {
+            Workspace::set_unfinished(folder, false);
+        }
+    }
+
+    /// Copies the project ahead of the first task.
+    pub fn warm_up(&self) {
+        let in_copy = self.tools.sandbox().is_some();
+        if let Some(space) = self.space.clone() {
+            tokio::spawn(async move { space.lock().await.warm_up(in_copy).await });
+        }
+    }
+
+    /// `text_mode` says how the calls in the conversation are recorded.
+    pub fn save(&self, text_mode: bool) {
+        // Nothing has happened yet; the previous conversation stays.
+        let Some(folder) = self.folder.as_ref().filter(|_| !self.tasks.is_empty()) else {
+            return;
+        };
+        saved::save(folder, &self.tasks, &self.items, self.used, text_mode);
+    }
+
+    /// Brings the saved conversation back if something in it is unfinished,
+    /// or if the human wants it. With `landed`, the running task has ended
+    /// and its changes are in the project.
+    pub fn restore(&mut self, wanted: bool, landed: bool, text_mode: bool) {
+        let saved = self.folder.as_deref().and_then(saved::load);
+        self.can_resume = saved.is_some();
+        let unfinished = self.folder.as_deref().is_some_and(Workspace::is_unfinished);
+        let Some(saved) = saved.filter(|_| wanted || self.open || unfinished) else {
+            if wanted {
+                self.note("Es gibt kein gespeichertes Gespräch.", Ink::Copper);
+            }
+            return;
+        };
+        let Saved {
+            mut tasks,
+            items,
+            used,
+            text_mode: saved_mode,
+        } = saved;
+        let mut stopped = false;
+        for task in &mut tasks {
+            if task.state == State::Running && landed {
+                task.state = State::Done;
+            } else if task.state == State::Running {
+                task.state = State::Cancelled;
+                stopped = true;
+            }
+        }
+        (self.tasks, self.items, self.used) = (tasks, items, used);
+        self.past = view::Past::default();
+        // The modes record calls differently.
+        self.restored = saved_mode == text_mode;
+        self.held = true;
+        let waiting = self.waiting().count();
+        let text = match waiting {
+            _ if stopped && self.open => "Agento wurde vor dem Ende der Aufgabe beendet.".into(),
+            _ if stopped => "Agento wurde vor dem Ende der Aufgabe beendet. „weiter“ setzt sie \
+                fort, /new beginnt ein neues Gespräch."
+                .into(),
+            0 => "Hier geht das letzte Gespräch weiter.".into(),
+            1 => "Eine Aufgabe wartet noch. Enter beginnt sie.".into(),
+            n => format!("{n} Aufgaben warten noch. Enter beginnt sie."),
+        };
+        self.note(&text, Ink::Orange);
+    }
+
+    /// Starts the container ahead of the first command, after closing the one
+    /// it replaces.
+    pub fn prepare(&mut self, old: Option<Arc<Sandbox>>) {
+        let (id, tx, new) = (self.id, self.tx.clone(), self.tools.sandbox());
+        let preparing = tokio::spawn(async move {
+            if let Some(old) = old {
+                old.close().await;
+                // No sandbox is left to stop the machine at the end.
+                if new.is_none() {
+                    old.stop_machine().await;
+                }
+            }
+            if let Some(new) = new {
+                let report = |_: &str| {
+                    let _ = tx.send(Msg::Sandbox(id, None));
+                };
+                let failure = new.prepare(&report).await.err();
+                let _ = tx.send(Msg::Sandbox(id, failure));
+            }
+        });
+        if let Some(previous) = self.preparing.replace(preparing.abort_handle()) {
+            previous.abort();
+        }
+    }
+
+    pub fn load_changes(&self) {
+        let (id, root, tx) = (self.id, self.root.clone(), self.tx.clone());
+        let space = self.space.clone();
+        tokio::spawn(async move {
+            let diff = match space {
+                Some(space) => space.lock().await.diff().await,
+                None => Ok(None),
+            };
+            // While a command runs, files may not be readable yet.
+            if let Ok(diff) = diff {
+                let _ = tx.send(Msg::Changes(id, Changes::load(&root, diff).await));
+            }
+        });
+    }
+
+    /// Takes changes back, or over into the project.
+    pub fn settle(&mut self, undo: bool) {
+        let Some(space) = self.space.clone() else {
+            let why = self.no_space.clone().unwrap_or_default();
+            self.note(
+                &format!("Das geht in diesem Projekt nicht: {why}"),
+                Ink::Copper,
+            );
+            return;
+        };
+        self.settling = true;
+        let (id, tx) = (self.id, self.tx.clone());
+        tokio::spawn(async move {
+            let mut space = space.lock().await;
+            let outcome = if undo {
+                space.undo().await
+            } else if space.is_open() {
+                space.finish().await.map(Some)
+            } else {
+                Ok(None)
+            };
+            let open = space.is_open();
+            let _ = tx.send(Msg::Settled(id, undo, Settled { outcome, open }));
+        });
+    }
+
+    pub fn settled(&mut self, undo: bool, settled: Settled, text_mode: bool) {
+        self.settling = false;
+        self.open = settled.open;
+        match settled.outcome {
+            Err(e) => self.note(&e, Ink::Red),
+            Ok(None) if undo => self.note("Es gibt nichts zurückzunehmen.", Ink::Copper),
+            Ok(None) => self.note("Das Projekt hat schon alle Änderungen.", Ink::Copper),
+            Ok(Some(Outcome { files, place })) => {
+                let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+                let names = names.join(", ");
+                match place {
+                    Place::Conflict(files) if undo => {
+                        let files = files.join(", ");
+                        let text = "Seitdem verändert, deshalb nichts zurückgenommen:";
+                        self.note(&format!("{text} {files}"), Ink::Copper);
+                    }
+                    Place::Conflict(files) => self.conflict(&files),
+                    Place::Copy => {
+                        self.note(&format!("Verworfen: {names}"), Ink::Green);
+                        self.remark =
+                            Some("The user discarded the changes of the unfinished task.".into());
+                    }
+                    Place::Project if undo => {
+                        self.note(&format!("Zurückgenommen: {names}"), Ink::Green);
+                        self.remark =
+                            Some("The user took back the changes of an earlier task.".into());
+                    }
+                    Place::Project => self.note(&format!("Übernommen: {names}"), Ink::Green),
+                }
+            }
+        }
+        self.load_changes();
+        self.save(text_mode);
+    }
+
+    /// The human has changed the same places as the agent.
+    pub fn conflict(&mut self, files: &[String]) {
+        let files = files.join(", ");
+        self.held = true;
+        self.note(
+            &format!(
+                "Du hast gleichzeitig dieselben Stellen geändert: {files}. Dein Projekt ist \
+                unverändert. „weiter“ lässt den Agenten beides zusammenführen, /undo verwirft \
+                seine Änderungen."
+            ),
+            Ink::Copper,
+        );
+        self.remark = Some(format!(
+            "The user has changed the same places in the meantime: {files}. Where both versions \
+            could be put together, the files contain conflict markers; resolve them so that both \
+            intentions are kept. Other files are as the user left them."
+        ));
+    }
+
+    /// Starts the next waiting task if nothing in the agent stands in the
+    /// way.
+    pub fn start(&mut self, model: &Arc<Model>, limits: &Limits, text_mode: bool) {
+        if self.is_busy() || self.held {
+            return;
+        }
+        let next = self.tasks.iter().position(|t| t.state == State::Waiting);
+        let Some(task) = next else { return };
+
+        let mut session = self.session.take().unwrap_or_else(|| {
+            let (model, tools) = (model.clone(), self.tools.clone());
+            let mut session = Session::new(model, tools, limits.clone(), true);
+            if let Some(folder) = &self.folder {
+                session.keep(saved::conversation(folder));
+            }
+            if std::mem::take(&mut self.restored) {
+                session.restore();
+            }
+            session
+        });
+        session.model = model.clone();
+        session.limits = limits.clone();
+        self.tasks[task].state = State::Running;
+        let text = self.tasks[task].text.clone();
+        self.push(Item::User(text.clone()));
+        let text = match self.remark.take() {
+            Some(remark) => format!("({remark})\n\n{text}"),
+            None => text,
+        };
+
+        let phase = match &self.space {
+            Some(_) if self.tools.sandbox().is_some() => Phase::Copying,
+            _ => Phase::Reading,
+        };
+        let cancel = Arc::new(Notify::new());
+        self.running = Some(Run {
+            task,
+            step: 1,
+            phase,
+            started: Instant::now(),
+            cancel: cancel.clone(),
+            revived: false,
+            shown: self.items.len(),
+        });
+        self.save(text_mode);
+        let mut agent = Agent {
+            session,
+            tools: self.tools.clone(),
+            space: self.space.clone(),
+            copy: false,
+        };
+        let (id, tx, open) = (self.id, self.tx.clone(), self.open);
+        tokio::spawn(async move {
+            let emit = |event| {
+                let _ = tx.send(Msg::Agent(id, event));
+            };
+            let unchanged = Settled {
+                outcome: Ok(None),
+                open,
+            };
+            let (result, settled) = match agent.run(&text, &emit, cancel.notified()).await {
+                Ok(ran) => {
+                    let settled = ran.settled.map_or(unchanged, |settled| Settled {
+                        outcome: settled.outcome.map(Some),
+                        open: settled.open,
+                    });
+                    (ran.result, settled)
+                }
+                Err(e) => (Some(Err(e)), unchanged),
+            };
+            let _ = tx.send(Msg::Finished(id, Box::new(agent.session), result, settled));
+        });
+    }
+
+    pub fn cancel(&self) {
+        if let Some(run) = &self.running {
+            run.cancel.notify_one();
+        }
+    }
+
+    /// Shows what the running task does. Returns whether the server should be
+    /// asked to come back, because the task has begun to wait for it.
+    pub fn progress(&mut self, event: worker::Event, text_mode: bool) -> bool {
+        let Some(run) = &mut self.running else {
+            return false;
+        };
+        match event {
+            worker::Event::Step(step) => {
+                run.step = step;
+                run.phase = Phase::Reading;
+                run.shown = self.items.len();
+                self.save(text_mode);
+            }
+            worker::Event::Retry => {
+                run.phase = Phase::Reading;
+                // Only a reply streams, and its calls come after it; notes stay.
+                let streamed = |item: &Item| matches!(item, Item::Thought(_) | Item::Text(_));
+                let step = self.items.split_off(run.shown.min(self.items.len()));
+                self.items
+                    .extend(step.into_iter().filter(|item| !streamed(item)));
+            }
+            worker::Event::Waiting(wait) => {
+                run.phase = Phase::Waiting(wait);
+                // Our own llama.cpp may have ended; connecting starts it again.
+                return wait == Wait::Server && !std::mem::replace(&mut run.revived, true);
+            }
+            worker::Event::Thought(more) => {
+                run.phase = Phase::Thinking;
+                let last = self.items.get_mut(run.shown..).and_then(<[_]>::last_mut);
+                if let Some(Item::Thought(text)) = last {
+                    text.push_str(&more);
+                } else {
+                    self.push(Item::Thought(more));
+                }
+            }
+            worker::Event::Text(more) => {
+                run.phase = Phase::Answering;
+                let last = self.items.get_mut(run.shown..).and_then(<[_]>::last_mut);
+                if let Some(Item::Text(text)) = last {
+                    text.push_str(&more);
+                } else {
+                    self.push(Item::Text(more));
+                }
+            }
+            worker::Event::Drafting(name, size) => run.phase = Phase::Drafting(name, size),
+            worker::Event::Usage { context, speed } => {
+                self.used = context;
+                self.speed = speed;
+            }
+            worker::Event::Call { id, name, args } => {
+                run.phase = Phase::Tool;
+                self.calls.push((id, self.items.len()));
+                self.push(Item::Call(view::Call {
+                    name,
+                    args,
+                    result: None,
+                }));
+            }
+            worker::Event::Result {
+                id,
+                output,
+                elapsed,
+            } => {
+                // A command that waited for its place has had it.
+                if run.phase == Phase::Waiting(Wait::Command) {
+                    run.phase = Phase::Tool;
+                }
+                let Some(open) = self.calls.iter().position(|(call, _)| *call == id) else {
+                    return false;
+                };
+                let (_, position) = self.calls.swap_remove(open);
+                if let Some(Item::Call(call)) = self.items.get_mut(position) {
+                    call.result = Some((output, elapsed));
+                    if matches!(&*call.name, "write" | "edit" | "shell") {
+                        self.load_changes();
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Records how the running task ended and returns that, or nothing if
+    /// no task was running.
+    pub fn finish(
+        &mut self,
+        session: Session,
+        result: Option<Result<String>>,
+        settled: Settled,
+        text_mode: bool,
+    ) -> Option<State> {
+        let run = self.running.take()?;
+        let elapsed = run.started.elapsed();
+        let (state, mut text) = match result {
+            Some(Ok(text)) => (State::Done, text),
+            Some(Err(e)) => (State::Failed, e.to_string()),
+            None => (State::Cancelled, String::new()),
+        };
+        // A plain answer is already on the screen and becomes the result.
+        if let Some(Item::Text(shown)) = self.items.last() {
+            if crate::model::prose(shown) == text.trim() {
+                self.items.pop();
+            }
+        }
+        self.open = settled.open;
+        let (outcome, failure) = match settled.outcome {
+            Ok(outcome) => (outcome, None),
+            Err(e) => (None, Some(e)),
+        };
+        let (files, conflicts) = match outcome {
+            Some(Outcome {
+                files,
+                place: Place::Conflict(names),
+            }) => (files, names),
+            Some(outcome) => (outcome.files, Vec::new()),
+            None => (Vec::new(), Vec::new()),
+        };
+        if state == State::Failed && !self.open {
+            text += "\n\nMit „weiter“ geht es im selben Gespräch weiter.";
+        }
+        self.push(Item::End {
+            state,
+            text,
+            stats: session.stats.clone(),
+            elapsed,
+            files,
+        });
+        self.tasks[run.task].state = state;
+        self.tasks[run.task].figures = Some((session.stats.clone(), elapsed));
+        self.session = Some(session);
+        self.calls.clear();
+        self.held = state != State::Done || self.open;
+        if let Some(e) = failure {
+            self.note(&e, Ink::Red);
+        }
+        if !conflicts.is_empty() {
+            self.conflict(&conflicts);
+        } else if self.open {
+            self.note(OPEN, Ink::Copper);
+        }
+        self.load_changes();
+        self.save(text_mode);
+        Some(state)
+    }
+
+    /// What stays in the terminal after closing: the history in brief.
+    pub fn farewell(&self) {
+        let is_task = |item: &Item| matches!(item, Item::User(_));
+        let first = self.items.iter().position(is_task);
+        let items = &self.items[first.unwrap_or(self.items.len())..];
+        let columns = crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w).max(30));
+        screen::print(&view::transcript(items, columns, false));
+    }
+}
+
+/// The number of the folder, which stays the same over restarts.
+fn number(space: &Workspace) -> Option<usize> {
+    space.dir().file_name()?.to_str()?.parse().ok()
+}

@@ -1,0 +1,425 @@
+use super::lane::{Phase, Run};
+use super::*;
+use crate::worker::Wait;
+use serde_json::json;
+
+fn app(name: &str) -> App {
+    app_with(crate::tools::temp_project(name), Err("Test".into()))
+}
+
+fn app_with(root: PathBuf, space: std::result::Result<Workspace, String>) -> App {
+    let setup = Setup {
+        config: root.join("agento.toml"),
+        user: Some(root.join("user")),
+        root,
+        endpoint: Endpoint::new("http://localhost:1/v1".into()),
+        limits: Limits::default(),
+        isolation: Isolation::default(),
+        exec: config::Allowed::default(),
+        sandbox: None,
+        space,
+    };
+    App::new(setup, Arc::new(Semaphore::new(1)), unbounded_channel().0)
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle(Msg::Input(Event::Key(code.into())));
+}
+
+fn write(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+fn text(app: &mut App, width: usize, height: usize) -> String {
+    let (rows, _) = view::frame(app, width, height);
+    rows.iter().map(|r| screen::plain(r) + "\n").collect()
+}
+
+fn run(app: &mut App) {
+    let lane = app.lane_mut();
+    lane.tasks.push(Task {
+        text: "Baue etwas".into(),
+        state: State::Running,
+        figures: None,
+    });
+    lane.push(Item::User("Baue etwas".into()));
+    lane.running = Some(Run {
+        task: 0,
+        step: 1,
+        phase: Phase::Reading,
+        started: Instant::now(),
+        cancel: Arc::default(),
+        revived: false,
+        shown: lane.items.len(),
+    });
+}
+
+/// What the running task of the opened agent reports.
+fn agent(app: &mut App, event: worker::Event) {
+    let id = app.lane().id;
+    app.handle(Msg::Agent(id, event));
+}
+
+#[test]
+fn every_frame_fits_the_window() {
+    let mut app = app("frames");
+    run(&mut app);
+    agent(
+        &mut app,
+        worker::Event::Text("Ein **Text** mit Umlauten äöü. ".repeat(9)),
+    );
+    agent(
+        &mut app,
+        worker::Event::Call {
+            id: 0,
+            name: "shell".into(),
+            args: Ok(json!({ "command": "echo ".repeat(60) })),
+        },
+    );
+    agent(
+        &mut app,
+        worker::Event::Usage {
+            context: 900,
+            speed: 70.0,
+        },
+    );
+    app.lane_mut()
+        .changes
+        .add_diff("diff --git a/x b/x\n@@ -1 +1 @@\n-alt\n+neu\n");
+    for input in ["", "/", "eine lange Eingabe ".repeat(40).as_str()] {
+        app.input.set(input);
+        for view in View::ALL {
+            app.view = view;
+            for (width, height) in [(80, 24), (30, 10), (200, 60), (37, 11), (5, 3), (80, 1)] {
+                let (rows, cursor) = view::frame(&mut app, width, height);
+                assert_eq!(rows.len(), height);
+                for row in &rows {
+                    assert!(screen::row_width(row) <= width, "{:?}", screen::plain(row));
+                }
+                assert!(cursor.0 < width && cursor.1 < height, "{cursor:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shows_progress_and_results() {
+    let mut app = app("progress");
+    assert!(text(&mut app, 80, 24).contains("Beschreibe eine Aufgabe"));
+    run(&mut app);
+    agent(&mut app, worker::Event::Thought("Geheim".into()));
+    agent(&mut app, worker::Event::Text("Ich lese".into()));
+    agent(&mut app, worker::Event::Text(" zuerst.".into()));
+    agent(
+        &mut app,
+        worker::Event::Call {
+            id: 7,
+            name: "read".into(),
+            args: Ok(json!({ "path": "main.rs" })),
+        },
+    );
+    let screen = text(&mut app, 80, 24);
+    for part in [
+        "▌ Baue etwas",
+        "Ich lese zuerst.",
+        "lesen      main.rs",
+        "führt aus  Schritt 1 · 0,",
+        "● arbeitet",
+    ] {
+        assert!(screen.contains(part), "{part} fehlt in\n{screen}");
+    }
+    assert!(!screen.contains("Geheim"));
+
+    agent(
+        &mut app,
+        worker::Event::Result {
+            id: 7,
+            output: "1\tfn main".into(),
+            elapsed: Duration::ZERO,
+        },
+    );
+    app.detail = true;
+    let screen = text(&mut app, 80, 24);
+    assert!(
+        screen.contains("Geheim") && screen.contains("fn main"),
+        "{screen}"
+    );
+}
+
+#[tokio::test]
+async fn shows_what_an_agent_waits_for() {
+    let mut app = app("waiting");
+    run(&mut app);
+    // An earlier step that only thought belongs to that step.
+    agent(&mut app, worker::Event::Thought("Vorher".into()));
+    agent(&mut app, worker::Event::Step(2));
+    agent(&mut app, worker::Event::Waiting(Wait::Model));
+    assert!(text(&mut app, 80, 24).contains("wartet aufs Modell"));
+    agent(&mut app, worker::Event::Thought("Hm".into()));
+    agent(&mut app, worker::Event::Text("Ich beg".into()));
+    agent(&mut app, worker::Event::Waiting(Wait::Server));
+    let screen = text(&mut app, 80, 24);
+    assert!(screen.contains("wartet auf den Modellserver"), "{screen}");
+    // The step starts over and forgets what it has shown.
+    agent(&mut app, worker::Event::Retry);
+    let screen = text(&mut app, 80, 24);
+    assert!(!screen.contains("Ich beg"), "{screen}");
+    assert!(screen.contains("▌ Baue etwas") && screen.contains("liest den Kontext"));
+    assert!(matches!(&app.lane().items[..], [Item::User(_), Item::Thought(t)] if t == "Vorher"));
+
+    agent(
+        &mut app,
+        worker::Event::Call {
+            id: 1,
+            name: "shell".into(),
+            args: Ok(json!({ "command": "cargo test" })),
+        },
+    );
+    agent(&mut app, worker::Event::Waiting(Wait::Command));
+    assert!(text(&mut app, 80, 24).contains("Befehl wartet"));
+    agent(
+        &mut app,
+        worker::Event::Result {
+            id: 1,
+            output: "exit code 0\n".into(),
+            elapsed: Duration::ZERO,
+        },
+    );
+    assert!(text(&mut app, 80, 24).contains("führt aus"));
+}
+
+#[tokio::test]
+async fn unfinished_work_comes_back() {
+    let root = crate::tools::temp_project("resume");
+    let data = root.join("data");
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    // Processes that other tests are just starting hold the lock too.
+    let reopen = || loop {
+        let space = Workspace::open(&project, &data, false).unwrap();
+        if space.dir().ends_with("1") {
+            break space;
+        }
+        drop(space);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let mut space = reopen();
+    space.begin(true).await.unwrap();
+    std::fs::write(space.copy().join("a.txt"), "a\n").unwrap();
+    let mut app = app_with(project.clone(), Ok(space));
+    run(&mut app);
+    agent(&mut app, worker::Event::Text("Ich beginne.".into()));
+    write(&mut app, "danach");
+    press(&mut app, KeyCode::Enter);
+    app.save();
+    drop(app);
+
+    let mut app = app_with(project.clone(), Ok(reopen()));
+    app.restore(false, false);
+    let lane = app.lane();
+    assert!(lane.held && lane.open && lane.restored);
+    let screen = text(&mut app, 80, 30);
+    for part in [
+        "▌ Baue etwas",
+        "Ich beginne.",
+        "vor dem Ende der Aufgabe beendet",
+        "wartet  danach",
+    ] {
+        assert!(screen.contains(part), "{part} fehlt in\n{screen}");
+    }
+    write(&mut app, "/new");
+    press(&mut app, KeyCode::Enter);
+    assert!(text(&mut app, 80, 30).contains("/apply übernimmt"));
+
+    // Without open changes, /new is enough to start afresh next time.
+    app.lane_mut().open = false;
+    write(&mut app, "/new");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.lane().tasks.is_empty());
+    drop(app);
+    let mut space = reopen();
+    space.undo().await.unwrap().unwrap();
+    let mut app = app_with(project.clone(), Ok(space));
+    app.restore(false, false);
+    assert!(app.lane().tasks.is_empty());
+    assert!(text(&mut app, 80, 30).contains("/resume holt"));
+    write(&mut app, "/resume");
+    press(&mut app, KeyCode::Enter);
+    assert!(text(&mut app, 80, 30).contains("Ich beginne."));
+}
+
+#[test]
+fn messages_reach_an_agent_by_the_number_of_its_folder() {
+    let root = crate::tools::temp_project("lane-id");
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let space = Workspace::open(&project, &root.join("data"), false).unwrap();
+    let name = space.dir().file_name().unwrap().to_str().unwrap();
+    let number: usize = name.parse().unwrap();
+    let mut app = app_with(project, Ok(space));
+    assert_eq!(app.lane().id, number);
+    run(&mut app);
+    // An agent that is gone has nowhere to show what it reports.
+    app.handle(Msg::Agent(number + 1, worker::Event::Text("Fremd".into())));
+    agent(&mut app, worker::Event::Text("Eigen".into()));
+    let screen = text(&mut app, 80, 24);
+    assert!(
+        screen.contains("Eigen") && !screen.contains("Fremd"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn menu_completes_commands() {
+    let mut app = app("menu");
+    write(&mut app, "/s");
+    assert_eq!(app.menu().len(), 3);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.input.text(), "/steps ");
+    write(&mut app, "7");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.limits.steps, 7);
+    assert!(app.input.is_empty());
+
+    write(&mut app, "/nichts");
+    press(&mut app, KeyCode::Enter);
+    assert!(text(&mut app, 80, 24).contains("/nichts gibt es nicht"));
+}
+
+#[test]
+fn tasks_wait_until_the_model_is_connected() {
+    let mut app = app("queue");
+    write(&mut app, "erste");
+    press(&mut app, KeyCode::Enter);
+    write(&mut app, "zweite");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.lane().waiting().count(), 2);
+    let screen = text(&mut app, 80, 24);
+    assert!(screen.contains("   wartet  zweite"), "{screen}");
+    assert!(screen.contains("Beschreibe eine Aufgabe"), "{screen}");
+    app.view = View::Tasks;
+    assert!(text(&mut app, 80, 24).contains("○ wartet       2  zweite"));
+}
+
+#[tokio::test]
+async fn a_held_queue_continues_only_on_request() {
+    let mut app = app("held");
+    for task in ["erste", "zweite"] {
+        write(&mut app, task);
+        press(&mut app, KeyCode::Enter);
+    }
+    app.lane_mut().tasks[0].state = State::Cancelled;
+    app.lane_mut().held = true;
+    write(&mut app, "/undo");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.lane().held);
+    write(&mut app, "/home/me ist falsch");
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.lane().held);
+    let order: Vec<&str> = app.lane().tasks.iter().map(|t| &*t.text).collect();
+    assert_eq!(order, ["erste", "/home/me ist falsch", "zweite"]);
+}
+
+#[test]
+fn save_creates_a_config_once() {
+    let mut app = app("save");
+    app.command("save");
+    let config = crate::config::load(&app.config).unwrap();
+    assert_eq!(config.endpoints[0].url, "http://localhost:1/v1");
+    app.endpoint.url = "http://other/v1".into();
+    app.command("save");
+    let config = crate::config::load(&app.config).unwrap();
+    assert_eq!(config.endpoints[0].url, "http://localhost:1/v1");
+}
+
+fn found(app: &App, names: &[&str]) -> Msg {
+    Msg::Found(Found {
+        program: "llama-server".into(),
+        models: names.iter().map(|name| app.root.join(name)).collect(),
+        url: "http://127.0.0.1:1/v1".into(),
+    })
+}
+
+fn failure(number: usize, text: &str) -> Msg {
+    let text = text.into();
+    Msg::Link(number, Err(Failure { text, absent: true }))
+}
+
+#[tokio::test]
+async fn several_models_are_offered() {
+    let mut app = app("choose");
+    app.endpoint.url.clear();
+    app.handle(failure(0, "Kein Modellserver gefunden"));
+    assert!(app.searching);
+    let models = found(&app, &["a.gguf", "b-00001-of-00002.gguf"]);
+    app.handle(models);
+    let screen = text(&mut app, 100, 30);
+    assert!(screen.contains("/model b   starten aus"), "{screen}");
+    assert!(screen.contains("Enter nehmen"), "{screen}");
+    assert!(screen.contains("● noch kein Modell"), "{screen}");
+    assert!(screen.contains("● Welches Modell"), "{screen}");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(server::model_in(&app.endpoint.start), Some("b"));
+    assert!(app.untested && app.input.is_empty());
+
+    app.handle(Msg::Starting(app.links));
+    let screen = text(&mut app, 100, 30);
+    assert!(screen.contains("llama.cpp lädt b."), "{screen}");
+    assert!(!screen.contains("Welches Modell"), "{screen}");
+    assert!(screen.contains("● llama.cpp startet  0,"), "{screen}");
+}
+
+#[tokio::test]
+async fn a_single_model_starts_right_away() {
+    let mut first = app("single");
+    let models = found(&first, &["a.gguf"]);
+    first.handle(models);
+    assert_eq!(server::model_in(&first.endpoint.start), Some("a"));
+
+    // With a command of one's own, the search only fills the menu.
+    let mut second = app("working");
+    second.endpoint.start = vec!["mine".into()];
+    let models = found(&second, &["a.gguf"]);
+    second.handle(models);
+    assert_eq!(second.endpoint.start, ["mine"]);
+}
+
+#[test]
+fn start_commands_are_kept_once() {
+    let mut app = app("keep");
+    let running = |name: &str| Msg::Running(0, Some(vec![name.to_string()]));
+    app.handle(running("first"));
+    assert!(text(&mut app, 100, 30).contains("ab jetzt selbst"));
+    app.handle(running("second"));
+    assert!(text(&mut app, 100, 30).contains("Gilt, bis du Agento beendest"));
+    let file = config::user_file(app.user.as_ref().unwrap());
+    let user = config::load(&file).unwrap();
+    assert_eq!(config::start_for(&user, "http://127.0.0.1:1/v1"), ["first"]);
+
+    app.handle(failure(0, "Beendet\nkein Speicher"));
+    let screen = text(&mut app, 100, 30);
+    assert!(
+        screen.contains("● Beendet – versucht es weiter"),
+        "{screen}"
+    );
+    assert!(screen.contains("   kein Speicher"), "{screen}");
+}
+
+#[test]
+fn scrolling_up_stops_following() {
+    let pane = Pane {
+        follow: true,
+        ..Pane::default()
+    };
+    let pane = pane.arrange(100, 10);
+    assert_eq!((pane.top, pane.below()), (90, 0));
+    let pane = pane.scroll(-5, true).arrange(120, 10);
+    assert_eq!((pane.top, pane.below()), (85, 25));
+    let pane = pane.scroll(isize::MAX, true).arrange(130, 10);
+    assert_eq!(pane.top, 120);
+    assert_eq!(pane.scroll(isize::MIN, true).top, 0);
+}
