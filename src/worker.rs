@@ -1,5 +1,5 @@
 use crate::config::{Limits, Result, ToolMode};
-use crate::model::{self, Args, Call, Model};
+use crate::model::{self, Args, Call, Fault, Model, Reply};
 use crate::tools::Tools;
 use crate::workspace::write_safely;
 use serde::{Deserialize, Serialize};
@@ -25,10 +25,26 @@ const ELIDED: &str = "[old tool output removed to save context]";
 const NUDGE: &str =
     "No tool call found. Call a tool to continue, or call `done` if the task is complete.";
 
+/// The first pause before a step starts over; later ones are longer by
+/// these factors. Tests have no time to wait.
+const PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(1)
+} else {
+    Duration::from_secs(1)
+};
+const PAUSES: [u32; 6] = [1, 2, 4, 8, 16, 30];
+/// 5xx in a row after which a step fails: some servers reject too long a
+/// context so, which no repetition cures.
+const FAILURES: usize = 5;
+/// How long a step waits for a server that cannot be reached.
+const ABSENCE: Duration = Duration::from_secs(15 * 60);
+
 /// What an agent reports while it works. The interface only displays these.
 pub enum Event {
     /// A new model turn begins.
     Step(usize),
+    /// The current step starts over; what it has shown so far is void.
+    Retry,
     /// The next piece of the model's reasoning.
     Thought(String),
     /// The next piece of the model's reply, including tool markup in text mode.
@@ -50,17 +66,39 @@ pub enum Event {
         output: String,
         elapsed: Duration,
     },
+    /// Waits for something that others are using right now.
+    Waiting(Wait),
 }
 
 pub type Emit<'a> = &'a (dyn Fn(Event) + Send + Sync);
 
+/// What an agent waits for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wait {
+    /// A slot of the model server.
+    Model,
+    /// A place for a heavy command.
+    Command,
+    /// The model server, which cannot be reached.
+    Server,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Stats {
     pub steps: usize,
     pub model: Duration,
     pub tools: Duration,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Time spent waiting for a slot of the model server.
+    pub slot_wait: Duration,
+    /// Time spent waiting for a place for a heavy command.
+    pub queue: Duration,
+    /// Time from sending a request to its first token, summed over steps.
+    pub first_token: Duration,
+    /// Prompt tokens the server took from its cache.
+    pub cached_tokens: u64,
 }
 
 /// One agent and its conversation. Later tasks build on earlier ones.
@@ -128,12 +166,7 @@ impl Session {
             emit(Event::Step(step));
             trim_context(&mut self.messages, budget);
 
-            let started = Instant::now();
-            let reply = self.model.chat(&self.messages, &defs, emit).await?;
-            self.stats.model += started.elapsed();
-            self.stats.prompt_tokens += reply.prompt_tokens;
-            self.stats.completion_tokens += reply.completion_tokens;
-
+            let reply = self.ask(&defs, emit).await?;
             if reply.calls.is_empty() {
                 let answer = model::prose(reply.message["content"].as_str().unwrap_or(""));
                 let answer = answer.to_string();
@@ -165,6 +198,38 @@ impl Session {
             }
         }
         Err(format!("Schrittlimit von {} erreicht", self.limits.steps).into())
+    }
+
+    /// Asks the model for the next turn. While the server is away, the step
+    /// waits and starts over; only a reply changes the conversation.
+    async fn ask(&mut self, defs: &Value, emit: Emit<'_>) -> Result<Reply> {
+        let mut patience = Patience::default();
+        loop {
+            let started = Instant::now();
+            match self.model.chat(&self.messages, defs, emit).await {
+                Ok(reply) => {
+                    self.count(&reply, started.elapsed());
+                    return Ok(reply);
+                }
+                Err(fault) => {
+                    let pause = patience.pause(&fault).ok_or(fault)?;
+                    emit(Event::Waiting(Wait::Server));
+                    tokio::time::sleep(pause).await;
+                    emit(Event::Retry);
+                }
+            }
+        }
+    }
+
+    /// Adds a reply to the figures. Waiting for a slot is no model time.
+    fn count(&mut self, reply: &Reply, elapsed: Duration) {
+        let stats = &mut self.stats;
+        stats.model += elapsed.saturating_sub(reply.waited);
+        stats.slot_wait += reply.waited;
+        stats.first_token += reply.first_token.unwrap_or_default();
+        stats.cached_tokens += reply.cached_tokens.unwrap_or(0);
+        stats.prompt_tokens += reply.prompt_tokens;
+        stats.completion_tokens += reply.completion_tokens;
     }
 
     fn add_task(&mut self, task: &str, defs: &Value) {
@@ -273,6 +338,40 @@ impl Session {
     }
 }
 
+/// How long a step keeps trying while the server is away.
+#[derive(Default)]
+struct Patience {
+    tries: usize,
+    /// 5xx in a row.
+    failures: usize,
+    /// Since when nothing answers.
+    away: Option<Instant>,
+}
+
+impl Patience {
+    /// The pause before the next try, or None if trying again is no use.
+    fn pause(&mut self, fault: &Fault) -> Option<Duration> {
+        match fault {
+            Fault::Rejected(_) => return None,
+            Fault::Failed(_) => {
+                self.failures += 1;
+                if self.failures == FAILURES {
+                    return None;
+                }
+            }
+            Fault::Gone(_) => {
+                self.failures = 0;
+                if self.away.get_or_insert_with(Instant::now).elapsed() >= ABSENCE {
+                    return None;
+                }
+            }
+        }
+        let factor = PAUSES[self.tries.min(PAUSES.len() - 1)];
+        self.tries += 1;
+        Some(PAUSE * factor)
+    }
+}
+
 /// `done` ends the task only when its arguments are usable.
 fn is_done(call: &Call) -> bool {
     call.name == "done" && call.args.is_ok()
@@ -318,64 +417,49 @@ fn trim_context(messages: &mut [Value], budget: usize) {
 mod tests {
     use super::*;
     use crate::config::Endpoint;
+    use crate::model::fake;
     use std::sync::Mutex;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     /// A model server that answers with the scripted assistant messages in
-    /// order and records the request bodies it received.
+    /// order and records the request bodies it received. A number instead
+    /// of a message answers with that HTTP status.
     async fn mock(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        // The first request asks for the model list.
+        let answers = std::iter::once(None).chain(replies.into_iter().map(Some));
+        (url, serve(listener, answers.collect()))
+    }
+
+    /// Gives one answer per connection and stops after the last. None is
+    /// the model list.
+    fn serve(listener: TcpListener, answers: Vec<Option<Value>>) -> Arc<Mutex<Vec<String>>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         tokio::spawn(async move {
-            // The first request asks for the model list.
-            let replies = std::iter::once(None).chain(replies.into_iter().map(Some));
-            for reply in replies {
+            for answer in answers {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = Vec::new();
-                let body = loop {
-                    let mut chunk = [0u8; 8192];
-                    let n = sock.read(&mut chunk).await.unwrap();
-                    assert!(n > 0, "client closed the connection early");
-                    buf.extend_from_slice(&chunk[..n]);
-                    let Some(head) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        continue;
-                    };
-                    let length: usize = String::from_utf8_lossy(&buf[..head])
-                        .lines()
-                        .find_map(|l| {
-                            let (key, value) = l.split_once(':')?;
-                            key.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if buf.len() >= head + 4 + length {
-                        break String::from_utf8_lossy(&buf[head + 4..]).into_owned();
-                    }
-                };
-                let answer = match reply {
-                    None => json!({ "data": [{ "id": "test" }] }),
-                    Some(reply) => {
-                        log.lock().unwrap().push(body);
+                let request = fake::read(&mut sock).await;
+                let (_, body) = request.expect("client closed the connection early");
+                if answer.is_some() {
+                    log.lock().unwrap().push(body);
+                }
+                let (status, answer) = match answer {
+                    None => ("200 OK".into(), json!({ "data": [{ "id": "test" }] })),
+                    Some(Value::Number(code)) => (format!("{code} Fehler"), json!("kaputt")),
+                    Some(reply) => (
+                        "200 OK".into(),
                         json!({
                             "choices": [{ "message": reply }],
                             "usage": { "prompt_tokens": 10, "completion_tokens": 5 },
-                        })
-                    }
-                }
-                .to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n{answer}",
-                    answer.len()
-                );
-                sock.write_all(response.as_bytes()).await.unwrap();
-                sock.shutdown().await.unwrap();
+                        }),
+                    ),
+                };
+                fake::answer(sock, &status, &answer.to_string()).await;
             }
         });
-        (url, seen)
+        seen
     }
 
     async fn agent(name: &str, mode: ToolMode, replies: Vec<Value>) -> AgentRun {
@@ -402,7 +486,7 @@ mod tests {
     ) -> Session {
         let mut ep = Endpoint::new(url);
         ep.tools = mode;
-        let model = Arc::new(Model::connect(ep).await.unwrap());
+        let model = Arc::new(Model::connect(ep, Arc::default()).await.unwrap());
         assert_eq!(model.name(), "test");
         let tools = Arc::new(Tools::new(root.to_path_buf(), &limits, None));
         Session::new(model, tools, limits, false)
@@ -531,6 +615,133 @@ mod tests {
         assert_eq!(messages[3]["tool_call_id"], "s1");
         assert_eq!(messages[3]["content"], "cancelled by the user");
         assert_eq!(messages[4]["content"], "What is this?");
+    }
+
+    /// Runs a task to its end and returns how long it took.
+    async fn timed(session: &mut Session) -> Duration {
+        let started = Instant::now();
+        session.run("Go.", &|_| {}).await.unwrap();
+        started.elapsed()
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_slot_is_no_model_time() {
+        let root = crate::tools::temp_project("slot");
+        let done = text_call("done", json!({ "summary": "ok" }));
+        let (url, _) = mock(vec![done.clone(), done]).await;
+        let mut ep = Endpoint::new(url);
+        (ep.tools, ep.slots) = (ToolMode::Text, 1);
+        let model = Arc::new(Model::connect(ep, Arc::default()).await.unwrap());
+        let limits = Limits::default();
+        let tools = Arc::new(Tools::new(root, &limits, None));
+        let mut first = Session::new(model.clone(), tools.clone(), limits.clone(), false);
+        let mut second = Session::new(model, tools, limits, false);
+        // The first takes the slot, the second waits for it.
+        let (_, elapsed) = tokio::join!(timed(&mut first), timed(&mut second));
+        let stats = &second.stats;
+        assert!(!stats.slot_wait.is_zero());
+        assert!(stats.model + stats.slot_wait <= elapsed);
+    }
+
+    /// The events of a run that are about waiting, in order.
+    fn waits<'a>(events: &'a Mutex<Vec<&'static str>>) -> impl Fn(Event) + Send + Sync + 'a {
+        move |e: Event| {
+            let name = match e {
+                Event::Step(_) => "step",
+                Event::Waiting(Wait::Server) => "waiting",
+                Event::Retry => "retry",
+                _ => return,
+            };
+            events.lock().unwrap().push(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeats_the_step_when_the_server_fails() {
+        let root = crate::tools::temp_project("retry");
+        let done = text_call("done", json!({ "summary": "ok" }));
+        let (url, seen) = mock(vec![json!(503), done]).await;
+        let mut session = session(&root, url, ToolMode::Text, Limits::default()).await;
+        let events = Mutex::new(Vec::new());
+        assert_eq!(session.run("Go.", &waits(&events)).await.unwrap(), "ok");
+        assert_eq!(*events.lock().unwrap(), ["step", "waiting", "retry"]);
+        assert_eq!((session.stats.steps, session.stats.prompt_tokens), (1, 10));
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1], "the conversation is the same");
+    }
+
+    #[tokio::test]
+    async fn waits_until_the_server_is_back() {
+        let root = crate::tools::temp_project("back");
+        // The server goes away after the model list.
+        let (url, _) = mock(Vec::new()).await;
+        let mut session = session(&root, url.clone(), ToolMode::Text, Limits::default()).await;
+        let address = url.trim_start_matches("http://").trim_end_matches("/v1");
+        let address = address.to_string();
+        let back = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let listener = TcpListener::bind(address).await.unwrap();
+            // Windows tries a closed port for seconds and may get here, so the
+            // server breaks off the first request as if it were still starting.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            fake::read(&mut sock).await;
+            drop(sock);
+            let done = text_call("done", json!({ "summary": "back" }));
+            serve(listener, vec![Some(done)])
+        });
+        let events = Mutex::new(Vec::new());
+        let emit = waits(&events);
+        let run = session.run("Go.", &emit);
+        let result = tokio::time::timeout(Duration::from_secs(60), run).await;
+        assert_eq!(result.unwrap().unwrap(), "back");
+        assert!(events.lock().unwrap().contains(&"waiting"));
+        assert_eq!(back.await.unwrap().lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_request_fails_at_once() {
+        let root = crate::tools::temp_project("rejected");
+        let (url, _) = mock(vec![json!(400)]).await;
+        let mut session = session(&root, url, ToolMode::Text, Limits::default()).await;
+        let events = Mutex::new(Vec::new());
+        let error = session.run("Go.", &waits(&events)).await.unwrap_err();
+        assert!(
+            error.to_string().starts_with("Modellserver meldet 400"),
+            "{error}"
+        );
+        assert_eq!(*events.lock().unwrap(), ["step"]);
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_a_server_that_keeps_failing() {
+        let root = crate::tools::temp_project("failing");
+        let (url, seen) = mock(vec![json!(503); 5]).await;
+        let mut session = session(&root, url, ToolMode::Text, Limits::default()).await;
+        let error = session.run("Go.", &|_| {}).await.unwrap_err();
+        assert!(
+            error.to_string().starts_with("Modellserver meldet 503"),
+            "{error}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn waits_longer_each_time_but_not_forever() {
+        let gone = Fault::Gone(String::new());
+        let mut patience = Patience::default();
+        let pauses: Vec<Duration> = (0..7).map(|_| patience.pause(&gone).unwrap()).collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 30, 30].map(|n| PAUSE * n));
+        if let Some(then) = Instant::now().checked_sub(ABSENCE) {
+            patience.away = Some(then);
+            assert!(patience.pause(&gone).is_none());
+        }
+        let failed = Fault::Failed(String::new());
+        let mut patience = Patience::default();
+        assert!((1..FAILURES).all(|_| patience.pause(&failed).is_some()));
+        assert!(patience.pause(&failed).is_none());
+        let rejected = Fault::Rejected(String::new());
+        assert!(Patience::default().pause(&rejected).is_none());
     }
 
     #[test]

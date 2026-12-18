@@ -11,7 +11,7 @@ use crate::model::Model;
 use crate::sandbox::Sandbox;
 use crate::server::{self, Failure, Found, Host};
 use crate::tools::Tools;
-use crate::worker::{self, Session, Stats};
+use crate::worker::{self, Session, Stats, Wait};
 use crate::workspace::{git, FileChange, Outcome, Place, Workspace};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use input::Input;
@@ -196,6 +196,7 @@ pub struct Task {
     figures: Option<(Stats, Duration)>,
 }
 
+#[derive(PartialEq)]
 enum Phase {
     /// Before the first step.
     Copying,
@@ -204,6 +205,7 @@ enum Phase {
     Answering,
     Drafting(String, usize),
     Tool,
+    Waiting(Wait),
 }
 
 struct Run {
@@ -212,6 +214,8 @@ struct Run {
     phase: Phase,
     started: Instant,
     cancel: Arc<Notify>,
+    /// The run has waited for the server, which was then asked to come back.
+    revived: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1263,6 +1267,7 @@ impl App {
             phase,
             started: Instant::now(),
             cancel: cancel.clone(),
+            revived: false,
         });
         self.save();
         let (tx, tools, space) = (self.tx.clone(), self.tools.clone(), self.space.clone());
@@ -1321,6 +1326,21 @@ impl App {
                 run.phase = Phase::Reading;
                 self.save();
             }
+            worker::Event::Retry => {
+                run.phase = Phase::Reading;
+                // Only a reply streams, and its calls come after it.
+                while let Some(Item::Thought(_) | Item::Text(_)) = self.items.last() {
+                    self.items.pop();
+                }
+            }
+            worker::Event::Waiting(wait) => {
+                run.phase = Phase::Waiting(wait);
+                // Our own llama.cpp may have ended; connecting starts it again.
+                let first = wait == Wait::Server && !std::mem::replace(&mut run.revived, true);
+                if first && self.host.is_running() {
+                    self.connect();
+                }
+            }
             worker::Event::Thought(more) => {
                 run.phase = Phase::Thinking;
                 if let Some(Item::Thought(text)) = self.items.last_mut() {
@@ -1356,6 +1376,10 @@ impl App {
                 output,
                 elapsed,
             } => {
+                // A command that waited for its place has had it.
+                if run.phase == Phase::Waiting(Wait::Command) {
+                    run.phase = Phase::Tool;
+                }
                 let Some(open) = self.calls.iter().position(|(call, _)| *call == id) else {
                     return;
                 };
@@ -1640,6 +1664,7 @@ mod tests {
             phase: Phase::Reading,
             started: Instant::now(),
             cancel: Arc::default(),
+            revived: false,
         });
     }
 
@@ -1713,6 +1738,38 @@ mod tests {
             screen.contains("Geheim") && screen.contains("fn main"),
             "{screen}"
         );
+    }
+
+    #[tokio::test]
+    async fn shows_what_an_agent_waits_for() {
+        let mut app = app("waiting");
+        run(&mut app);
+        app.handle(Msg::Agent(worker::Event::Waiting(Wait::Model)));
+        assert!(text(&mut app, 80, 24).contains("wartet aufs Modell"));
+        app.handle(Msg::Agent(worker::Event::Thought("Hm".into())));
+        app.handle(Msg::Agent(worker::Event::Text("Ich beg".into())));
+        app.handle(Msg::Agent(worker::Event::Waiting(Wait::Server)));
+        let screen = text(&mut app, 80, 24);
+        assert!(screen.contains("wartet auf den Modellserver"), "{screen}");
+        // The step starts over and forgets what it has shown.
+        app.handle(Msg::Agent(worker::Event::Retry));
+        let screen = text(&mut app, 80, 24);
+        assert!(!screen.contains("Ich beg"), "{screen}");
+        assert!(screen.contains("▌ Baue etwas") && screen.contains("liest den Kontext"));
+
+        app.handle(Msg::Agent(worker::Event::Call {
+            id: 1,
+            name: "shell".into(),
+            args: Ok(json!({ "command": "cargo test" })),
+        }));
+        app.handle(Msg::Agent(worker::Event::Waiting(Wait::Command)));
+        assert!(text(&mut app, 80, 24).contains("Befehl wartet"));
+        app.handle(Msg::Agent(worker::Event::Result {
+            id: 1,
+            output: "exit code 0\n".into(),
+            elapsed: Duration::ZERO,
+        }));
+        assert!(text(&mut app, 80, 24).contains("führt aus"));
     }
 
     #[tokio::test]

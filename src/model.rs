@@ -1,20 +1,161 @@
 use crate::config::{Endpoint, Result, ToolMode};
-use crate::worker::{Emit, Event};
+use crate::server;
+use crate::worker::{Emit, Event, Wait};
+use reqwest::StatusCode;
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Assumed when neither the config nor the server names a context window.
 const FALLBACK_CONTEXT: usize = 16384;
 
-/// Client for one OpenAI-compatible endpoint. The semaphore mirrors the
-/// server's parallel slots: a slot is held per request, not per agent.
+/// Client for one OpenAI-compatible endpoint.
 pub struct Model {
     http: reqwest::Client,
     ep: Endpoint,
-    slots: Semaphore,
+    slots: Arc<Slots>,
     /// Names of all models the server offers.
     served: Vec<String>,
+}
+
+/// The parallel slots of an endpoint: a slot is held per request, not per
+/// agent. The limit outlives a connection, so that the requests of an old
+/// one still count after a reconnect.
+pub struct Slots {
+    gate: Semaphore,
+    count: Mutex<Count>,
+}
+
+#[derive(Default)]
+struct Count {
+    total: usize,
+    used: usize,
+    /// Slots to drop as they come back, because the limit was lowered.
+    surplus: usize,
+    /// Slot time up to `since`.
+    busy: Duration,
+    since: Option<Instant>,
+}
+
+impl Count {
+    /// Adds the slot time since the last change.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(since) = self.since {
+            self.busy += (now - since) * self.used as u32;
+        }
+        self.since = Some(now);
+    }
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Slots {
+            gate: Semaphore::new(0),
+            count: Mutex::default(),
+        }
+    }
+}
+
+impl Slots {
+    /// Sets the limit. Above a lower one, slots end as they come back.
+    pub fn resize(&self, total: usize) {
+        let mut count = self.count.lock().unwrap();
+        if total >= count.total {
+            let more = total - count.total;
+            let kept = more.min(count.surplus);
+            count.surplus -= kept;
+            self.gate.add_permits(more - kept);
+        } else {
+            let fewer = count.total - total;
+            count.surplus += fewer - self.gate.forget_permits(fewer);
+        }
+        count.total = total;
+    }
+
+    /// A slot, if one is free right now.
+    pub fn try_take(&self) -> Option<Slot<'_>> {
+        self.gate.try_acquire().ok().map(|permit| self.hold(permit))
+    }
+
+    pub async fn take(&self) -> Slot<'_> {
+        // Nothing ever closes the gate.
+        let permit = self.gate.acquire().await.expect("slots stay open");
+        self.hold(permit)
+    }
+
+    fn hold<'a>(&'a self, permit: SemaphorePermit<'a>) -> Slot<'a> {
+        let mut count = self.count.lock().unwrap();
+        count.tick();
+        count.used += 1;
+        Slot {
+            slots: self,
+            permit: Some(permit),
+        }
+    }
+
+    /// Slots in use and the limit.
+    pub fn in_use(&self) -> (usize, usize) {
+        let count = self.count.lock().unwrap();
+        (count.used, count.total)
+    }
+
+    /// How long slots were held so far, added up.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the utilisation comes later"))]
+    pub fn busy(&self) -> Duration {
+        let mut count = self.count.lock().unwrap();
+        count.tick();
+        count.busy
+    }
+}
+
+/// A slot in use. Dropping it gives it back, also when a request is cancelled.
+pub struct Slot<'a> {
+    slots: &'a Slots,
+    permit: Option<SemaphorePermit<'a>>,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut count = self.slots.count.lock().unwrap();
+        count.tick();
+        count.used -= 1;
+        if count.surplus > 0 {
+            count.surplus -= 1;
+            if let Some(permit) = self.permit.take() {
+                permit.forget();
+            }
+        }
+    }
+}
+
+/// Why a request failed, and whether trying again can help.
+#[derive(Debug)]
+pub enum Fault {
+    /// Nothing answers, or the connection broke off.
+    Gone(String),
+    /// The server failed (5xx). Some reject too long a context so, which no
+    /// repetition cures.
+    Failed(String),
+    /// Anything else, such as a 4xx or a reply nobody understands.
+    Rejected(String),
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (Fault::Gone(text) | Fault::Failed(text) | Fault::Rejected(text)) = self;
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for Fault {}
+
+/// Such errors come from the reply itself, which a repetition would not change.
+impl From<Box<dyn std::error::Error + Send + Sync>> for Fault {
+    fn from(e: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Fault::Rejected(e.to_string())
+    }
 }
 
 /// Arguments of a tool call; Err holds the reason they could not be parsed.
@@ -32,10 +173,17 @@ pub struct Reply {
     pub calls: Vec<Call>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Time spent waiting for a slot.
+    pub waited: Duration,
+    /// From sending the request to the first token, without the wait.
+    pub first_token: Option<Duration>,
+    /// Prompt tokens the server took from its cache.
+    pub cached_tokens: Option<u64>,
 }
 
 impl Model {
-    pub async fn connect(mut ep: Endpoint) -> Result<Self> {
+    /// The slots are those of the endpoint; their limit becomes `ep.slots`.
+    pub async fn connect(mut ep: Endpoint, slots: Arc<Slots>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .read_timeout(Duration::from_secs(900))
             .build()?;
@@ -72,7 +220,7 @@ impl Model {
             .iter()
             .filter_map(|m| m["id"].as_str().map(String::from))
             .collect();
-        let slots = Semaphore::new(ep.slots.max(1));
+        slots.resize(ep.slots.max(1));
         Ok(Model {
             http,
             ep,
@@ -101,9 +249,18 @@ impl Model {
         self.ep.context
     }
 
+    pub fn slots(&self) -> &Slots {
+        &self.slots
+    }
+
     /// `tools` is the OpenAI tool list; it is sent only in native mode.
     /// The reply is streamed, so progress can be shown while it is written.
-    pub async fn chat(&self, messages: &[Value], tools: &Value, emit: Emit<'_>) -> Result<Reply> {
+    pub async fn chat(
+        &self,
+        messages: &[Value],
+        tools: &Value,
+        emit: Emit<'_>,
+    ) -> std::result::Result<Reply, Fault> {
         let mut body = json!({
             "model": self.ep.model,
             "messages": messages,
@@ -120,29 +277,37 @@ impl Model {
         if !self.ep.api_key.is_empty() {
             req = req.bearer_auth(&self.ep.api_key);
         }
-        let _slot = self.slots.acquire().await?;
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|_| format!("Kein Modellserver unter {} erreichbar", self.ep.url))?;
+        let asked = Instant::now();
+        let _slot = match self.slots.try_take() {
+            Some(slot) => slot,
+            None => {
+                emit(Event::Waiting(Wait::Model));
+                self.slots.take().await
+            }
+        };
+        let waited = asked.elapsed();
+        let mut draft = Draft {
+            sent: Some(Instant::now()),
+            ..Draft::default()
+        };
+        let mut resp = req.send().await.map_err(|_| {
+            Fault::Gone(format!(
+                "Kein Modellserver unter {} erreichbar",
+                self.ep.url
+            ))
+        })?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await?;
-            let hint = if self.ep.tools == ToolMode::Native && text.contains("tools") {
-                "\nDer Server unterstützt vielleicht keine Tool-Aufrufe; versuche den Modus `text`."
-            } else {
-                ""
-            };
-            return Err(format!("Modellserver meldet {status}: {text}{hint}").into());
+            let text = resp.text().await.unwrap_or_default();
+            return Err(refusal(status, text, self.ep.tools));
         }
 
-        let mut draft = Draft::default();
         let mut buffer = Vec::new();
         let mut plain = Vec::new();
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| format!("Verbindung zum Modellserver abgebrochen: {e}"))?
+            .map_err(|e| Fault::Gone(format!("Verbindung zum Modellserver abgebrochen: {e}")))?
         {
             buffer.extend_from_slice(&chunk);
             while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
@@ -159,7 +324,26 @@ impl Model {
             plain.append(&mut buffer);
             draft.add(&parse(&plain)?, emit)?;
         }
-        Ok(draft.finish(self.ep.tools, emit))
+        let reply = draft.finish(self.ep.tools, emit);
+        Ok(Reply { waited, ..reply })
+    }
+}
+
+/// Sorts an answer other than success by whether waiting can help.
+fn refusal(status: StatusCode, text: String, mode: ToolMode) -> Fault {
+    if server::is_loading_reply(status.as_u16(), &text) {
+        return Fault::Gone("Der Modellserver lädt noch sein Modell".into());
+    }
+    let hint = if mode == ToolMode::Native && text.contains("tools") {
+        "\nDer Server unterstützt vielleicht keine Tool-Aufrufe; versuche den Modus `text`."
+    } else {
+        ""
+    };
+    let text = format!("Modellserver meldet {status}: {text}{hint}");
+    if status.is_server_error() {
+        Fault::Failed(text)
+    } else {
+        Fault::Rejected(text)
     }
 }
 
@@ -179,10 +363,14 @@ struct Draft {
     /// Characters of tool call arguments so far.
     arguments: usize,
     started: Option<Instant>,
+    /// When the request went out, and when the first token came back.
+    sent: Option<Instant>,
+    first: Option<Instant>,
     /// The server stopped the reply at its token limit.
     cut: bool,
     prompt_tokens: u64,
     completion_tokens: u64,
+    cached_tokens: Option<u64>,
 }
 
 impl Draft {
@@ -192,9 +380,15 @@ impl Draft {
             return Err(format!("Modellserver meldet: {}", v["error"]).into());
         }
         self.started.get_or_insert_with(Instant::now);
-        if let Some(n) = v["usage"]["prompt_tokens"].as_u64() {
+        let usage = &v["usage"];
+        if let Some(n) = usage["prompt_tokens"].as_u64() {
             self.prompt_tokens = n;
-            self.completion_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            self.completion_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
+        }
+        // The usual field, or what llama.cpp reports in its timings.
+        let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+        if let Some(n) = cached.or(v["timings"]["cache_n"].as_u64()) {
+            self.cached_tokens = Some(n);
         }
         let choice = &v["choices"][0];
         self.cut |= choice["finish_reason"] == "length";
@@ -204,6 +398,12 @@ impl Draft {
             &choice["delta"]
         };
         let filled = |key: &str| delta[key].as_str().filter(|t| !t.is_empty());
+        let parts = delta["tool_calls"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        if filled("reasoning_content").or(filled("content")).is_some() || !parts.is_empty() {
+            self.first.get_or_insert_with(Instant::now);
+        }
         if let Some(text) = filled("reasoning_content") {
             emit(Event::Thought(text.into()));
         }
@@ -211,8 +411,7 @@ impl Draft {
             self.content.push_str(text);
             emit(Event::Text(text.into()));
         }
-        let parts = delta["tool_calls"].as_array().into_iter().flatten();
-        for (i, part) in parts.enumerate() {
+        for (i, part) in parts.iter().enumerate() {
             let i = part["index"].as_u64().map_or(i, |n| n as usize);
             let name = self.add_call(i, part);
             emit(Event::Drafting(name, self.arguments));
@@ -270,11 +469,15 @@ impl Draft {
         if !self.calls.is_empty() && mode == ToolMode::Native {
             message["tool_calls"] = Value::Array(self.calls);
         }
+        let first_token = self.first.zip(self.sent);
         Reply {
             message,
             calls,
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
+            waited: Duration::ZERO,
+            first_token: first_token.map(|(first, sent)| first.duration_since(sent)),
+            cached_tokens: self.cached_tokens,
         }
     }
 }
@@ -424,6 +627,7 @@ fn after_reasoning(content: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     fn args(call: &Call) -> &Value {
         call.args.as_ref().unwrap()
@@ -437,9 +641,13 @@ mod tests {
                 seen.lock().unwrap().push_str(&t);
             }
         };
-        let mut draft = Draft::default();
+        let mut draft = Draft {
+            sent: Some(Instant::now()),
+            ..Draft::default()
+        };
         let call = |part: Value| json!({ "choices": [{ "delta": { "tool_calls": [part] } }] });
         for chunk in [
+            json!({ "choices": [{ "delta": { "role": "assistant", "content": null } }] }),
             json!({ "choices": [{ "delta": { "reasoning_content": "hm " } }] }),
             json!({ "choices": [{ "delta": { "content": "Los" } }] }),
             call(json!({ "index": 0, "id": "a", "function": { "name": "read", "arguments": "" } })),
@@ -448,10 +656,16 @@ mod tests {
             call(
                 json!({ "index": 1, "id": "b", "function": { "name": "done", "arguments": "{}" } }),
             ),
-            json!({ "choices": [], "usage": { "prompt_tokens": 7, "completion_tokens": 3 } }),
+            // The last chunk of llama.cpp.
+            json!({
+                "choices": [],
+                "usage": { "prompt_tokens": 7, "completion_tokens": 3 },
+                "timings": { "cache_n": 4, "prompt_n": 3 },
+            }),
         ] {
             draft.add(&chunk, &emit).unwrap();
         }
+        let first = draft.first.unwrap();
         let reply = draft.finish(ToolMode::Native, &emit);
         assert_eq!(*seen.lock().unwrap(), "hm Los");
         assert_eq!(reply.message["content"], "Los");
@@ -459,8 +673,142 @@ mod tests {
         assert_eq!((&*reply.calls[0].id, &*reply.calls[0].name), ("a", "read"));
         assert_eq!(args(&reply.calls[0])["path"], "x");
         assert_eq!((reply.prompt_tokens, reply.completion_tokens), (7, 3));
+        assert_eq!(reply.cached_tokens, Some(4));
+        assert!(reply.first_token.is_some() && first < Instant::now());
     }
 
+    #[test]
+    fn tells_failures_worth_waiting_for() {
+        let fault = |code, text: &str| {
+            let status = StatusCode::from_u16(code).unwrap();
+            refusal(status, text.into(), ToolMode::Native)
+        };
+        // What llama.cpp answers while it loads its model.
+        let loading =
+            r#"{"error":{"message":"Loading model","type":"unavailable_error","code":503}}"#;
+        assert!(matches!(fault(503, loading), Fault::Gone(_)));
+        assert!(matches!(fault(503, "busy"), Fault::Failed(_)));
+        let rejected = fault(400, "unknown field: tools");
+        assert!(matches!(rejected, Fault::Rejected(_)));
+        assert!(rejected
+            .to_string()
+            .starts_with("Modellserver meldet 400 Bad Request"));
+        assert!(rejected.to_string().ends_with("versuche den Modus `text`."));
+    }
+
+    #[test]
+    fn a_lower_limit_takes_effect_as_slots_come_back() {
+        let slots = Slots::default();
+        slots.resize(2);
+        let (a, b) = (slots.try_take().unwrap(), slots.try_take().unwrap());
+        slots.resize(1);
+        assert_eq!(slots.in_use(), (2, 1));
+        drop(a);
+        assert!(slots.try_take().is_none());
+        drop(b);
+        let c = slots.try_take();
+        assert!(c.is_some() && slots.try_take().is_none());
+        drop(c);
+        slots.resize(3);
+        let all: Vec<Slot> = (0..3).filter_map(|_| slots.try_take()).collect();
+        assert_eq!((all.len(), slots.in_use()), (3, (3, 3)));
+        assert!(slots.try_take().is_none());
+    }
+
+    /// A model server that takes its time with every chat. It records how
+    /// many it works on at once and the most so far.
+    async fn slow() -> (String, Arc<Mutex<(usize, usize)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let load = Arc::new(Mutex::new((0, 0)));
+        let seen = load.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let load = load.clone();
+                tokio::spawn(async move {
+                    let Some((path, _)) = fake::read(&mut sock).await else {
+                        return;
+                    };
+                    if path.ends_with("/models") {
+                        let list = json!({ "data": [{ "id": "test" }] });
+                        return fake::answer(sock, "200 OK", &list.to_string()).await;
+                    }
+                    {
+                        let mut load = load.lock().unwrap();
+                        load.0 += 1;
+                        load.1 = load.1.max(load.0);
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    load.lock().unwrap().0 -= 1;
+                    let reply = json!({ "choices": [{ "message": { "content": "ok" } }] });
+                    fake::answer(sock, "200 OK", &reply.to_string()).await;
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    async fn connect(url: &str, slots: usize, shared: &Arc<Slots>) -> Model {
+        let mut ep = Endpoint::new(url.into());
+        ep.slots = slots;
+        Model::connect(ep, shared.clone()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn never_sends_more_requests_than_slots() {
+        let (url, load) = slow().await;
+        let slots = Arc::new(Slots::default());
+        let model = connect(&url, 2, &slots).await;
+        let waits = Mutex::new(0);
+        let emit = |e: Event| {
+            if matches!(e, Event::Waiting(Wait::Model)) {
+                *waits.lock().unwrap() += 1;
+            }
+        };
+        let tools = json!([]);
+        let chat = || model.chat(&[], &tools, &emit);
+        let (a, b, c, d) = tokio::join!(chat(), chat(), chat(), chat());
+        let waited = [a, b, c, d].map(|r| r.unwrap().waited);
+        let long = waited.iter().filter(|w| **w >= Duration::from_millis(100));
+        assert_eq!(long.count(), 2);
+        assert_eq!(load.lock().unwrap().1, 2);
+        assert_eq!(*waits.lock().unwrap(), 2);
+        assert_eq!(slots.in_use(), (0, 2));
+        assert!(slots.busy() >= Duration::from_millis(4 * 200));
+    }
+
+    async fn ask(model: &Model) {
+        model.chat(&[], &json!([]), &|_| {}).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_gives_its_slot_back() {
+        let (url, _) = slow().await;
+        let slots = Arc::new(Slots::default());
+        let model = connect(&url, 1, &slots).await;
+        let limit = Duration::from_millis(50);
+        assert!(tokio::time::timeout(limit, ask(&model)).await.is_err());
+        assert_eq!(slots.in_use(), (0, 1));
+        assert!(slots.busy() > Duration::ZERO);
+        assert!(slots.try_take().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_keeps_the_limit() {
+        let (url, load) = slow().await;
+        let slots = Arc::new(Slots::default());
+        let old = connect(&url, 2, &slots).await;
+        // The new connection comes while the old one holds both slots.
+        let again = async {
+            let new = connect(&url, 2, &slots).await;
+            assert_eq!(slots.in_use(), (2, 2));
+            tokio::join!(ask(&new), ask(&new));
+        };
+        tokio::join!(ask(&old), ask(&old), again);
+        assert_eq!(load.lock().unwrap().1, 2);
+        assert_eq!(slots.in_use(), (0, 2));
+    }
     #[test]
     fn prose_hides_reasoning_and_markup() {
         assert_eq!(prose("<think>a</think> Los. <tool_call>\n<f"), "Los.");
@@ -516,5 +864,52 @@ mod tests {
         let calls = parse_text_calls("<tool_call>{\"name\": \"read\", </tool_call>");
         assert_eq!(calls.len(), 1);
         assert!(calls[0].args.is_err());
+    }
+}
+
+/// Pieces of a model server for tests.
+#[cfg(test)]
+pub mod fake {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// The path and body of the request on a connection, or None if the
+    /// client gives up before it has sent all of it.
+    pub async fn read(sock: &mut TcpStream) -> Option<(String, String)> {
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 8192];
+            let n = sock.read(&mut chunk).await.ok().filter(|n| *n > 0)?;
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let length: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (key, value) = l.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + length {
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&buf[end + 4..]).into_owned();
+                return Some((path, body));
+            }
+        }
+    }
+
+    /// Answers with a status such as "200 OK" and a JSON body, then closes.
+    pub async fn answer(mut sock: TcpStream, status: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        // The client may have given up already.
+        let _ = sock.write_all(response.as_bytes()).await;
+        let _ = sock.shutdown().await;
     }
 }

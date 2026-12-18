@@ -2,11 +2,13 @@
 //! opens. The only place that knows a particular server.
 
 use crate::config::{local_port, Endpoint};
-use crate::model::Model;
+use crate::model::{Model, Slots};
 use crate::tree::Tree;
 use ignore::WalkBuilder;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
@@ -22,11 +24,25 @@ struct Server {
     command: Vec<String>,
     child: Child,
     _tree: Tree,
+    /// It has served a connection, so it got past loading its model.
+    answered: bool,
 }
 
 impl Server {
     fn ended(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
+    }
+
+    /// One that answered and no longer listens is ending, for instance
+    /// because it was killed, even if the process is not quite gone yet.
+    async fn is_gone(&mut self, port: Option<u16>) -> bool {
+        if self.ended().is_some() {
+            return true;
+        }
+        let Some(port) = port.filter(|_| self.answered) else {
+            return false;
+        };
+        !listening(port).await
     }
 }
 
@@ -42,6 +58,8 @@ pub struct Host {
     /// The folder for the server's log.
     dir: Option<PathBuf>,
     server: Mutex<Option<Server>>,
+    /// The slot limit of the endpoint, which outlives every connection.
+    slots: Arc<Slots>,
 }
 
 impl Host {
@@ -49,6 +67,7 @@ impl Host {
         Host {
             dir,
             server: Mutex::default(),
+            slots: Arc::default(),
         }
     }
 
@@ -76,8 +95,10 @@ impl Host {
         loading: &(dyn Fn() + Sync),
     ) -> Result<Model, Failure> {
         let mut server = self.server.lock().await;
-        let outdated = |s: &mut Server| s.command != ep.start || s.ended().is_some();
-        let replaced = server.as_mut().is_some_and(outdated);
+        let replaced = match server.as_mut() {
+            Some(own) => own.command != ep.start || own.is_gone(local_port(&ep.url)).await,
+            None => false,
+        };
         if replaced {
             *server = None;
         }
@@ -119,8 +140,13 @@ impl Host {
             } else if is_loading(&ep.url).await {
                 "Der Modellserver lädt noch sein Modell".into()
             } else {
-                match Model::connect(ep.clone()).await {
-                    Ok(model) => return Ok(model),
+                match Model::connect(fill(ep.clone()).await, self.slots.clone()).await {
+                    Ok(model) => {
+                        if let Some(own) = server.as_mut() {
+                            own.answered = true;
+                        }
+                        return Ok(model);
+                    }
                     Err(e) => e.to_string(),
                 }
             };
@@ -173,6 +199,7 @@ impl Host {
             command: command.to_vec(),
             child,
             _tree: tree,
+            answered: false,
         })
     }
 
@@ -232,11 +259,72 @@ async fn find() -> Option<String> {
     None
 }
 
+/// The address of the server without the part for the OpenAI API.
+fn base(url: &str) -> &str {
+    url.trim_end_matches('/').trim_end_matches("/v1")
+}
+
 /// While llama.cpp loads a model, some versions already list it, without its
 /// context size. The health check tells the truth.
 async fn is_loading(url: &str) -> bool {
-    let base = url.trim_end_matches('/').trim_end_matches("/v1");
-    status(&format!("{base}/health")).await == Some(503)
+    status(&format!("{}/health", base(url))).await == Some(503)
+}
+
+/// llama.cpp answers every request with 503 while it loads its model: the
+/// server is not there yet rather than failing.
+pub fn is_loading_reply(status: u16, text: &str) -> bool {
+    status == 503 && text.contains("Loading model")
+}
+
+/// What llama.cpp says about its slots.
+struct Props {
+    slots: usize,
+    /// The context window each slot reports.
+    context: usize,
+}
+
+/// Asks llama.cpp about its slots. Without an answer, there is one.
+async fn props(ep: &Endpoint) -> Props {
+    let answer = async {
+        let mut request = reqwest::Client::new().get(format!("{}/props", base(&ep.url)));
+        if !ep.api_key.is_empty() {
+            request = request.bearer_auth(&ep.api_key);
+        }
+        let response = request.timeout(Duration::from_secs(2)).send().await.ok()?;
+        response.error_for_status().ok()?.json::<Value>().await.ok()
+    };
+    let props = answer.await.unwrap_or_default();
+    let count = |v: &Value| v.as_u64().map_or(0, |n| n as usize);
+    Props {
+        slots: count(&props["total_slots"]).max(1),
+        context: count(&props["default_generation_settings"]["n_ctx"]),
+    }
+}
+
+/// Whether the slots share one context, as with `--kv-unified`. Each then
+/// reports all of it, which only the `-c` of the command tells apart from
+/// a large context of its own.
+fn shares_context(command: &[String], props: &Props) -> bool {
+    let mut arguments = command.iter();
+    let variable = arguments.find_map(|a| a.strip_prefix("LLAMA_ARG_CTX_SIZE="));
+    let size = option(command, &["-c", "--ctx-size"]).or(variable);
+    props.slots > 1 && size.and_then(|s| s.parse().ok()) == Some(props.context)
+}
+
+/// Fills in what the config leaves open about the slots: how many, and
+/// the share of the context for each if they share one.
+async fn fill(mut ep: Endpoint) -> Endpoint {
+    if ep.slots > 0 && ep.context > 0 {
+        return ep;
+    }
+    let props = props(&ep).await;
+    if ep.slots == 0 {
+        ep.slots = props.slots;
+    }
+    if ep.context == 0 && shares_context(&ep.start, &props) {
+        ep.context = props.context / props.slots;
+    }
+    ep
 }
 
 /// The value of an option in a command.
@@ -520,7 +608,10 @@ fn is_model(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::fake;
     use crate::tools::temp_project;
+    use tokio::sync::Notify;
+    use tokio::task::JoinHandle;
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(ToString::to_string).collect()
@@ -602,6 +693,47 @@ mod tests {
         assert_eq!(scan(&[]), (None, Vec::new()));
     }
 
+    /// Answers one request with a status and a body; returns the address
+    /// and, once known, the path that was asked for.
+    async fn answering(status: &'static str, body: String) -> (String, JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let asked = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (path, _) = fake::read(&mut sock).await.unwrap();
+            fake::answer(sock, status, &body).await;
+            path
+        });
+        (url, asked)
+    }
+
+    #[tokio::test]
+    async fn asks_llama_cpp_for_its_slots() {
+        let body = r#"{"total_slots":3,"default_generation_settings":{"n_ctx":8192}}"#;
+        let (url, asked) = answering("200 OK", body.into()).await;
+        let found = props(&Endpoint::new(url)).await;
+        assert_eq!((found.slots, found.context), (3, 8192));
+        assert_eq!(asked.await.unwrap(), "/props");
+
+        let (url, _) = answering("404 Not Found", String::new()).await;
+        assert_eq!(props(&Endpoint::new(url)).await.slots, 1);
+    }
+
+    #[test]
+    fn sees_slots_that_share_their_context() {
+        let props = |slots, context| Props { slots, context };
+        // As llama.cpp reports `-np 2 -c 65536`, with and without `--kv-unified`.
+        let command = strings(&["llama-server", "-c", "65536", "-np", "2", "--kv-unified"]);
+        assert!(shares_context(&command, &props(2, 65536)));
+        assert!(!shares_context(&command, &props(2, 32768)));
+        assert!(!shares_context(&command, &props(1, 65536)));
+        // Without `-np`, llama.cpp chooses 4 slots that share the context.
+        let variable = strings(&["env", "LLAMA_ARG_CTX_SIZE=65536", "llama-server"]);
+        assert!(shares_context(&variable, &props(4, 65536)));
+        let unknown = strings(&["llama-server"]);
+        assert!(!shares_context(&unknown, &props(4, 65536)));
+    }
+
     /// A port nobody listens on. One that was just free would not do: while
     /// other tests start programs, those inherit it for a moment.
     const CLOSED: u16 = 1;
@@ -632,6 +764,34 @@ mod tests {
         ep.start = strings(&["agento-does-not-exist"]);
         let missing = host.connect(&mut ep, &|| {}).await.err().unwrap();
         assert!(missing.text.contains("lässt sich nicht starten"));
+    }
+
+    #[tokio::test]
+    async fn starts_a_server_again_that_was_killed() {
+        let host = Host::new(None);
+        let mut ep = Endpoint::new(address(CLOSED));
+        ep.start = strings(if cfg!(windows) {
+            &["ping", "-n", "30", "127.0.0.1"]
+        } else {
+            &["sleep", "30"]
+        });
+        // Right after a kill the process may still be there, but no longer
+        // listens.
+        let mut killed = host.start(&ep.start).unwrap();
+        killed.answered = true;
+        let before = killed.child.id();
+        *host.server.lock().await = Some(killed);
+
+        let loading = Notify::new();
+        let told = || loading.notify_one();
+        tokio::select! {
+            _ = host.connect(&mut ep, &told) => panic!("nothing listens"),
+            () = loading.notified() => {}
+        }
+        let server = host.server.lock().await;
+        let now = server.as_ref().and_then(|s| s.child.id());
+        assert!(now.is_some() && now != before, "{now:?}");
+        assert!(!ep.start.is_empty());
     }
 
     #[cfg(target_os = "linux")]
