@@ -235,6 +235,8 @@ Die Messwerte aus dem echten Betrieb fließen zurück: Erfolgsquote im ersten Ve
 
 Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige Aufgaben laufen gleichzeitig, landen im Projekt, und die Slots des Modellservers sind dabei ausgelastet. `agento probe` und mehrere Endpunkte folgen mit 0.7.
 
+**Umgesetzt** mit 0.6.0 (2026-12-18). Abnahme auf dem Testrechner mit Qwen 4 und `-np 2`, Container: `agento task` mit vier unabhängigen Aufgaben an einem Python-Projekt (Fehler beheben, Funktion ergänzen, Aufräumen, README). Alle vier landeten nach 62 s ohne Konflikt; die Slots waren bei voller Last zu 100 % und über den ganzen Lauf zu 81 % belegt, bei 96 Tokens/s. Danach liefen die 11 Tests im Projekt durch. Die Oberfläche wurde im Pseudoterminal mit dem echten Modell geprüft: zwei Agenten gleichzeitig, Meldungen, Ansicht „Aufgaben“, Konflikt zwischen Agenten, `/undo`, Strg+C, Wiederherstellen angehaltener Agenten und `/close`.
+
 **Begriffe**
 
 - Ein **Agent** ist ein Gespräch mit eigener Warteschlange, eigener Arbeitskopie und eigenem Container. Er bearbeitet seine Aufgaben nacheinander, Folgeaufgaben kennen sein Gespräch. Das ist der eine Agent aus 0.5, nur mehrfach.
