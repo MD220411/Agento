@@ -322,7 +322,11 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
             eprintln!("   {}  +{}  −{}", file.name, file.added, file.removed);
         }
         match outcome.place {
-            Place::Project => ui::saved::end(space.dir(), result.is_ok()),
+            // Changes in the project without success: an Agento that ended
+            // while it wrote them.
+            Place::Project => {
+                ui::saved::end(space.dir(), result.is_ok() || !outcome.files.is_empty())
+            }
             Place::Copy => eprintln!("Diese Änderungen sind nicht im Projekt. `agento` zeigt sie."),
             Place::Conflict(files) => {
                 let files = files.join(", ");

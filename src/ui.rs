@@ -313,11 +313,19 @@ pub async fn run(mut setup: Setup) -> Result<()> {
     read_input(tx);
     app.connect();
     app.prepare(None);
-    app.restore(false);
-    if let Some(Place::Conflict(files)) = pending.map(|p| p.place) {
-        app.conflict(&files);
-    } else if app.open {
-        app.note(OPEN, Ink::Copper);
+    let pending = pending.map(|p| (p.place, p.files));
+    // Agento ended while it wrote the changes of a task into the project,
+    // and they have all arrived.
+    let landed = matches!(&pending, Some((Place::Project, files)) if !files.is_empty());
+    app.restore(false, landed);
+    match pending {
+        Some((Place::Conflict(files), _)) => app.conflict(&files),
+        Some((_, files)) if landed => {
+            let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+            app.note(&format!("Übernommen: {}", names.join(", ")), Ink::Green);
+        }
+        _ if app.open => app.note(OPEN, Ink::Copper),
+        _ => {}
     }
     app.warm_up();
     app.load_changes();
@@ -524,8 +532,9 @@ impl App {
     }
 
     /// Brings the saved conversation back if something in it is unfinished,
-    /// or if the human wants it.
-    fn restore(&mut self, wanted: bool) {
+    /// or if the human wants it. With `landed`, the running task has ended
+    /// and its changes are in the project.
+    fn restore(&mut self, wanted: bool, landed: bool) {
         let saved = self.folder.as_deref().and_then(saved::load);
         self.can_resume = saved.is_some();
         let unfinished = self.folder.as_deref().is_some_and(Workspace::is_unfinished);
@@ -543,7 +552,9 @@ impl App {
         } = saved;
         let mut stopped = false;
         for task in &mut tasks {
-            if task.state == State::Running {
+            if task.state == State::Running && landed {
+                task.state = State::Done;
+            } else if task.state == State::Running {
                 task.state = State::Cancelled;
                 stopped = true;
             }
@@ -992,7 +1003,7 @@ impl App {
                 "Das geht nur in einem leeren Verlauf, direkt nach dem Start oder nach /new.",
                 Ink::Copper,
             ),
-            "resume" => self.restore(true),
+            "resume" => self.restore(true, false),
             "model" if !arg.is_empty() => {
                 let served = match &self.link {
                     Link::Ready(model) => model.served().iter().any(|name| name == arg),
@@ -1729,7 +1740,7 @@ mod tests {
         drop(app);
 
         let mut app = app_with(project.clone(), Ok(reopen()));
-        app.restore(false);
+        app.restore(false, false);
         assert!(app.held && app.open && app.restored);
         let screen = text(&mut app, 80, 30);
         for part in [
@@ -1753,7 +1764,7 @@ mod tests {
         let mut space = reopen();
         space.undo().await.unwrap().unwrap();
         let mut app = app_with(project.clone(), Ok(space));
-        app.restore(false);
+        app.restore(false, false);
         assert!(app.tasks.is_empty());
         assert!(text(&mut app, 80, 30).contains("/resume holt"));
         write(&mut app, "/resume");
