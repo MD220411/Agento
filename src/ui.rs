@@ -1410,7 +1410,6 @@ impl App {
                     }
                 }
             }
-            worker::Event::Waiting(_) => {}
         }
     }
 

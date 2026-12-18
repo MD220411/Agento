@@ -6,10 +6,6 @@ mod tools;
 mod tree;
 mod ui;
 mod update;
-#[expect(
-    dead_code,
-    reason = "waits for the model server, and showing waits, come with step 2 of 0.6"
-)]
 mod worker;
 mod workspace;
 
@@ -319,12 +315,15 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         _ => {}
     };
     // The first wait for the server starts our own llama.cpp again if it
-    // has ended. The session keeps its connection.
+    // has ended; a foreign one is only waited for. The session keeps its
+    // connection.
     let revive = async {
         waiting.notified().await;
         eprintln!("Der Modellserver antwortet nicht. Agento wartet auf ihn …");
-        if let Err(failure) = host.connect(&mut setup.endpoint, &loading).await {
-            eprintln!("{}", failure.text);
+        if host.is_running() {
+            if let Err(failure) = host.connect(&mut setup.endpoint, &loading).await {
+                eprintln!("{}", failure.text);
+            }
         }
         std::future::pending().await
     };

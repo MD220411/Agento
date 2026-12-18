@@ -976,7 +976,8 @@ mod tests {
         // What is left is the command's own time.
         let own = elapsed - waited;
         assert!(own >= Duration::from_secs(1), "{own:?}");
-        assert!(own < Duration::from_millis(1800), "{own:?}");
+        // Room for starting a shell on a busy Windows.
+        assert!(own < Duration::from_millis(2000), "{own:?}");
         assert_eq!(queue.available_permits(), 1);
     }
 

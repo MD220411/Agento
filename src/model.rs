@@ -121,11 +121,15 @@ impl Drop for Slot<'_> {
         let mut count = self.slots.count.lock().unwrap();
         count.tick();
         count.used -= 1;
+        // Under the lock, so that a resize sees either the slot or its permit.
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
         if count.surplus > 0 {
             count.surplus -= 1;
-            if let Some(permit) = self.permit.take() {
-                permit.forget();
-            }
+            permit.forget();
+        } else {
+            drop(permit);
         }
     }
 }

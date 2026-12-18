@@ -70,7 +70,9 @@ impl Allowed {
             Some(heavy) => heavy,
             None => default.await,
         };
+        // More than a queue can count would make it panic.
         own.min(self.project.heavy.unwrap_or(own))
+            .min(tokio::sync::Semaphore::MAX_PERMITS)
     }
 }
 
