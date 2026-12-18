@@ -301,6 +301,10 @@ url = "http://localhost:8080/v1"
 # workers = 4           # Agenten gleichzeitig, Standard: doppelte Slotzahl, 2 bis 8
 # heavy = 2             # Befehle gleichzeitig, Standard: nach Kernen und Speicher
 
+[checks]                # optional; erst wenn sie gelingen, ist eine Aufgabe fertig
+# build = "cargo build"
+# test = "cargo test"
+
 [protect]               # optional
 # paths = ["docs/interfaces.md", "vendor/"]   # das darf kein Agent ändern
 
@@ -311,6 +315,8 @@ output_chars = 8000
 ```
 
 - Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange.
+- Die Befehle unter `[checks]` führt Agento aus, sobald der Agent eine Aufgabe mit Änderungen fertig meldet, `build` zuerst. Schlägt einer fehl, bekommt der Agent die Ausgabe und arbeitet weiter; nach drei solchen Anläufen scheitert die Aufgabe, und ihre Änderungen bleiben in der Kopie. Die Befehle laufen wie die des Agenten: im Container, ohne Container mit deinen Rechten. Prüfe sie deshalb in einem fremden Projekt, bevor du dort ohne Container arbeitest.
+- Am Ende von `agento task` steht, was Agento selbst gezählt hat: Dateien, Zeilen und was davon netto bleibt.
 - Was unter `[protect]` steht, lehnen die Datei-Werkzeuge des Agenten ab. Ändert ein Befehl eine solche Datei trotzdem, übernimmt Agento die Aufgabe nicht; ihre Änderungen bleiben in der Kopie, und `/apply` oder `/undo` entscheidet.
 - Eine Datei `AGENTO.md` im Projekt enthält Regeln, die jeder Agent zu Beginn bekommt, etwa Konventionen oder was als eingefroren gilt.
 - `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento --steps 5`.

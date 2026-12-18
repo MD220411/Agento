@@ -113,7 +113,9 @@ impl Options {
             )
             .into());
         }
+        let checks = config.checks();
         let mut limits = config.limits.or(shared.limits.clone()).unwrap_or_default();
+        limits.checks = checks;
         if let Some(steps) = self.steps {
             limits.steps = steps;
         }

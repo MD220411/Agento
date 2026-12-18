@@ -356,6 +356,29 @@ fn print_files(tag: &str, files: &[FileChange]) {
     for file in files {
         eprintln!("{tag}   {}  +{}  −{}", file.name, file.added, file.removed);
     }
+    if let Some(sum) = sum(files) {
+        eprintln!("{tag}   {sum}");
+    }
+}
+
+/// What Agento has counted itself, so that nobody has to take the word of
+/// a model for it: files and lines, and what is left of them.
+fn sum(files: &[FileChange]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let added: usize = files.iter().map(|file| file.added).sum();
+    let removed: usize = files.iter().map(|file| file.removed).sum();
+    let net = match added.cmp(&removed) {
+        std::cmp::Ordering::Greater => format!("{} Zeilen mehr", added - removed),
+        std::cmp::Ordering::Less => format!("{} Zeilen weniger", removed - added),
+        std::cmp::Ordering::Equal => "gleich viele Zeilen".into(),
+    };
+    let count = match files.len() {
+        1 => "1 Datei".to_string(),
+        n => format!("{n} Dateien"),
+    };
+    Some(format!("{count}  +{added}  −{removed}, {net}"))
 }
 
 /// Prints the figures and changes of the one task and returns its answer.
@@ -679,6 +702,22 @@ mod tests {
 
     fn all_landed(done: &Done) -> bool {
         matches!(done, Done::Many(ends) if ends.iter().all(|end| *end == End::Landed))
+    }
+
+    #[test]
+    fn the_changes_are_summed_up_as_counted() {
+        let file = |name: &str, added, removed| FileChange {
+            name: name.into(),
+            added,
+            removed,
+        };
+        assert_eq!(sum(&[]), None);
+        let files = [file("a", 20, 5), file("b", 2, 5)];
+        assert_eq!(sum(&files).unwrap(), "2 Dateien  +22  −10, 12 Zeilen mehr");
+        assert_eq!(
+            sum(&files[1..]).unwrap(),
+            "1 Datei  +2  −5, 3 Zeilen weniger"
+        );
     }
 
     #[test]
