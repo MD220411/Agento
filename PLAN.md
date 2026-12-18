@@ -381,7 +381,7 @@ Tests mit 0.6 auf einem Linux-Rechner ohne Container (2026-12-18) haben gezeigt,
 - *CLI:* Optionen gelten vor und hinter dem Unterbefehl.
 - *Statusordner:* Entsteht mit der ersten Aufgabe. Ein Ordner ohne Gespräch und ohne Änderungen wird beim Beenden gelöscht. Ein Start im Home-Ordner oder in `/` wird abgelehnt, wenn es kein Projekt ist (kein `.git`, keine `agento.toml`).
 
-**0.7: Worker und Merge-Queue.**
+**0.7: Worker und Merge-Queue.** 0.7.0 (2026-12-18) enthält, was unten als umgesetzt markiert ist; der Rest folgt in 0.7.x. Noch nicht mit Qwen 4 abgenommen.
 
 - *Kopien immer* (umgesetzt). Die Ausnahmen für sehr große Projekte und Projekte mit weiteren Repositorys bleiben; dort arbeitet ein Worker im Projekt, und Agento sagt es. Von Git ignorierte Ordner fehlen in der Kopie wie bisher im Container; der Prompt sagt es.
 - *Schutzstufen:* Container, sonst unter Linux `bwrap`, wenn installiert (schreibbar sind nur Kopie und Hilfsordner, kein Netzwerk), sonst keine. Die Stufe steht in der Statuszeile. Ohne Stufe nennt Agento einmal den Befehl, der Podman installiert.

@@ -1,6 +1,6 @@
 [package]
 name = "agento"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 description = "Harness for concurrent AI coding agents on local models"
 repository = "https://github.com/MD220411/Agento"
