@@ -450,6 +450,7 @@ impl Lane {
     /// The human or another agent has changed the same places in the
     /// project as this one.
     pub fn conflict(&mut self, files: &[String]) {
+        self.remark = Some(crate::scheduler::conflict_remark(files));
         let files = files.join(", ");
         (self.held, self.conflict) = (true, true);
         self.note(
@@ -460,12 +461,6 @@ impl Lane {
             ),
             Ink::Copper,
         );
-        self.remark = Some(format!(
-            "The user or another agent has changed the same places in the project in the \
-            meantime: {files}. Where both versions could be put together, the files contain \
-            conflict markers; resolve them so that both intentions are kept. Other files are as \
-            the project has them."
-        ));
     }
 
     /// Starts the next waiting task if nothing in the agent stands in the
