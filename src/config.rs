@@ -182,7 +182,9 @@ impl Default for Limits {
 /// A missing file is an empty config, so Agento starts without one.
 pub fn load(path: &Path) -> Result<Config> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Ok(toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?),
+        Ok(text) => {
+            Ok(toml_edit::de::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
@@ -280,7 +282,7 @@ mod tests {
 
     #[test]
     fn a_project_cannot_loosen_the_sandbox() {
-        let parse = |text: &str| toml::from_str::<Config>(text).unwrap().sandbox;
+        let parse = |text: &str| toml_edit::de::from_str::<Config>(text).unwrap().sandbox;
         let user = parse("[sandbox]\nruntime = \"docker\"\nnetwork = true\nimage = \"a\"");
         let joined = user
             .clone()
@@ -301,12 +303,12 @@ mod tests {
                 .join(parse(&format!("[sandbox]\n{text}")))
                 .is_err());
         }
-        assert!(toml::from_str::<Config>("[sandbox]\nnetwrok = false").is_err());
+        assert!(toml_edit::de::from_str::<Config>("[sandbox]\nnetwrok = false").is_err());
     }
 
     #[tokio::test]
     async fn a_project_can_only_lower_exec() {
-        let parse = |text: &str| toml::from_str::<Config>(text).unwrap().exec;
+        let parse = |text: &str| toml_edit::de::from_str::<Config>(text).unwrap().exec;
         let user = parse("[exec]\nworkers = 4\nheavy = 3");
         assert_eq!((user.workers, user.heavy), (Some(4), Some(3)));
         let heavy = |user: Exec, project: &str| {
@@ -331,9 +333,11 @@ mod tests {
             "[exec]\nheavy = 0",
             "[exec]\nworkers = 0",
         ] {
-            assert!(toml::from_str::<Config>(text).is_err(), "{text}");
+            assert!(toml_edit::de::from_str::<Config>(text).is_err(), "{text}");
         }
-        let error = toml::from_str::<Config>("[exec]\nheavy = 0").err().unwrap();
+        let error = toml_edit::de::from_str::<Config>("[exec]\nheavy = 0")
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("mindestens 1"), "{error}");
     }
 
@@ -377,7 +381,8 @@ mod tests {
 
     #[test]
     fn slots_are_asked_for_unless_configured() {
-        let parse = |text: &str| toml::from_str::<Config>(text).unwrap().endpoints[0].slots;
+        let parse =
+            |text: &str| toml_edit::de::from_str::<Config>(text).unwrap().endpoints[0].slots;
         assert_eq!(parse("[[endpoint]]\nurl = \"http://box/v1\""), 0);
         assert_eq!(parse("[[endpoint]]\nurl = \"http://box/v1\"\nslots = 3"), 3);
         assert_eq!(Endpoint::new("http://box/v1".into()).slots, 0);
