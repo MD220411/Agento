@@ -40,8 +40,9 @@ const OTHER_IMAGE: &str = "docker.io/library/python:3";
 /// Keeps packages out of the project, where those for Linux would get in the
 /// way of those for Windows. Caches for downloads are made for use by several
 /// at once, so all agents share them.
-const ENV: [(&str, &str); 8] = [
+const ENV: [(&str, &str); 9] = [
     ("LANG", "C.UTF-8"),
+    ("TMPDIR", "/tmp"),
     ("CARGO_HOME", "/var/tmp/home/.cargo"),
     ("GOPATH", "/var/tmp/home/go"),
     ("GOCACHE", "/var/tmp/home/.cache/go-build"),
@@ -288,7 +289,8 @@ impl Sandbox {
         // Without this, Docker would create files that belong to root.
         // Podman maps the container's root to the user.
         add("--user", self.user());
-        add("--tmpfs", "/tmp".into());
+        // Builds run programs from /tmp, which the default forbids.
+        add("--tmpfs", "/tmp:rw,exec,mode=1777".into());
         add("--mount", bind(&self.work, ROOT));
         let volume = self.volume();
         add(
@@ -301,6 +303,16 @@ impl Sandbox {
             add("--mount", bind(&git, &format!("{ROOT}/.git")) + ",readonly");
         } else {
             add("--mount", format!("type=tmpfs,target={ROOT}/.git,readonly"));
+        }
+        // Projects with repositories inside are not copied.
+        if self.work == self.project {
+            for inner in workspace::repositories(&self.project) {
+                let target = format!("{ROOT}/{}", inner.to_string_lossy().replace('\\', "/"));
+                add(
+                    "--mount",
+                    bind(&self.project.join(inner), &target) + ",readonly",
+                );
+            }
         }
         add("--workdir", ROOT.into());
         for (name, value) in ENV {
@@ -384,7 +396,15 @@ impl Sandbox {
     }
 
     async fn call(&self, args: &[&str]) -> Result<String, String> {
-        let output = self.command().args(args).output().await;
+        let output = self.command().args(args).output();
+        // A runtime that hangs, as a stuck machine does, would hold up every
+        // agent. Downloads and starting the machine take what they take.
+        let output = if matches!(args, ["pull", ..] | ["machine", "start"]) {
+            output.await
+        } else {
+            let output = tokio::time::timeout(Duration::from_secs(60), output).await;
+            output.map_err(|_| self.failure("Keine Antwort nach 60 s"))?
+        };
         let output = output.map_err(|e| self.failure(&e.to_string()))?;
         if !output.status.success() {
             return Err(self.failure(&String::from_utf8_lossy(&output.stderr)));
@@ -587,10 +607,24 @@ mod tests {
         assert!(options.contains("target=/work/.git,readonly"), "{options}");
         assert!(!options.contains("--network"), "{options}");
 
+        // Also repositories inside, even ignored ones, which Git runs as well.
+        for inner in ["sub/.git", "ignored/lib/.git"] {
+            std::fs::create_dir_all(sandbox.project.join(inner)).unwrap();
+        }
+        std::fs::write(sandbox.project.join(".gitignore"), "ignored/\n").unwrap();
+        let options = sandbox.options("a").join(" ");
+        assert_eq!(options.matches("type=bind").count(), 4, "{options}");
+        assert!(
+            options.contains("target=/work/sub/.git,readonly"),
+            "{options}"
+        );
+        assert!(options.contains("target=/work/ignored/lib/.git,readonly"));
+
         sandbox.work = sandbox.project.join("copy");
         let options = sandbox.options("a").join(" ");
         let project = format!("source={}\"", sandbox.project.display());
         assert!(!options.contains(&project), "{options}");
+        assert!(!options.contains("sub/.git"), "{options}");
     }
 
     #[test]

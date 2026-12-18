@@ -168,7 +168,7 @@ impl App {
                     self.note(&text, Ink::Orange);
                 }
             }
-            _ if busy => self.note(
+            "close" | "undo" | "apply" | "resume" if busy => self.note(
                 "Das geht erst, wenn die laufende Aufgabe beendet ist.",
                 Ink::Copper,
             ),
@@ -196,7 +196,11 @@ impl App {
                 }
             }
             "server" if !arg.is_empty() => {
-                self.endpoint = Endpoint::new(arg.into());
+                // The conversations keep how they record calls.
+                self.endpoint = Endpoint {
+                    tools: self.endpoint.tools,
+                    ..Endpoint::new(arg.into())
+                };
                 let user = self.user.as_deref().map(config::user_file);
                 if let Some(Ok(user)) = user.map(|path| config::load(&path)) {
                     self.endpoint.start = config::start_for(&user, arg);
@@ -213,7 +217,7 @@ impl App {
                 // The modes record calls differently, so a conversation
                 // cannot change over.
                 for lane in &mut self.lanes {
-                    lane.session = None;
+                    (lane.session, lane.restored) = (None, false);
                 }
                 self.note(
                     &format!("Tool-Aufrufe: {arg}. Ein neues Gespräch beginnt."),

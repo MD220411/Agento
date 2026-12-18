@@ -173,8 +173,6 @@ pub struct App {
     exec: config::Allowed,
     /// Where new agents get their folders; without it there is only one.
     data: Option<PathBuf>,
-    /// Copies without a container, see `crate::test_copies`.
-    copies: bool,
     /// Ctrl+C has just said that other agents still work.
     warned: bool,
     /// The oldest first.
@@ -213,7 +211,6 @@ pub async fn run(mut setup: Setup) -> Result<()> {
         places.add_permits(heavy.await);
     });
     let mut app = App::new(setup, queue, tx.clone());
-    app.copies = crate::test_copies();
     let mut screen = Screen::open()?;
     read_input(tx);
     app.connect();
@@ -232,10 +229,17 @@ pub async fn run(mut setup: Setup) -> Result<()> {
     // The mouse moves all the time, but slowly.
     let mut idle = tokio::time::interval(Duration::from_millis(200));
     idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    while !app.quit {
+    let draw = |app: &mut App, screen: &mut Screen| {
         let (width, height) = crossterm::terminal::size()?;
-        let (rows, cursor) = view::frame(&mut app, width.into(), height.into());
-        screen.draw(rows, width.into(), cursor)?;
+        let (rows, cursor) = view::frame(app, width.into(), height.into());
+        screen.draw(rows, width.into(), cursor)
+    };
+    while !app.quit {
+        // A terminal that is gone, closed with its window, ends Agento the
+        // usual way: work is saved and containers stop.
+        if draw(&mut app, &mut screen).is_err() {
+            break;
+        }
         loop {
             tokio::select! {
                 Some(msg) = rx.recv() => {
@@ -267,12 +271,10 @@ pub async fn run(mut setup: Setup) -> Result<()> {
     }
     // A landing cut short would be finished on the next start, but only if
     // all its files had arrived.
-    let draw = |app: &mut App| {
-        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-        let (rows, cursor) = view::frame(app, width.into(), height.into());
-        let _ = screen.draw(rows, width.into(), cursor);
-    };
-    app.wait_for_landings(&mut rx, LANDINGS, draw).await;
+    app.wait_for_landings(&mut rx, LANDINGS, |app: &mut App| {
+        let _ = draw(app, &mut screen);
+    })
+    .await;
     drop(screen);
     if let Some(connecting) = app.connecting.take() {
         connecting.abort();
@@ -298,6 +300,10 @@ pub async fn run(mut setup: Setup) -> Result<()> {
         }
     };
     tokio::join!(app.host.stop(), close);
+    // Only now: a container sees the copy in the folder.
+    for lane in &app.lanes {
+        lane.discard_unused();
+    }
     Ok(())
 }
 
@@ -357,7 +363,6 @@ impl App {
             queue,
             exec: setup.exec,
             data,
-            copies: false,
             warned: false,
             notices: Vec::new(),
             chosen: 0,
@@ -407,18 +412,15 @@ impl App {
         self.lanes.iter_mut().find(|lane| lane.key == key)
     }
 
-    /// Whether several agents can work: each needs a folder of its own and a
-    /// container, without which a copy separates nothing.
+    /// Whether several agents can work: each needs a folder of its own,
+    /// whose copy keeps its work apart from that of the others.
     fn can_add(&self) -> bool {
-        self.data.is_some() && (self.copies || self.lane().tools.sandbox().is_some())
+        self.data.is_some()
     }
 
     /// Why there is only one agent.
     fn alone(&self) -> &'static str {
-        match self.data {
-            None => "Ohne Arbeitskopie arbeitet nur ein Agent.",
-            Some(_) => "Ohne Container arbeitet nur ein Agent.",
-        }
+        "Ohne Arbeitskopie arbeitet nur ein Agent."
     }
 
     /// Agents at the same time.
@@ -459,10 +461,6 @@ impl App {
                 .map_err(|e| e.to_string())?,
             None => None,
         };
-        // A copy without a container would separate nothing.
-        if sandbox.is_none() && !self.copies {
-            return Err(self.alone().into());
-        }
         let tools = Tools::new(self.root.clone(), &self.limits, sandbox.map(Arc::new));
         let tools = tools.queue(self.queue.clone());
         Ok(Lane::new(
@@ -905,7 +903,8 @@ impl App {
             KeyCode::Char('n') if ctrl => self.input.recall(false),
             KeyCode::Char('a') if ctrl => self.input.home(),
             KeyCode::Char('e') if ctrl => self.input.end(),
-            KeyCode::Char('w') if ctrl => self.input.delete_word(),
+            // Many terminals send Ctrl+Backspace as Ctrl+H.
+            KeyCode::Char('w' | 'h') if ctrl => self.input.delete_word(),
             KeyCode::Char('u') if ctrl => self.input.delete_to_start(),
             KeyCode::Char('j') if ctrl => self.input.insert("\n"),
             KeyCode::Char(c @ '1'..='9') if alt && !ctrl => {
@@ -1031,7 +1030,7 @@ impl App {
     /// Starts waiting tasks where places are free: those of the opened agent
     /// first, then those of the others by number.
     fn start(&mut self) {
-        let (text_mode, copy) = (self.text_mode(), self.copies);
+        let text_mode = self.text_mode();
         // While Agento ends, nothing new begins.
         if self.quit {
             return;
@@ -1041,11 +1040,11 @@ impl App {
         };
         let model = model.clone();
         let seats: Vec<Seat> = self.lanes.iter().map(Lane::seat).collect();
-        for place in scheduler::choose(&seats, self.open, true, self.workers()) {
+        for place in scheduler::choose(&seats, self.open, self.workers()) {
             if self.lanes[place].stale {
                 self.renew_sandbox(place);
             }
-            self.lanes[place].start(&model, &self.limits, text_mode, copy);
+            self.lanes[place].start(&model, &self.limits, text_mode);
         }
     }
 

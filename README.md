@@ -91,7 +91,7 @@ flowchart LR
     K -- fertig --> E([Dein Projekt])
 ```
 
-Stand: Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie des Projekts und mit Befehlen in seinem eigenen Container. Fertige Aufgaben kommen nacheinander ins Projekt. Planung folgt; der Gesamtplan steht in [PLAN.md](PLAN.md).
+Stand: Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie des Projekts und, wenn Podman oder Docker installiert ist, mit Befehlen in seinem eigenen Container. Fertige Aufgaben kommen nacheinander ins Projekt. Planung folgt; der Gesamtplan steht in [PLAN.md](PLAN.md).
 
 > [!WARNING]
 > Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers, und er ändert dein Projekt direkt statt in einer [Arbeitskopie](#arbeitskopie). Sichere den Stand dann vorher in Git.
@@ -141,7 +141,7 @@ Ist eine Aufgabe fertig, bleiben im Verlauf die Frage, die Antwort und die geän
 
 ### Start von llama.cpp
 
-1. Läuft schon ein Server, benutzt Agento ihn. Ohne eingestellte Adresse sucht es auf Port 8080 und 9931, den Standardports von llama.cpp.
+1. Läuft schon ein Server, benutzt Agento ihn. Ohne eingestellte Adresse sucht es auf Port 8080 und 9931, den Standardports von llama.cpp, und danach dort, wo ein laufender `llama-server` laut seinem Startbefehl lauscht.
 2. Sonst führt es den gemerkten Startbefehl aus.
 3. Ist keiner bekannt, sucht es `llama-server` und GGUF-Modelle an den üblichen Orten. Ein einziges Modell startet sofort, bei mehreren wählst du.
 
@@ -177,13 +177,13 @@ Auch das Gespräch liegt auf der Platte. War beim Beenden etwas unfertig, geht e
 
 Ignorierte Ordner wie `node_modules` oder `build` gehören nicht zum Ergebnis: Was der Agent dort anlegt, bleibt in der Kopie. Unter Linux bekommt er vorhandene Paketordner mit, unter Windows muss er sie neu installieren. Ignorierte Einzeldateien bis 1 MB, etwa `.env`, sind in der Kopie enthalten.
 
-Ohne Kopie, also direkt im Projekt, arbeitet der Agent ohne Container oder Git, bei Submodulen und weiteren Repositorys im Projekt sowie ab 50.000 Dateien oder 1 GB. Agento weist beim Start darauf hin.
+Die Kopie gibt es auch ohne Container: Sie hält die Arbeit der Agenten auseinander, der Container schützt den Rechner vor ihren Befehlen. Ohne Kopie, also direkt im Projekt, arbeitet der Agent ohne Git, bei Submodulen und weiteren Repositorys im Projekt sowie ab 50.000 Dateien oder 1 GB. Agento weist beim Start darauf hin.
 
 Kopien und Gespräche liegen unter `~/.local/share/agento`, unter Windows in `%LOCALAPPDATA%\agento`. Sie lassen sich jederzeit löschen, solange Agento nicht läuft; offene Änderungen und Gespräche gehen dabei verloren.
 
 ### Mehrere Agenten
 
-Ein Agent ist ein Gespräch mit eigener Warteschlange, eigener Arbeitskopie und eigenem Container. Mit nur einem Agenten sieht alles aus wie bisher.
+Ein Agent ist ein Gespräch mit eigener Warteschlange, eigener Arbeitskopie und, wenn es Container gibt, eigenem Container. Mit nur einem Agenten sieht alles aus wie bisher.
 
 - **Einen zweiten Agenten** öffnet `/new`, während der geöffnete arbeitet oder offene Änderungen hat; `/new <Aufgabe>` gibt ihm gleich eine Aufgabe. Ruht der geöffnete Agent, beginnt `/new` wie bisher ein neues Gespräch.
 - **Enter** geht immer an den geöffneten Agenten. Arbeitet er, reiht sich die Eingabe bei ihm ein.
@@ -193,7 +193,7 @@ Ein Agent ist ein Gespräch mit eigener Warteschlange, eigener Arbeitskopie und 
 - **Esc** bricht nur den geöffneten Agenten ab. Strg+C beendet Agento erst beim zweiten Mal, solange andere arbeiten. `/close` schließt einen ruhenden Agenten und gibt Kopie und Container frei.
 - **Beim nächsten Start** kommen unfertige Agenten angehalten zurück; „weiter“ setzt sie fort.
 
-Wie viele gleichzeitig arbeiten, hängt von den Slots des Modellservers ab: Agento fragt llama.cpp danach und lässt doppelt so viele Agenten arbeiten, mindestens 2 und höchstens 8. Mehr Slots gibt `-np` im Startbefehl, etwa `-np 2`; jeder Slot bekommt dabei seinen Teil von `-c`. Ohne Container arbeitet nur ein Agent, direkt im Projekt.
+Wie viele gleichzeitig arbeiten, hängt von den Slots des Modellservers ab: Agento fragt llama.cpp danach und lässt doppelt so viele Agenten arbeiten, mindestens 2 und höchstens 8. Mehr Slots gibt `-np` im Startbefehl, etwa `-np 2`; jeder Slot bekommt dabei seinen Teil von `-c`. Ohne Arbeitskopie arbeitet nur ein Agent, direkt im Projekt.
 
 Befehle wie Builds und Tests warten in einer gemeinsamen Warteschlange, damit mehrere Agenten den Rechner nicht überlasten. Die Zahl der Plätze richtet sich nach Kernen und Speicher von Podman oder Docker. Die Statuszeile zeigt, wie viele Agenten arbeiten und wie viele Slots belegt sind; worauf ein Agent gerade wartet, steht in seiner Aktivitätszeile.
 
@@ -301,15 +301,20 @@ url = "http://localhost:8080/v1"
 # workers = 4           # Agenten gleichzeitig, Standard: doppelte Slotzahl, 2 bis 8
 # heavy = 2             # Befehle gleichzeitig, Standard: nach Kernen und Speicher
 
+[protect]               # optional
+# paths = ["docs/interfaces.md", "vendor/"]   # das darf kein Agent ändern
+
 [limits]                # optional, hier die Standardwerte
-steps = 40
+steps = 100
 shell_timeout = 120
 output_chars = 8000
 ```
 
 - Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange.
+- Was unter `[protect]` steht, lehnen die Datei-Werkzeuge des Agenten ab. Ändert ein Befehl eine solche Datei trotzdem, übernimmt Agento die Aufgabe nicht; ihre Änderungen bleiben in der Kopie, und `/apply` oder `/undo` entscheidet.
+- Eine Datei `AGENTO.md` im Projekt enthält Regeln, die jeder Agent zu Beginn bekommt, etwa Konventionen oder was als eingefroren gilt.
 - `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento --steps 5`.
-- Ohne Container führt Agento Befehle unter Windows mit der Bash aus Git for Windows aus, falls Git installiert ist, sonst mit `cmd`.
+- Ohne Container führt Agento Befehle unter Linux mit `bash` aus, falls vorhanden, sonst mit `sh`; unter Windows mit der Bash aus Git for Windows, falls Git installiert ist, sonst mit `cmd`. Hilfsdateien des Agenten gehören in `$TMPDIR`, einen Ordner je Agent außerhalb des Projekts.
 
 ## Entwicklung
 

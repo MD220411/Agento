@@ -53,8 +53,13 @@ impl Changes {
         };
         changes.add_diff(&diff);
         let new = git(root, &["ls-files", "--others", "--exclude-standard"]).await;
-        for name in new.unwrap_or_default().lines() {
-            changes.add_new(name, new_file(&root.join(name)));
+        // Without a .gitignore, a build can leave thousands of new files.
+        for (i, name) in new.unwrap_or_default().lines().enumerate() {
+            let content = match i < MAX_NEW_FILES {
+                true => new_file(&root.join(name)),
+                false => Err(""),
+            };
+            changes.add_new(name, content);
         }
         match changes.files {
             0 => changes.add_overview(" Keine Änderungen seit dem letzten Commit.".into()),
@@ -149,6 +154,8 @@ impl Changes {
 
 /// New files above this size are listed without their content.
 const MAX_NEW_FILE: u64 = 1_000_000;
+/// New files after these are listed without their content.
+const MAX_NEW_FILES: usize = 50;
 
 /// The text of a new file, or the reason it is not shown. Large files are
 /// not even opened: a model or data set may lie in the project.

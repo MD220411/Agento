@@ -19,11 +19,12 @@ pub struct Agent {
     pub session: Session,
     /// The same as the session's, to point them at the copy.
     pub tools: Arc<Tools>,
-    /// Without one, the agent works in the project itself.
+    /// Its folder with a copy of the project, which keeps its work apart
+    /// from the project and from other agents until it is done. That holds
+    /// without a container too: a container protects the computer, the copy
+    /// separates the work. Without a folder, the agent works in the project
+    /// itself.
     pub space: Option<Space>,
-    /// Works in a copy even without a container, where a copy separates
-    /// nothing. Only tests want that.
-    pub copy: bool,
 }
 
 /// What became of a task.
@@ -58,10 +59,11 @@ impl Agent {
         let mut begun = None;
         let work = async {
             if let Some(space) = &self.space {
-                let in_copy = self.copy || self.tools.sandbox().is_some();
                 let mut space = space.lock().await;
                 let waited = space.waited();
-                self.tools.set_root(space.begin(in_copy).await?);
+                let fresh = !space.is_open();
+                self.tools.set_root(space.begin(true).await?);
+                self.tools.set_scratch(space.scratch(fresh));
                 begun = Some(waited);
             }
             let _ready = self.tools.ready();
@@ -71,7 +73,7 @@ impl Agent {
             result = work => Some(result),
             () = cancel => None,
         };
-        let result = result.transpose()?;
+        let mut result = result.transpose()?;
         let settled = match (&self.space, begun) {
             // Otherwise a warm-up may still hold it while it copies.
             (Some(space), Some(waited)) => {
@@ -80,10 +82,35 @@ impl Agent {
                 // there anyway. With a human present they are taken over,
                 // so that `/undo` can take them back.
                 let take_over = self.session.is_interactive() && !space.is_open();
-                let outcome = if matches!(result, Some(Ok(_))) || take_over {
-                    space.finish().await
+                // A command can change what `write` and `edit` refuse to,
+                // so the changes are looked at before they land.
+                let touched = if matches!(result, Some(Ok(_))) && self.tools.protects() {
+                    let pending = space.pending().await;
+                    let names = |outcome: &Outcome| {
+                        let files = outcome.files.iter().map(|file| file.name.as_str());
+                        self.tools.protected_among(files)
+                    };
+                    let touched = pending.as_ref().map_or_else(|_| Vec::new(), names);
+                    Some(pending)
+                        .filter(|pending| pending.is_err() || !touched.is_empty())
+                        .map(|pending| (pending, touched))
                 } else {
-                    space.pending().await
+                    None
+                };
+                let outcome = match touched {
+                    Some((pending, touched)) => {
+                        if !touched.is_empty() {
+                            let touched = touched.join(", ");
+                            result = Some(Err(format!(
+                                "Die Aufgabe hat geschützte Dateien geändert: {touched}. Nichts \
+                                davon ist im Projekt."
+                            )
+                            .into()));
+                        }
+                        pending
+                    }
+                    None if matches!(result, Some(Ok(_))) || take_over => space.finish().await,
+                    None => space.pending().await,
                 };
                 self.session.stats.lock = space.waited().saturating_sub(waited);
                 Some(Settled {
@@ -161,15 +188,10 @@ pub struct Seat {
 }
 
 /// The agents to start now, by their position. Free places go to the opened
-/// agent first, because the human waits for it, then by number. Nothing
-/// starts while the model server is not `ready`.
-pub fn choose(seats: &[Seat], open: usize, ready: bool, workers: usize) -> Vec<usize> {
+/// agent first, because the human waits for it, then by number.
+pub fn choose(seats: &[Seat], open: usize, workers: usize) -> Vec<usize> {
     let running = seats.iter().filter(|seat| seat.running).count();
-    let free = if ready {
-        workers.saturating_sub(running)
-    } else {
-        0
-    };
+    let free = workers.saturating_sub(running);
     let can_start = |seat: &Seat| seat.waiting && !seat.paused && !seat.running && !seat.landing;
     let mut chosen: Vec<usize> = (0..seats.len()).filter(|&i| can_start(&seats[i])).collect();
     chosen.sort_by_key(|&i| (i != open, seats[i].number));
@@ -288,6 +310,11 @@ mod tests {
     /// An agent that works in a copy of a project with `a.txt`, against a
     /// model server that answers with `replies`.
     async fn agent(name: &str, replies: Vec<Value>) -> (Agent, PathBuf) {
+        agent_with(name, replies, Limits::default()).await
+    }
+
+    /// The same with limits of its own.
+    async fn agent_with(name: &str, replies: Vec<Value>, limits: Limits) -> (Agent, PathBuf) {
         let root = temp_project(name);
         let project = root.join("project");
         std::fs::create_dir(&project).unwrap();
@@ -297,13 +324,11 @@ mod tests {
         let mut ep = Endpoint::new(url);
         ep.tools = ToolMode::Text;
         let model = Arc::new(Model::connect(ep, Arc::default()).await.unwrap());
-        let limits = Limits::default();
         let tools = Arc::new(Tools::new(project.clone(), &limits, None));
         let agent = Agent {
             session: Session::new(model, tools.clone(), limits, false),
             tools,
             space: Some(Arc::new(tokio::sync::Mutex::new(space))),
-            copy: true,
         };
         (agent, project)
     }
@@ -334,6 +359,36 @@ mod tests {
         assert_eq!(names(&settled), ["a.txt"]);
         assert!(!settled.open);
         assert_eq!(read(project.join("a.txt")), "agent\n");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_changes_a_protected_file_does_not_land() {
+        let limits = Limits {
+            protected: vec!["a.txt".into()],
+            ..Limits::default()
+        };
+        // Works in every shell, where `write` would be refused.
+        let command = text_call("shell", json!({ "command": "echo agent> a.txt" }));
+        let done = text_call("done", json!({ "result": "done", "summary": "changed" }));
+        let (mut agent, project) = agent_with("run-protected", vec![command, done], limits).await;
+        let pending = std::future::pending();
+        let ran = agent.run("Change a.", &|_| {}, pending).await.unwrap();
+        let error = ran
+            .result
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("geschützte Dateien geändert: a.txt"),
+            "{error}"
+        );
+        assert!(matches!(ran.end(), End::Open(_)));
+        let settled = ran.settled.unwrap();
+        assert_eq!(settled.outcome.as_ref().unwrap().place, Place::Copy);
+        assert!(settled.open);
+        assert_eq!(read(project.join("a.txt")), "a\n");
     }
 
     #[tokio::test]
@@ -402,9 +457,8 @@ mod tests {
     #[test]
     fn the_opened_agent_starts_first_and_then_the_others_by_number() {
         let seats = [waiting(3), waiting(1), waiting(2)];
-        assert_eq!(choose(&seats, 0, true, 8), [0, 1, 2]);
-        assert_eq!(choose(&seats, 2, true, 2), [2, 1]);
-        assert_eq!(choose(&seats, 2, false, 2), Vec::<usize>::new());
+        assert_eq!(choose(&seats, 0, 8), [0, 1, 2]);
+        assert_eq!(choose(&seats, 2, 2), [2, 1]);
     }
 
     #[test]
@@ -426,10 +480,10 @@ mod tests {
             ..Seat::default()
         };
         let seats = [paused, landing, running, idle, waiting(5)];
-        assert_eq!(choose(&seats, 0, true, 8), [4]);
+        assert_eq!(choose(&seats, 0, 8), [4]);
         // The running one takes one of two places.
-        assert_eq!(choose(&seats, 0, true, 2), [4]);
-        assert_eq!(choose(&seats, 0, true, 1), Vec::<usize>::new());
+        assert_eq!(choose(&seats, 0, 2), [4]);
+        assert_eq!(choose(&seats, 0, 1), Vec::<usize>::new());
     }
 
     #[tokio::test]

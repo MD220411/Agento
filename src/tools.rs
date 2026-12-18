@@ -17,6 +17,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 const MAX_MATCHES: usize = 50;
 const MAX_SEARCH_FILE: u64 = 1_000_000;
+/// Larger files are read with commands, in parts.
+const MAX_READ_FILE: u64 = 20_000_000;
 
 type ToolResult = Result<String, String>;
 
@@ -37,6 +39,31 @@ pub struct Tools {
     waited: Mutex<Duration>,
     /// Where the agent counts as running or ready, if anywhere.
     demand: Option<Arc<Demand>>,
+    /// The agent's folder for files that do not belong in the project.
+    scratch: Mutex<Option<PathBuf>>,
+    /// Paths in the project that the agent may not change.
+    protected: Vec<String>,
+}
+
+/// Whether a file, named relative to the project, is one of the protected
+/// paths or lies in one of them.
+fn is_protected(protected: &[String], file: &str) -> bool {
+    let plain = |path: &str| {
+        let path = path.trim().replace('\\', "/");
+        let path = path.trim_start_matches("./").trim_end_matches('/');
+        // Windows takes both spellings for the same file.
+        if cfg!(windows) {
+            path.to_lowercase()
+        } else {
+            path.to_string()
+        }
+    };
+    let file = plain(file);
+    let covers = |path: String| {
+        let inside = file.strip_prefix(&path);
+        !path.is_empty() && inside.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    protected.iter().map(|path| plain(path)).any(covers)
 }
 
 /// How many shell commands can run at once without slowing each other down
@@ -111,7 +138,7 @@ fn definitions(shell: &str) -> Value {
         tool(
             "shell",
             &format!(
-                "Run a command with {shell}. It starts in the project root, no cd needed. Returns exit code and output."
+                "Run a command with {shell}. Every command starts in a new shell in the project root: `cd` and variables do not carry over. Put scratch files in \"$TMPDIR\", not in the project. Returns exit code and output."
             ),
             json!({
                 "command": string("Command line"),
@@ -121,9 +148,16 @@ fn definitions(shell: &str) -> Value {
         ),
         tool(
             "done",
-            "Finish the task.",
-            json!({ "summary": string("What you changed and how you verified it") }),
-            &["summary"],
+            "End the task.",
+            json!({
+                "result": {
+                    "type": "string",
+                    "enum": ["done", "failed"],
+                    "description": "`done` only if the task is complete, `failed` if it is not",
+                },
+                "summary": string("What you changed and how you verified it, or what is missing and why"),
+            }),
+            &["result", "summary"],
         ),
     ])
 }
@@ -139,6 +173,8 @@ impl Tools {
             queue: None,
             waited: Mutex::default(),
             demand: None,
+            scratch: Mutex::default(),
+            protected: limits.protected.clone(),
         }
     }
 
@@ -172,6 +208,41 @@ impl Tools {
         *self.root.lock().unwrap() = root;
     }
 
+    /// Whether the project protects anything.
+    pub fn protects(&self) -> bool {
+        !self.protected.is_empty()
+    }
+
+    /// Those of the files that the project protects. A command can change
+    /// what `write` and `edit` refuse to.
+    pub fn protected_among<'a>(&self, files: impl Iterator<Item = &'a str>) -> Vec<String> {
+        let protected = files.filter(|file| is_protected(&self.protected, file));
+        protected.map(String::from).collect()
+    }
+
+    /// What the project wants every agent to know, for the system prompt:
+    /// the paths it protects and its `AGENTO.md`. Read from the project, so
+    /// that an agent cannot change its own rules.
+    pub fn project_rules(&self) -> String {
+        let mut rules = String::new();
+        if self.protects() {
+            rules += "\n\nThis project protects these paths. You cannot change them; if the \
+                task needs it, end with result `failed` and say so: ";
+            rules += &self.protected.join(", ");
+        }
+        let own = std::fs::read_to_string(self.project.join("AGENTO.md")).unwrap_or_default();
+        if !own.trim().is_empty() {
+            rules += "\n\nRules of this project, from its AGENTO.md:\n";
+            rules += &truncate(own.trim(), 6000);
+        }
+        rules
+    }
+
+    /// Where commands outside a container put their scratch files.
+    pub fn set_scratch(&self, scratch: Option<PathBuf>) {
+        *self.scratch.lock().unwrap() = scratch;
+    }
+
     pub fn sandbox(&self) -> Option<Arc<Sandbox>> {
         self.sandbox.lock().unwrap().clone()
     }
@@ -182,7 +253,15 @@ impl Tools {
 
     pub fn definitions(&self) -> Value {
         let Some(sandbox) = self.sandbox() else {
-            return definitions(shell().1);
+            let shell = shell().1;
+            // In a copy of the project, as in a container.
+            return if self.root() == self.project {
+                definitions(shell)
+            } else {
+                definitions(&format!(
+                    "{shell} in a working copy of the project, where folders that Git ignores may be missing"
+                ))
+            };
         };
         let network = if sandbox.has_network() {
             "with network access"
@@ -204,8 +283,7 @@ impl Tools {
 
     fn save(&self, path: &Path, name: &str, content: &str) -> Result<(), String> {
         // Checked again now that its folder exists, whatever that is called.
-        let folder = path.parent().and_then(|dir| dir.canonicalize().ok());
-        if folder.is_some_and(|dir| dir.components().any(|c| is_git(c.as_os_str()))) {
+        if self.in_git(path) {
             return Err(format!("{name}: .git is read-only"));
         }
         std::fs::write(path, content).map_err(|e| format!("{name}: {e}"))
@@ -290,35 +368,64 @@ impl Tools {
     /// Whether a path stays in the project when links are followed. A command
     /// in the container can create links to anywhere.
     fn is_inside(&self, path: &Path) -> bool {
+        self.real(path).is_some()
+    }
+
+    /// Where the part of a path that exists leads, relative to the project,
+    /// with links followed. None if it leads out of the project.
+    fn real(&self, path: &Path) -> Option<PathBuf> {
         let mut existing = path;
         while existing.symlink_metadata().is_err() {
-            match existing.parent() {
-                Some(parent) => existing = parent,
-                None => return false,
-            }
+            existing = existing.parent()?;
         }
-        match (existing.canonicalize(), self.root().canonicalize()) {
-            (Ok(path), Ok(root)) => path.starts_with(root),
-            _ => false,
-        }
+        let (path, root) = (
+            existing.canonicalize().ok()?,
+            self.root().canonicalize().ok()?,
+        );
+        path.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+
+    /// Whether a path is in Git's folder, by its name or where links lead.
+    fn in_git(&self, path: &Path) -> bool {
+        let root = self.root();
+        let named = path.strip_prefix(&root).unwrap_or(path).to_path_buf();
+        let real = self.real(path);
+        [Some(named), real]
+            .iter()
+            .flatten()
+            .any(|p| p.components().any(|c| is_git(c.as_os_str())))
     }
 
     /// Like `resolve`, for a file that is to be changed. Git runs programs
     /// that are named in its folder, so nothing may be changed there.
     fn writable(&self, name: &str) -> Result<PathBuf, String> {
         let path = self.resolve(name)?;
-        let root = self.root();
-        let inner = path.strip_prefix(&root).unwrap_or(&path);
-        if inner.components().any(|c| is_git(c.as_os_str())) {
+        if self.in_git(&path) {
             return Err(format!("{name}: .git is read-only"));
+        }
+        // By its name or where links lead, as with Git's folder.
+        let real = self
+            .real(&path)
+            .map(|real| real.to_string_lossy().into_owned());
+        let names = [Some(self.relative(&path)), real];
+        let mut names = names.iter().flatten();
+        if names.any(|name| is_protected(&self.protected, name)) {
+            return Err(format!(
+                "{name} is protected by the project and cannot be changed"
+            ));
         }
         Ok(path)
     }
 
     fn read(&self, args: &Value) -> ToolResult {
         let name = text(args, "path")?;
-        let content =
-            std::fs::read_to_string(self.resolve(name)?).map_err(|e| format!("{name}: {e}"))?;
+        let path = self.resolve(name)?;
+        if path.metadata().is_ok_and(|m| m.len() > MAX_READ_FILE) {
+            return Err(format!(
+                "{name} is too large; read parts with shell commands"
+            ));
+        }
+        let content = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
         let start = number(args, "start").unwrap_or(1).max(1) as usize;
         let limit = number(args, "limit").unwrap_or(200).max(1) as usize;
         let total = content.lines().count();
@@ -354,6 +461,11 @@ impl Tools {
             content.push('\n');
         }
         let path = self.writable(name)?;
+        // A file with CRLF keeps it, as with `edit`.
+        let old = std::fs::read(&path).unwrap_or_default();
+        if old.windows(2).any(|pair| pair == b"\r\n") && !content.contains("\r\n") {
+            content = content.replace('\n', "\r\n");
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
         }
@@ -400,7 +512,12 @@ impl Tools {
         let names = matches!(&args["names"], Value::Bool(true)) || args["names"] == "true";
         let mut out = String::new();
         let mut hits = 0;
+        // Hidden files count, such as .github; .gitignore counts also where
+        // a copy has no repository.
         let walk = WalkBuilder::new(&dir)
+            .hidden(false)
+            .require_git(false)
+            .filter_entry(|entry| entry.file_name() != ".git")
             .sort_by_file_name(|a, b| a.cmp(b))
             .build();
         for entry in walk.flatten() {
@@ -471,7 +588,12 @@ impl Tools {
                 // Models tend to try a failed command again in other ways.
                 format!("no command can run until the user has fixed this: {e}")
             })?,
-            None => shell_command(command),
+            None => {
+                let mut cmd = shell_command(command);
+                let scratch = self.scratch.lock().unwrap().clone();
+                cmd.env("TMPDIR", scratch.unwrap_or_else(std::env::temp_dir));
+                cmd
+            }
         };
         // Only now, so that starting a container takes no place from others.
         // The timeout begins after it, and the place is kept to the end.
@@ -568,11 +690,17 @@ fn shell() -> &'static (PathBuf, &'static str) {
     static SHELL: OnceLock<(PathBuf, &str)> = OnceLock::new();
     SHELL.get_or_init(|| {
         if !cfg!(windows) {
-            ("sh".into(), "sh")
+            // `sh` is often dash, where the Bash that models write fails.
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut places = std::env::split_paths(&path);
+            match places.find(|dir| dir.join("bash").is_file()) {
+                Some(_) => ("bash".into(), "bash"),
+                None => ("sh".into(), "sh (POSIX only, no Bash syntax)"),
+            }
         } else if let Some(bash) = git_bash() {
             (bash, "bash (Git for Windows)")
         } else {
-            ("cmd".into(), "Windows cmd.exe, not a POSIX shell,")
+            ("cmd".into(), "Windows cmd.exe (not a POSIX shell)")
         }
     })
 }
@@ -794,6 +922,21 @@ mod tests {
             t.run("read", &Ok(json!({"path": "inner"}))).await,
             "1\tok\n"
         );
+        // A command may link to Git's folder, which then runs what it names.
+        std::fs::create_dir(t.root().join(".git")).unwrap();
+        std::fs::write(t.root().join(".git/config"), "a\n").unwrap();
+        symlink(".git/config", t.root().join("config")).unwrap();
+        symlink(".git", t.root().join("git")).unwrap();
+        for name in ["config", "git/hooks/pre-commit"] {
+            let args = json!({"path": name, "content": "x"});
+            let write = t.run("write", &Ok(args)).await;
+            assert!(write.contains("read-only"), "{name}: {write}");
+        }
+        let args = json!({"path": "config", "old": "a", "new": "b"});
+        assert!(t.run("edit", &Ok(args)).await.contains("read-only"));
+        assert!(!t.root().join(".git/hooks").exists());
+        let config = std::fs::read_to_string(t.root().join(".git/config"));
+        assert_eq!(config.unwrap(), "a\n");
     }
 
     fn container(project: &Path, work: &Path) -> Arc<Sandbox> {
@@ -916,12 +1059,77 @@ mod tests {
         std::fs::create_dir_all(t.root().join("src")).unwrap();
         std::fs::write(t.root().join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(t.root().join("notes.md"), "nothing\n").unwrap();
+        // Without a repository: hidden files count, ignored ones and Git's do not.
+        for folder in [".github", "target", ".git"] {
+            std::fs::create_dir_all(t.root().join(folder)).unwrap();
+            std::fs::write(t.root().join(folder).join("x.rs"), "fn x() {}\n").unwrap();
+        }
+        std::fs::write(t.root().join(".gitignore"), "target/\n").unwrap();
         let out = t.run("search", &Ok(json!({"pattern": "fn \\w+"}))).await;
-        assert_eq!(out, "src/main.rs:1: fn main() {}\n");
+        assert_eq!(
+            out,
+            ".github/x.rs:1: fn x() {}\nsrc/main.rs:1: fn main() {}\n"
+        );
         let out = t
             .run("search", &Ok(json!({"pattern": "\\.md$", "names": true})))
             .await;
         assert_eq!(out, "notes.md\n");
+    }
+
+    #[tokio::test]
+    async fn protected_paths_cannot_be_written() {
+        let limits = Limits {
+            protected: vec!["docs/interfaces.md".into(), "./frozen/".into()],
+            ..Limits::default()
+        };
+        let t = Tools::new(temp_project("protected"), &limits, None);
+        std::fs::create_dir(t.root().join("docs")).unwrap();
+        std::fs::write(t.root().join("docs/interfaces.md"), "a\n").unwrap();
+        let write = |path: &str| Ok(json!({ "path": path, "content": "b" }));
+        for path in [
+            "docs/interfaces.md",
+            "./docs/../docs/interfaces.md",
+            "frozen/a/b.txt",
+        ] {
+            let out = t.run("write", &write(path)).await;
+            assert!(out.contains("is protected"), "{path}: {out}");
+        }
+        let edit = json!({ "path": "docs/interfaces.md", "old": "a", "new": "b" });
+        assert!(t.run("edit", &Ok(edit)).await.contains("is protected"));
+        assert_eq!(
+            std::fs::read_to_string(t.root().join("docs/interfaces.md")).unwrap(),
+            "a\n"
+        );
+        // Names that only begin alike are free.
+        assert_eq!(
+            t.run("write", &write("docs/interfaces.md.txt")).await,
+            "wrote docs/interfaces.md.txt"
+        );
+        assert_eq!(
+            t.run("write", &write("frozen.txt")).await,
+            "wrote frozen.txt"
+        );
+        assert_eq!(
+            t.protected_among(["a.txt", "frozen/x", "docs/interfaces.md"].into_iter()),
+            ["frozen/x", "docs/interfaces.md"]
+        );
+        assert!(t.project_rules().contains("docs/interfaces.md, ./frozen/"));
+        assert!(!is_protected(&["".into(), "/".into()], "a.txt"));
+    }
+
+    #[tokio::test]
+    async fn scratch_files_go_to_the_folder_of_the_agent() {
+        if shell().1.contains("cmd") {
+            return;
+        }
+        let t = tools("scratch");
+        let scratch = temp_project("scratch-folder");
+        t.set_scratch(Some(scratch.clone()));
+        let command = json!({"command": "echo probe > \"$TMPDIR/probe.txt\" && echo ok"});
+        let out = t.run("shell", &Ok(command)).await;
+        assert!(out.starts_with("exit code 0\n"), "{out}");
+        assert!(scratch.join("probe.txt").exists());
+        assert!(!t.root().join("probe.txt").exists());
     }
 
     #[tokio::test]

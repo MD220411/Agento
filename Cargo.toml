@@ -1,6 +1,6 @@
 [package]
 name = "agento"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Harness for concurrent AI coding agents on local models"
 repository = "https://github.com/MD220411/Agento"
@@ -15,15 +15,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "io-util", "macros", "net", "process", "signal", "time", "sync"] }
-toml = "0.8"
-toml_edit = "0.22"
+toml_edit = { version = "0.22", features = ["serde"] }
 unicode-width = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
-
-[dev-dependencies]
-tokio = { version = "1", features = ["net", "io-util"] }
 
 [profile.release]
 lto = true

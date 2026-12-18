@@ -16,14 +16,23 @@ Rules:
 - Make the smallest change that solves the task. No unrelated changes, no new \
 dependencies unless the task requires them.
 - Verify your work with the project's build or tests when they exist.
-- When the task is complete, call `done` with a short summary of what you changed \
-and how you verified it. If you cannot complete it, call `done` and say why.
+- When the task is complete, call `done` with result `done` and a short summary of \
+what you changed and how you verified it. If you cannot complete it, call `done` \
+with result `failed` and say what is missing and why.
+- Report only what you did. Give numbers, test results and measurements only from \
+commands you ran in this task.
+- You are one agent working alone. You cannot start other agents or do work in \
+parallel, so never say you did; only the user can start more agents.
 - If you are only asked a question, answer it without changing files.
 - Write to the user in the language of the task.";
 
 const ELIDED: &str = "[old tool output removed to save context]";
 const NUDGE: &str =
     "No tool call found. Call a tool to continue, or call `done` if the task is complete.";
+/// Steps before the limit at which the model is told to wrap up.
+const WARNING: usize = 5;
+/// Steps in a row with the same calls and the same results that end a task.
+const REPEATS: usize = 3;
 
 /// The first pause before a step starts over; later ones are longer by
 /// these factors. Tests have no time to wait.
@@ -172,6 +181,7 @@ impl Session {
         // Roughly three quarters of the window, at about four characters a token.
         let budget = self.model.context() * 3;
         let mut idle = 0;
+        let (mut latest, mut repeats) = (String::new(), 0);
 
         for step in 1..=self.limits.steps {
             self.stats.steps = step;
@@ -208,7 +218,32 @@ impl Session {
 
             let done = reply.calls.iter().find(|c| is_done(c));
             if let Some(Ok(args)) = done.map(|c| &c.args) {
-                return Ok(args["summary"].as_str().unwrap_or("").to_string());
+                let summary = args["summary"].as_str().unwrap_or("").trim();
+                let result = args["result"].as_str().unwrap_or("").trim();
+                return if !result.eq_ignore_ascii_case("failed") {
+                    Ok(summary.to_string())
+                } else if summary.is_empty() {
+                    Err("Das Modell hat die Aufgabe nicht gelöst".into())
+                } else {
+                    Err(summary.into())
+                };
+            }
+            // A model that gets the same answers to the same calls again and
+            // again would only use up its steps.
+            let calls: Vec<_> = reply.calls.iter().map(|c| (&c.name, &c.args)).collect();
+            let turn = format!("{calls:?}{results:?}");
+            repeats = if turn == latest { repeats + 1 } else { 1 };
+            latest = turn;
+            if repeats == REPEATS {
+                return Err("Das Modell wiederholt dieselben Aufrufe ohne neues Ergebnis".into());
+            }
+            if self.limits.steps - step == WARNING && self.limits.steps > 2 * WARNING {
+                self.note(&format!(
+                    "Only {WARNING} steps are left for this task. Wrap up now: leave the files \
+                    in a consistent state, then call `done`, with result `failed` and what is \
+                    missing if the task is not complete."
+                ));
+                self.save();
             }
         }
         Err(format!("Schrittlimit von {} erreicht", self.limits.steps).into())
@@ -250,6 +285,7 @@ impl Session {
         // The system prompt stays byte-identical across tasks so the server
         // can reuse its prefix cache.
         let mut system = SYSTEM.to_string();
+        system.push_str(&self.tools.project_rules());
         if self.model.mode() == ToolMode::Text {
             system.push_str(&model::text_mode_prompt(defs));
         }
@@ -275,6 +311,21 @@ impl Session {
         } else {
             self.messages
                 .push(json!({ "role": "user", "content": task }));
+        }
+    }
+
+    /// Tells the model something in the middle of a task. Some chat
+    /// templates insist on alternating roles, so it joins a message of the
+    /// user that is already there.
+    fn note(&mut self, text: &str) {
+        match self.messages.last_mut() {
+            Some(last) if last["role"] == "user" => {
+                let before = last["content"].as_str().unwrap_or("");
+                last["content"] = json!(format!("{before}\n{text}"));
+            }
+            _ => self
+                .messages
+                .push(json!({ "role": "user", "content": text })),
         }
     }
 
@@ -590,6 +641,62 @@ pub(crate) mod tests {
         assert!(run.requests[0].contains("\"tools\""));
         assert!(run.requests[1].contains("\"tool_call_id\":\"a1\""));
         assert!(run.requests[1].contains("wrote new.txt"));
+    }
+
+    #[tokio::test]
+    async fn the_rules_of_the_project_are_part_of_every_task() {
+        let root = crate::tools::temp_project("rules");
+        std::fs::write(
+            root.join("AGENTO.md"),
+            "Die Schnittstellen sind eingefroren.\n",
+        )
+        .unwrap();
+        let done = text_call("done", json!({ "result": "done", "summary": "ok" }));
+        let (url, seen) = mock(vec![done]).await;
+        let mut session = session(&root, url, ToolMode::Text, Limits::default()).await;
+        session.run("Change it.", &|_| {}).await.unwrap();
+        let seen = seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        assert!(request.contains("from its AGENTO.md"), "{request}");
+        assert!(request.contains("Die Schnittstellen sind eingefroren."));
+    }
+
+    #[tokio::test]
+    async fn a_task_the_model_gives_up_fails() {
+        let root = crate::tools::temp_project("gives-up");
+        let failed = json!({ "result": "failed", "summary": "Es fehlt die Datei." });
+        let (url, _) = mock(vec![text_call("done", failed)]).await;
+        let mut session = session(&root, url, ToolMode::Text, Limits::default()).await;
+        let error = session.run("Change it.", &|_| {}).await.unwrap_err();
+        assert_eq!(error.to_string(), "Es fehlt die Datei.");
+    }
+
+    #[tokio::test]
+    async fn the_same_calls_with_the_same_results_end_the_task() {
+        let root = crate::tools::temp_project("repeats");
+        let (url, _) = mock(vec![text_call("search", json!({ "pattern": "x" })); 4]).await;
+        let mut session = session(&root, url, ToolMode::Text, Limits::default()).await;
+        let error = session.run("Loop.", &|_| {}).await.unwrap_err();
+        assert!(error.to_string().contains("wiederholt"), "{error}");
+        assert_eq!(session.stats.steps, REPEATS);
+    }
+
+    #[tokio::test]
+    async fn the_model_is_told_when_few_steps_are_left() {
+        let root = crate::tools::temp_project("warned");
+        let search = |i: usize| text_call("search", json!({ "pattern": format!("x{i}") }));
+        let (url, seen) = mock((1..=11).map(search).collect()).await;
+        let limits = Limits {
+            steps: 11,
+            ..Limits::default()
+        };
+        let mut session = session(&root, url, ToolMode::Text, limits).await;
+        assert!(session.run("Loop.", &|_| {}).await.is_err());
+        let seen = seen.lock().unwrap();
+        let warned = |request: &&String| request.contains("Only 5 steps are left");
+        // Told once after the sixth step, and it stays in the conversation.
+        assert_eq!(seen.iter().filter(warned).count(), 5, "{}", seen.len());
+        assert!(warned(&seen.last().unwrap()));
     }
 
     #[tokio::test]

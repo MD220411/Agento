@@ -62,8 +62,8 @@ pub struct Workspace {
     state: Saved,
     /// Bytes in the project that are copied.
     size: u64,
-    /// Held as long as this exists, so that nobody else uses the folder.
-    _lock: File,
+    /// Held as long as the folder exists, so that nobody else uses it.
+    lock: Option<File>,
     /// How long this folder has waited for the project lock, in total.
     waited: Mutex<Duration>,
     /// Told when a task begins to wait for the project lock and when it has it.
@@ -85,6 +85,22 @@ struct Saved {
     /// The project before and after the changes that are being written into
     /// it. If Agento ends halfway, the next start finds out which it has.
     landing: Option<(String, String)>,
+}
+
+impl Saved {
+    /// The state in a folder; none if it has none yet. One that cannot be
+    /// read is an error: taken as empty, it would lose an open task.
+    fn load(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join("workspace.json");
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        match std::fs::read(&path) {
+            Ok(text) => serde_json::from_slice(&text)
+                .map(Some)
+                .map_err(|e| failed(&e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(failed(&e)),
+        }
+    }
 }
 
 /// Proof that this task alone reads or changes the project, among all
@@ -124,6 +140,16 @@ pub enum Place {
 pub struct Outcome {
     pub files: Vec<FileChange>,
     pub place: Place,
+}
+
+impl Outcome {
+    /// No changes, none open.
+    pub fn nothing() -> Self {
+        Outcome {
+            files: Vec::new(),
+            place: Place::Project,
+        }
+    }
 }
 
 /// A folder together with Git's list of its files.
@@ -180,14 +206,13 @@ impl Workspace {
             Some(size) => size,
             None => *size.insert(check(project)?),
         };
-        let saved = std::fs::read(dir.join("workspace.json")).ok();
-        let state = saved.and_then(|text| serde_json::from_slice(&text).ok());
+        let state = Saved::load(&dir)?.unwrap_or_default();
         let mut space = Workspace {
             project: project.to_path_buf(),
-            state: state.unwrap_or_default(),
+            state,
             dir,
             size,
-            _lock: lock,
+            lock: Some(lock),
             waited: Mutex::default(),
             watch: None,
         };
@@ -271,8 +296,7 @@ impl Workspace {
 
     /// Whether a folder has no open task, or nothing if it has no state.
     fn rests(dir: &Path) -> Option<bool> {
-        let text = std::fs::read(dir.join("workspace.json")).ok()?;
-        let state: Saved = serde_json::from_slice(&text).ok()?;
+        let state = Saved::load(dir).ok()??;
         Some(state.base.is_none() || !state.in_copy)
     }
 
@@ -316,6 +340,45 @@ impl Workspace {
         self.dir.join("copy")
     }
 
+    /// Removes the folder if no task has ever begun in it, so that a start
+    /// that came to nothing leaves nothing behind. `talked` says that a
+    /// conversation is kept there. The workspace is of no use afterwards.
+    pub fn discard_unused(&mut self, talked: bool) {
+        let state = &self.state;
+        let used = state.base.is_some() || !state.applied.is_empty() || state.landing.is_some();
+        if talked || used || self.lock.is_none() {
+            return;
+        }
+        // The lock goes last, so that nobody takes the folder meanwhile.
+        let lock = self.dir.join("lock");
+        let entries = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        for path in entries
+            .map(|entry| entry.path())
+            .filter(|path| *path != lock)
+        {
+            let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+        }
+        let _ = std::fs::remove_file(lock);
+        self.lock = None;
+        let _ = std::fs::remove_dir(&self.dir);
+        // The folder of the project goes with its last folder.
+        if let Some(home) = self.dir.parent() {
+            let _ = std::fs::remove_dir(home);
+        }
+    }
+
+    /// The folder for files of the agent that do not belong in the project,
+    /// such as scripts to try something out. Empty for a `fresh` task; one
+    /// that is continued finds what it left there.
+    pub fn scratch(&self, fresh: bool) -> Option<PathBuf> {
+        let scratch = self.dir.join("tmp");
+        if fresh {
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+        std::fs::create_dir_all(&scratch).ok()?;
+        Some(scratch)
+    }
+
     /// Forgets the finished tasks, so that a new agent in this folder never
     /// takes back the work of an earlier one.
     pub fn forget(&mut self) -> Result<()> {
@@ -326,7 +389,9 @@ impl Workspace {
     /// Deletes the copy of an agent that is closed, so that it takes no room.
     /// The next task makes a new one; the conversation stays.
     pub fn remove_copy(&self) {
-        remove_copy(&self.dir);
+        if !self.is_open() {
+            remove_copy(&self.dir);
+        }
     }
 
     /// The folder with the folders of all projects, in which `open` finds
@@ -350,6 +415,7 @@ impl Workspace {
     /// continued where it is.
     pub async fn begin(&mut self, in_copy: bool) -> Result<PathBuf> {
         if !self.is_open() {
+            let _ = self.tidy().await;
             let base = self.read_project().await?;
             if in_copy {
                 self.reset_copy(&base).await?;
@@ -368,7 +434,6 @@ impl Workspace {
     /// Does most of the work of `begin` ahead of time.
     pub async fn warm_up(&mut self, in_copy: bool) {
         if !self.is_open() {
-            let _ = self.tidy().await;
             if let Ok(tree) = self.read_project().await {
                 if in_copy {
                     let _ = self.reset_copy(&tree).await;
@@ -503,39 +568,24 @@ impl Workspace {
 
     /// Brings the changes of the open task into the project.
     pub async fn finish(&mut self) -> Result<Outcome> {
-        let nothing = Outcome {
-            files: Vec::new(),
-            place: Place::Project,
-        };
         let Some(base) = self.state.base.clone() else {
-            return Ok(nothing);
+            return Ok(Outcome::nothing());
         };
         if !self.state.in_copy {
             let held = self.lock_project().await?;
             let after = self.project_tree(&held).await?;
             if after == base {
                 self.close()?;
-                return Ok(nothing);
+                return Ok(Outcome::nothing());
             }
             return self.settle(base, after).await;
         }
-        let pending = self.pending().await?;
-        // Nothing, or what an Agento that ended halfway has written.
-        if pending.place == Place::Project {
+        // Nothing, what an Agento that ended halfway has written, or
+        // conflicts that are still open.
+        let (pending, after) = self.look().await?;
+        let Some(after) = after.filter(|_| pending.place == Place::Copy) else {
             return Ok(pending);
-        }
-        let copy = self.copy();
-        self.state
-            .conflicts
-            .retain(|name| has_markers(&copy.join(name)));
-        if !self.state.conflicts.is_empty() {
-            self.save()?;
-            return Ok(Outcome {
-                files: pending.files,
-                place: Place::Conflict(self.state.conflicts.clone()),
-            });
-        }
-        let after = self.snapshot(Side::Copy).await?;
+        };
         let held = self.lock_project().await?;
         let merged = self.land(&held, &base, &after, true).await?;
         if merged.conflicts.is_empty() {
@@ -604,32 +654,44 @@ impl Workspace {
     /// nothing, or if an Agento that ended while writing the changes into
     /// the project got them all there.
     pub async fn pending(&mut self) -> Result<Outcome> {
+        Ok(self.look().await?.0)
+    }
+
+    /// `pending`, and the copy as a tree if it has changes.
+    async fn look(&mut self) -> Result<(Outcome, Option<String>)> {
         if let Some((before, after)) = self.state.landing.clone() {
             let held = self.lock_project().await?;
             let now = self.project_tree(&held).await?;
             if self.has_arrived(&before, &after, &now).await? {
-                return self.settle(before, after).await;
+                return Ok((self.settle(before, after).await?, None));
             }
             self.state.landing = None;
             self.save()?;
         }
-        let mut outcome = Outcome {
-            files: Vec::new(),
-            place: Place::Project,
+        let mut outcome = Outcome::nothing();
+        let Some(base) = self.state.base.clone().filter(|_| self.state.in_copy) else {
+            return Ok((outcome, None));
         };
-        if let Some(base) = self.state.base.clone().filter(|_| self.state.in_copy) {
-            self.flatten();
-            let now = self.snapshot(Side::Copy).await?;
-            outcome.files = self.changes(&base, &now).await?;
-            if outcome.files.is_empty() {
-                self.close()?;
-            } else if self.state.conflicts.is_empty() {
-                outcome.place = Place::Copy;
-            } else {
-                outcome.place = Place::Conflict(self.state.conflicts.clone());
-            }
+        self.flatten();
+        let now = self.snapshot(Side::Copy).await?;
+        outcome.files = self.changes(&base, &now).await?;
+        if outcome.files.is_empty() {
+            self.close()?;
+            return Ok((outcome, None));
         }
-        Ok(outcome)
+        // Conflicts the agent has resolved are over.
+        let (copy, before) = (self.copy(), self.state.conflicts.len());
+        self.state
+            .conflicts
+            .retain(|name| has_markers(&copy.join(name)));
+        if self.state.conflicts.len() != before {
+            self.save()?;
+        }
+        outcome.place = match &self.state.conflicts {
+            none if none.is_empty() => Place::Copy,
+            some => Place::Conflict(some.clone()),
+        };
+        Ok((outcome, Some(now)))
     }
 
     /// Whether every file of the step from `before` to `after` is in the
@@ -984,6 +1046,8 @@ impl Workspace {
             "core.hooksPath=/dev/null",
             "core.splitIndex=false",
             "core.sparseCheckout=false",
+            // Names in diffs as they are, not quoted.
+            "core.quotePath=false",
             "gc.auto=0",
         ] {
             cmd.args(["-c", setting]);
@@ -1085,7 +1149,14 @@ pub fn write_safely(path: &Path, content: &[u8]) -> Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{number}.new", std::process::id()));
     let new = path.with_file_name(name);
-    let result = std::fs::write(&new, content).and_then(|()| replace(&new, path));
+    // Written through before it takes the place of the old one, so that a
+    // crash leaves one of the two whole.
+    let write = || {
+        let mut file = File::create(&new)?;
+        std::io::Write::write_all(&mut file, content)?;
+        file.sync_all()
+    };
+    let result = write().and_then(|()| replace(&new, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&new);
     }
@@ -1140,15 +1211,38 @@ const NESTED: &str =
     "Im Projekt liegt inzwischen ein weiteres Git-Repository. Nach einem Neustart \
     arbeitet Agento hier ohne Arbeitskopie.";
 
-/// All that is copied, and repositories inside.
+/// All that is copied, and repositories inside. The rules are those Git
+/// follows in our repository: not those of folders above the project, and
+/// not `.ignore` files.
 fn walk(root: &Path) -> WalkBuilder {
     let mut walk = WalkBuilder::new(root);
-    walk.hidden(false).require_git(false).filter_entry(|entry| {
+    walk.hidden(false)
+        .require_git(false)
+        .parents(false)
+        .ignore(false);
+    walk.filter_entry(|entry| {
         let name = entry.file_name().to_string_lossy();
         // The project's own repository is fine.
         !(JUNK.contains(&&*name) || entry.depth() == 1 && name == ".git")
     });
     walk
+}
+
+/// The repositories inside a project, also those Git ignores, relative to it.
+pub fn repositories(project: &Path) -> Vec<PathBuf> {
+    let mut walk = WalkBuilder::new(project);
+    walk.standard_filters(false).filter_entry(|entry| {
+        let name = entry.file_name().to_string_lossy();
+        let in_git = entry.path().parent().and_then(Path::file_name) == Some(".git".as_ref());
+        !(JUNK.contains(&&*name) || in_git || entry.depth() == 1 && name == ".git")
+    });
+    let found = walk
+        .build()
+        .flatten()
+        .filter(|entry| entry.file_name() == ".git");
+    found
+        .filter_map(|entry| Some(entry.path().strip_prefix(project).ok()?.to_path_buf()))
+        .collect()
 }
 
 /// Finds out whether a project can be copied, and how big it is.
@@ -1888,6 +1982,28 @@ mod tests {
         assert!(written.any(|content| content == text), "{text}");
         // Nothing is left behind.
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_folder_in_which_nothing_began_leaves_nothing_behind() {
+        let root = temp_project("space-unused");
+        let (project, data) = (root.join("project"), root.join("data"));
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("a.txt"), "a\n").unwrap();
+        let home = data.join(name_of(&project));
+
+        let mut space = Workspace::open(&project, &data, true).unwrap();
+        assert!(space.scratch(true).is_some_and(|scratch| scratch.is_dir()));
+        // A conversation is worth keeping, even without changes.
+        space.discard_unused(true);
+        assert!(space.dir().join("repo").exists());
+        space.discard_unused(false);
+        assert!(!home.exists(), "{:?}", std::fs::read_dir(&home).ok());
+
+        let mut space = Workspace::open(&project, &data, true).unwrap();
+        space.begin(false).await.unwrap();
+        space.discard_unused(false);
+        assert!(space.dir().join("repo").exists());
     }
 
     #[test]

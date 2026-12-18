@@ -4,7 +4,10 @@ use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Unknown keys are errors everywhere: a typo would otherwise be ignored
+/// without a word.
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default, rename = "endpoint")]
     pub endpoints: Vec<Endpoint>,
@@ -15,6 +18,17 @@ pub struct Config {
     /// keys under [sandbox].
     #[serde(default)]
     pub exec: Exec,
+    #[serde(default)]
+    pub protect: Protect,
+}
+
+/// What no agent may change.
+#[derive(Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Protect {
+    /// Files and folders, relative to the project. A folder stands for
+    /// everything in it.
+    pub paths: Vec<String>,
 }
 
 /// How much runs at the same time.
@@ -118,39 +132,33 @@ impl Isolation {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Endpoint {
     /// Empty: look for a server on this computer.
     pub url: String,
     /// Program and arguments that start the server if it does not run yet.
     /// Only the user's own config may contain it, see `start_for`.
-    #[serde(default)]
     pub start: Vec<String>,
     /// Empty: ask the server which model it serves.
-    #[serde(default)]
     pub model: String,
     /// Requests the server works on at the same time. 0: ask the server.
-    #[serde(default)]
     pub slots: usize,
     /// Context window per slot in tokens. 0: ask the server.
-    #[serde(default)]
     pub context: usize,
-    #[serde(default)]
     pub tools: ToolMode,
-    #[serde(default)]
     pub api_key: String,
+    /// The context that all slots share, if `context` is a share of it.
+    /// Found out from the server, never configured.
+    #[serde(skip)]
+    pub pool: usize,
 }
 
 impl Endpoint {
     pub fn new(url: String) -> Self {
         Endpoint {
             url,
-            start: Vec::new(),
-            model: String::new(),
-            slots: 0,
-            context: 0,
-            tools: ToolMode::default(),
-            api_key: String::new(),
+            ..Endpoint::default()
         }
     }
 }
@@ -166,7 +174,7 @@ pub enum ToolMode {
 }
 
 #[derive(Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Model turns per task.
     pub steps: usize,
@@ -174,14 +182,19 @@ pub struct Limits {
     pub shell_timeout: u64,
     /// Characters of tool output passed to the model.
     pub output_chars: usize,
+    /// Paths that a task may not change, from `[protect]` of the project
+    /// and of the user.
+    #[serde(skip)]
+    pub protected: Vec<String>,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            steps: 40,
+            steps: 100,
             shell_timeout: 120,
             output_chars: 8000,
+            protected: Vec::new(),
         }
     }
 }
@@ -189,7 +202,9 @@ impl Default for Limits {
 /// A missing file is an empty config, so Agento starts without one.
 pub fn load(path: &Path) -> Result<Config> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Ok(toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?),
+        Ok(text) => {
+            Ok(toml_edit::de::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
@@ -267,13 +282,18 @@ pub fn remember_start(dir: &Path, url: &str, start: &[String]) -> Result<bool> {
     Ok(true)
 }
 
-/// Start commands may contain keys, so only the user can read a new file.
+/// Start commands may contain keys, so only the user can read the file.
+/// It replaces the old one whole, which a crash would otherwise empty.
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let new = path.with_extension("toml.new");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    std::io::Write::write_all(&mut options.open(path)?, text.as_bytes())
+    let mut file = options.open(&new)?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&new, path)
 }
 
 #[cfg(test)]
@@ -282,7 +302,7 @@ mod tests {
 
     #[test]
     fn a_project_cannot_loosen_the_sandbox() {
-        let parse = |text: &str| toml::from_str::<Config>(text).unwrap().sandbox;
+        let parse = |text: &str| toml_edit::de::from_str::<Config>(text).unwrap().sandbox;
         let user = parse("[sandbox]\nruntime = \"docker\"\nnetwork = true\nimage = \"a\"");
         let joined = user
             .clone()
@@ -303,12 +323,12 @@ mod tests {
                 .join(parse(&format!("[sandbox]\n{text}")))
                 .is_err());
         }
-        assert!(toml::from_str::<Config>("[sandbox]\nnetwrok = false").is_err());
+        assert!(toml_edit::de::from_str::<Config>("[sandbox]\nnetwrok = false").is_err());
     }
 
     #[tokio::test]
     async fn a_project_can_only_lower_exec() {
-        let parse = |text: &str| toml::from_str::<Config>(text).unwrap().exec;
+        let parse = |text: &str| toml_edit::de::from_str::<Config>(text).unwrap().exec;
         let user = parse("[exec]\nworkers = 4\nheavy = 3");
         assert_eq!((user.workers, user.heavy), (Some(4), Some(3)));
         let heavy = |user: Exec, project: &str| {
@@ -333,9 +353,11 @@ mod tests {
             "[exec]\nheavy = 0",
             "[exec]\nworkers = 0",
         ] {
-            assert!(toml::from_str::<Config>(text).is_err(), "{text}");
+            assert!(toml_edit::de::from_str::<Config>(text).is_err(), "{text}");
         }
-        let error = toml::from_str::<Config>("[exec]\nheavy = 0").err().unwrap();
+        let error = toml_edit::de::from_str::<Config>("[exec]\nheavy = 0")
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("mindestens 1"), "{error}");
     }
 
@@ -379,7 +401,8 @@ mod tests {
 
     #[test]
     fn slots_are_asked_for_unless_configured() {
-        let parse = |text: &str| toml::from_str::<Config>(text).unwrap().endpoints[0].slots;
+        let parse =
+            |text: &str| toml_edit::de::from_str::<Config>(text).unwrap().endpoints[0].slots;
         assert_eq!(parse("[[endpoint]]\nurl = \"http://box/v1\""), 0);
         assert_eq!(parse("[[endpoint]]\nurl = \"http://box/v1\"\nslots = 3"), 3);
         assert_eq!(Endpoint::new("http://box/v1".into()).slots, 0);
