@@ -403,8 +403,8 @@ impl App {
     }
 
     /// The agent a message is about, unless it has gone.
-    fn find(&mut self, id: usize) -> Option<&mut Lane> {
-        self.lanes.iter_mut().find(|lane| lane.id == id)
+    fn find(&mut self, key: usize) -> Option<&mut Lane> {
+        self.lanes.iter_mut().find(|lane| lane.key == key)
     }
 
     /// Whether several agents can work: each needs a folder of its own and a
@@ -550,19 +550,26 @@ impl App {
         let lane = self.lane();
         let (busy, open) = (lane.is_busy(), lane.open);
         let unused = lane.tasks.is_empty() && !busy && !open;
+        // A refused task goes back into the input, so it is not lost.
+        let refuse = |app: &mut App, text: &str, ink: Ink| {
+            app.note(text, ink);
+            if !task.is_empty() && app.input.is_empty() {
+                app.input.set(&format!("/new {task}"));
+            }
+        };
         if (busy || open || !task.is_empty()) && !unused && self.can_add() {
             if let Err(e) = self.add_lane() {
-                self.note(&e, Ink::Red);
+                refuse(self, &e, Ink::Red);
                 return;
             }
         } else if busy {
             let text = "Das geht erst, wenn die laufende Aufgabe beendet ist.";
-            self.note(&format!("{text} {}", self.alone()), Ink::Copper);
+            refuse(self, &format!("{text} {}", self.alone()), Ink::Copper);
             return;
         } else if open {
             let text = "Vorher brauchen die offenen Änderungen eine Entscheidung: /apply \
                 übernimmt sie ins Projekt, /undo verwirft sie.";
-            self.note(&format!("{text} {}", self.alone()), Ink::Copper);
+            refuse(self, &format!("{text} {}", self.alone()), Ink::Copper);
             return;
         } else {
             self.lane_mut().clear();
@@ -1072,9 +1079,9 @@ impl App {
         };
         // Changes that stay open after a task that is done are a conflict,
         // nothing to wink at.
-        let (open, conflict) = (lane.open, lane.conflict);
-        if id != self.lane().id {
-            self.notice(id, state, (open, conflict), &task.unwrap_or_default());
+        let (open, conflict, number) = (lane.open, lane.conflict, lane.id);
+        if id != self.lane().key {
+            self.notice(number, state, (open, conflict), &task.unwrap_or_default());
         }
         match state {
             State::Done if !open => self.mascot.feel(mascot::Mood::Wink),

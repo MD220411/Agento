@@ -62,8 +62,8 @@ fn run(app: &mut App) {
 
 /// What the running task of the opened agent reports.
 fn agent(app: &mut App, event: worker::Event) {
-    let id = app.lane().id;
-    app.handle(Msg::Agent(id, event));
+    let key = app.lane().key;
+    app.handle(Msg::Agent(key, event));
 }
 
 #[test]
@@ -270,7 +270,7 @@ async fn unfinished_work_comes_back() {
 }
 
 #[test]
-fn messages_reach_an_agent_by_the_number_of_its_folder() {
+fn messages_reach_only_the_agent_that_sent_them() {
     let root = crate::tools::temp_project("lane-id");
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
@@ -280,8 +280,10 @@ fn messages_reach_an_agent_by_the_number_of_its_folder() {
     let mut app = app_with(project, Ok(space));
     assert_eq!(app.lane().id, number);
     run(&mut app);
-    // An agent that is gone has nowhere to show what it reports.
-    app.handle(Msg::Agent(number + 1, worker::Event::Text("Fremd".into())));
+    // An agent that is gone has nowhere to show what it reports, even if a
+    // new one has the number of its folder.
+    let gone = app.lane().key + 1000;
+    app.handle(Msg::Agent(gone, worker::Event::Text("Fremd".into())));
     agent(&mut app, worker::Event::Text("Eigen".into()));
     let screen = text(&mut app, 80, 24);
     assert!(

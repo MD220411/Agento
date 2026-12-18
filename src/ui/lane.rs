@@ -16,6 +16,7 @@ use crate::workspace::{FileChange, Outcome, Place, Workspace};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -97,10 +98,13 @@ pub enum Item {
 
 /// An agent as the interface knows it.
 pub struct Lane {
-    /// Messages of its tasks carry it, because its place among the others
-    /// changes when one closes. The number of its folder; without a folder
-    /// there is only one agent, and it is 0.
+    /// The number of its folder; without a folder there is only one agent,
+    /// and it is 0.
     pub id: usize,
+    /// Messages of its tasks carry it, because its place among the others
+    /// changes when one closes, and a new agent may get the folder number
+    /// of a closed one while messages of the old one are still on the way.
+    pub key: usize,
     /// The project.
     root: PathBuf,
     pub tools: Arc<Tools>,
@@ -160,15 +164,18 @@ impl Lane {
             Err(e) => (None, Some(e)),
         };
         let id = space.as_ref().and_then(Workspace::number).unwrap_or(0);
+        static KEYS: AtomicUsize = AtomicUsize::new(0);
+        let key = KEYS.fetch_add(1, Ordering::Relaxed);
         // Waiting for the project lock happens in the folder.
         if let Some(space) = &mut space {
             let tx = tx.clone();
             space.watch(move |event| {
-                let _ = tx.send(Msg::Agent(id, event));
+                let _ = tx.send(Msg::Agent(key, event));
             });
         }
         Lane {
             id,
+            key,
             work: space.as_ref().map_or(root.clone(), Workspace::copy),
             folder: space.as_ref().map(|s| s.dir().to_path_buf()),
             open: space.as_ref().is_some_and(Workspace::is_open),
@@ -338,7 +345,7 @@ impl Lane {
     /// Starts the container ahead of the first command, after closing the one
     /// it replaces.
     pub fn prepare(&mut self, old: Option<Arc<Sandbox>>) {
-        let (id, tx, new) = (self.id, self.tx.clone(), self.tools.sandbox());
+        let (id, tx, new) = (self.key, self.tx.clone(), self.tools.sandbox());
         let preparing = tokio::spawn(async move {
             if let Some(old) = old {
                 old.close().await;
@@ -361,7 +368,7 @@ impl Lane {
     }
 
     pub fn load_changes(&self) {
-        let (id, root, tx) = (self.id, self.root.clone(), self.tx.clone());
+        let (id, root, tx) = (self.key, self.root.clone(), self.tx.clone());
         let space = self.space.clone();
         tokio::spawn(async move {
             let diff = match space {
@@ -386,7 +393,7 @@ impl Lane {
             return;
         };
         self.settling = true;
-        let (id, tx) = (self.id, self.tx.clone());
+        let (id, tx) = (self.key, self.tx.clone());
         tokio::spawn(async move {
             let mut space = space.lock().await;
             let outcome = if undo {
@@ -520,7 +527,7 @@ impl Lane {
             space: self.space.clone(),
             copy,
         };
-        let (id, tx, open) = (self.id, self.tx.clone(), self.open);
+        let (id, tx, open) = (self.key, self.tx.clone(), self.open);
         tokio::spawn(async move {
             let emit = |event| {
                 let _ = tx.send(Msg::Agent(id, event));
