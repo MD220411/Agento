@@ -329,7 +329,7 @@ Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige A
 
 **Einführung in Schritten.** Jeder Schritt hinterlässt ein lauffähiges Programm.
 
-1. **Sicher für mehrere:** Projektsperre, Bau- und `HOME`-Ordner je Kopie, einmalige Container-Schritte, Maschine bis zum Ende. Dazu die Korrekturen an 0.5: Abbruch mitten in der Übernahme, eindeutige Namen beim sicheren Schreiben, Konflikte ohne Marker (gelöschte und binäre Dateien) bleiben als Konflikt bestehen.
+1. **Sicher für mehrere:** Projektsperre, Bau- und `HOME`-Ordner je Kopie, einmalige Container-Schritte, Maschine bis zum Ende. Dazu die Korrekturen an 0.5: Abbruch mitten in der Übernahme, eindeutige Namen beim sicheren Schreiben, der Platzhalter für `.git` liegt in der Kopie.
 2. **Slots und Server:** Slotzahl von llama.cpp, Grenze am Endpunkt, Warten bei Serverausfall, Messung.
 3. **Warteschlange:** `[exec]`, Plätze für `shell`, Messung der Wartezeit.
 4. **Scheduler-Modul:** den Lauf einer Aufgabe, den es heute in Oberfläche und `agento task` je einmal gibt, zusammenführen, ohne neues Verhalten.
