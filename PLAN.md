@@ -141,7 +141,7 @@ In der schweren Warteschlange gilt eine Reihenfolge: Checks der Merge-Queue zuer
 - Jeder schreibende Worker erhält eine eigene Arbeitskopie. Das Projekt ändert sich erst, wenn seine Aufgabe fertig ist.
 - Die Kopien verwaltet ein eigenes Git-Repository neben ihnen, nicht das des Projekts. Damit bleibt dessen `.git` unberührt, nicht committete Änderungen des Menschen sind in der Kopie enthalten, und es geht auch ohne Git im Projekt. Echte Worktrees begännen beim letzten Commit.
 - Übernommen wird je Datei mit einem Dreiwege-Vergleich gegen den Stand bei Beginn der Aufgabe. Bei einem Konflikt ändert sich im Projekt nichts; die Kopie enthält dann beide Fassungen, und der Agent führt sie auf Wunsch zusammen. `/undo` ist derselbe Vergleich in Gegenrichtung.
-- Läuft kein Container, arbeitet der Agent direkt im Projekt, weil Befehle außerhalb eines Containers ohnehin alles erreichen. Dasselbe gilt für Projekte mit weiteren Repositorys und für sehr große.
+- Die Kopie gibt es auch ohne Container (ab 0.7, Abschnitt 4.12): Sie trennt die Worker voneinander, der Container schützt den Rechner vor ihren Befehlen. Nur in Projekten mit weiteren Repositorys und in sehr großen arbeitet ein Worker direkt im Projekt.
 - Jeder Worker erhält einen eigenen Container, der für die Dauer der Aufgabe lebt; in der Oberfläche lebt er so lange wie das Gespräch seines Agenten (Abschnitt 4.11). Shell-Befehle werden in den laufenden Container hineingereicht, statt pro Befehl einen neuen zu starten.
 - Im Container sind nur die Arbeitskopie (unter `/work`) und ein Volume je Projekt für Caches, Pakete und Bauergebnisse eingebunden. Der Rest ist schreibgeschützt, der Container hat keine besonderen Rechte. Netzwerkzugriff ist standardmäßig aus; nur der Mensch schaltet ihn frei.
 - Agento ruft das Programm der Container-Laufzeit auf (Podman oder Docker, konfigurierbar) und bindet keine Container-Bibliothek ein. Das Image wählt Agento nach dem Projekt, oder das Projekt legt es in der Konfiguration fest.
@@ -233,7 +233,7 @@ Die Messwerte aus dem echten Betrieb fließen zurück: Erfolgsquote im ersten Ve
 
 ### 4.11 Mehrere Agenten gleichzeitig (Version 0.6)
 
-Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige Aufgaben laufen gleichzeitig, landen im Projekt, und die Slots des Modellservers sind dabei ausgelastet. `agento probe` und mehrere Endpunkte folgen mit 0.7.
+Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige Aufgaben laufen gleichzeitig, landen im Projekt, und die Slots des Modellservers sind dabei ausgelastet. `agento probe` und mehrere Endpunkte folgen nach Planer und Merge-Queue (Abschnitt 4.12).
 
 **Umgesetzt** mit 0.6.0 (2026-12-18). Abnahme auf dem Testrechner mit Qwen 4 und `-np 2`, Container: `agento task` mit vier unabhängigen Aufgaben an einem Python-Projekt (Fehler beheben, Funktion ergänzen, Aufräumen, README). Alle vier landeten nach 62 s ohne Konflikt; die Slots waren bei voller Last zu 100 % und über den ganzen Lauf zu 81 % belegt, bei 96 Tokens/s. Danach liefen die 11 Tests im Projekt durch. Die Oberfläche wurde im Pseudoterminal mit dem echten Modell geprüft: zwei Agenten gleichzeitig, Meldungen, Ansicht „Aufgaben“, Konflikt zwischen Agenten, `/undo`, Strg+C, Wiederherstellen angehaltener Agenten und `/close`.
 
@@ -269,7 +269,7 @@ Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige A
 - Einmalige Schritte laufen einmal unter einer Sperre: die Podman-Maschine starten, ein Image laden, das Volume anlegen. Danach starten Container gleichzeitig. Die Maschine hält erst beim Beenden von Agento an.
 - Container tragen Labels mit Projekt, Prozess und Ordner. Beim Start räumt Agento liegengebliebene eigene Container auf.
 
-**Ohne Container** arbeitet genau ein Agent direkt im Projekt, wie in 0.5: Eine Kopie trennt ohne Container nichts, und im Direktmodus lassen sich Änderungen nicht einem Agenten zuordnen. Kopien ohne Container gibt es nur über einen versteckten Schalter für Tests.
+**Ohne Container** (in 0.6; ab 0.7 gilt Abschnitt 4.12) arbeitet genau ein Agent direkt im Projekt, wie in 0.5: Eine Kopie trennt ohne Container nichts, und im Direktmodus lassen sich Änderungen nicht einem Agenten zuordnen. Kopien ohne Container gibt es nur über einen versteckten Schalter für Tests.
 
 **Modell-Slots**
 
@@ -341,6 +341,73 @@ Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige A
 8. README, Abnahme auf dem Testrechner, Release 0.6.0.
 
 **Bewusst später:** `agento probe` und mehrere Endpunkte (0.7); `graph.json`, `deps`, `files` und Versuchslimit (mit dem Planer); Ergebnis-Cache, Vorrang in der Warteschlange und Merge-Checks (mit der Merge-Queue); `agento status` und `agento log`; automatische Auflösung von Konflikten, sobald gezählt ist, wie oft sie vorkommen.
+
+### 4.12 Vom Gespräch zum Aufgabengraphen (0.6.1 bis 0.8)
+
+Tests mit 0.6 auf einem Linux-Rechner ohne Container (2026-12-18) haben gezeigt, wo 0.6 hinter dem Konzept aus Abschnitt 4 zurückbleibt. Dieser Abschnitt legt fest, wie die Lücken geschlossen werden. Er ersetzt die Reihenfolge „`agento probe` mit 0.7“.
+
+**Befunde und ihre Ursache**
+
+| Befund | Ursache |
+|---|---|
+| Ohne Container arbeitet nur ein Agent, direkt im Projekt; angezeigt wird nur „ohne Container“ | Die Arbeitskopie hängt am Container |
+| Zwei widersprechende Aufgaben melden beide „gelandet“, kein Konflikt | Keine Kopie, und `done` ist auch der Weg aufzugeben; jedes `done` zählt als Erfolg |
+| Nach dem Schrittlimit liegt halbe Arbeit im Projekt | Keine Kopie; dazu eine Aufgabe, die für einen Worker zu groß war |
+| Das Modell behauptet „8 parallele Prüfpfade“ | Es hat kein Mittel, Arbeit zu verteilen, und erfährt das nicht |
+| Das Modell lobt sein Ergebnis falsch (weniger Zeilen, Verhalten unverändert) und ändert eine eingefrorene Datei | „Fertig“ ist die Selbstauskunft des Agenten; Abschnitt 4.7 und 4.8 fehlen noch |
+| Befehle laufen ohne Grenze, Hilfsdateien bleiben in `/tmp` und im Projekt | Ohne Container gibt es keine Schutzstufe und keinen Hilfsordner |
+| Ein Server auf Port 8090 wird nicht gefunden | Gesucht wird nur auf zwei festen Ports |
+| „Bad substitution“, `cd . &&` vor jedem Befehl | Unter Linux startet Agento `sh` und sagt dem Modell zu wenig über die Umgebung |
+| Der Kontext ist mal 524288, mal 65536 | Geteilt wird nur, wenn ein Startbefehl bekannt ist, und dann durch alle Slots |
+| `agento --url … task` wird abgelehnt; je Start bleibt ein Statusordner liegen | Optionen sind doppelt definiert; der Ordner entsteht schon beim Start |
+
+**Grundsätze**
+
+- **Kopie und Container sind zweierlei.** Die Arbeitskopie trennt Worker voneinander und vom Projekt; sie ist die Grundlage von Übernahme, Konflikterkennung und Merge-Queue und gibt es deshalb immer. Der Container ist die Schutzgrenze für Befehle. Ohne ihn erreicht ein Befehl weiter den ganzen Rechner, aber er startet in der Kopie, und das Projekt ändert sich erst bei der Übernahme.
+- **Eine Quelle für die Umgebung.** Shell, Schutzstufe, Slots, Kontext, Zahl der Worker und Hilfsordner werden einmal ermittelt. Startzeile, Systemprompt und Scheduler lesen dieselben Werte. Was eingeschränkt ist, wird mit Grund und Abhilfe gemeldet.
+- **Agento misst, das Modell berichtet nur.** Was sich zählen lässt (Zeilen, Dateien, Ergebnis der Checks), zeigt Agento selbst an. Der Bericht eines Workers ist eine Angabe, kein Urteil.
+- **Parallelität entsteht im Graphen.** Kein Modell startet Agenten. Ein Ziel wird in Aufgaben zerlegt, und der Scheduler vergibt sie an Worker.
+
+**0.6.1: ehrliche Umgebung.** Kleine Korrekturen, ohne neues Konzept.
+
+- *Serversuche:* Zuerst die laufenden llama.cpp-Prozesse des Benutzers und deren Port, dann die Standardports. Findet sich nichts, nennt die Meldung die geprüften Ports und `--url`.
+- *Shell:* Ohne Container unter Linux `bash`, wenn vorhanden, sonst `sh` mit dem Hinweis, dass es keine Bash ist. Die Tool-Beschreibung sagt, dass jeder Befehl in einer neuen Shell beginnt und `cd` nicht erhalten bleibt.
+- *Hilfsordner:* Jeder Agent hat einen Ordner für Probe-Skripte und Zwischenergebnisse neben seiner Kopie, als `TMPDIR` gesetzt und im Prompt genannt. Er wird geleert, wenn eine neue Aufgabe beginnt; eine fortgesetzte findet ihn vor. Im Container ist es `/tmp`.
+- *Systemprompt:* Der Agent ist ein einzelner Agent und behauptet keine Parallelität; weitere startet der Mensch. Zahlen und Prüfungen nennt er nur, wenn er sie ausgeführt hat.
+- *`done` mit Ergebnis:* Pflichtfeld `result` mit `done` oder `failed`. `failed` ist ein Fehlschlag: Die Änderungen bleiben offen, der Exit-Code ist ungleich 0.
+- *Schrittlimit:* Standard 100. Fünf Schritte vor dem Ende erfährt es der Worker und schließt ab oder meldet `failed`. Derselbe Aufruf dreimal hintereinander mit demselben Ergebnis beendet die Aufgabe früher.
+- *Kontext:* Dieselbe Rechnung mit und ohne Konfiguration; der Befehl des laufenden Servers wird dafür auch ohne gemerkten Startbefehl gelesen. Die Startzeile zeigt die Rechnung.
+- *Startzeile von `agento task`:* Modell, Kontext, Slots, Zahl der Agenten und Schutzstufe, jeweils mit Grund, wenn der Wert eingeschränkt ist.
+- *CLI:* Optionen gelten vor und hinter dem Unterbefehl.
+- *Statusordner:* Entsteht mit der ersten Aufgabe. Ein Ordner ohne Gespräch und ohne Änderungen wird beim Beenden gelöscht. Ein Start im Home-Ordner oder in `/` wird abgelehnt, wenn es kein Projekt ist (kein `.git`, keine `agento.toml`).
+
+**0.7: Worker und Merge-Queue.**
+
+- *Kopien immer.* Die Ausnahmen für sehr große Projekte und Projekte mit weiteren Repositorys bleiben; dort arbeitet ein Worker im Projekt, und Agento sagt es. Von Git ignorierte Ordner fehlen in der Kopie wie bisher im Container; der Prompt sagt es.
+- *Schutzstufen:* Container, sonst unter Linux `bwrap`, wenn installiert (schreibbar sind nur Kopie und Hilfsordner, kein Netzwerk), sonst keine. Die Stufe steht in der Statuszeile. Ohne Stufe nennt Agento einmal den Befehl, der Podman installiert.
+- *`graph.json`* je Projekt mit den Feldern aus Abschnitt 4.1. `agento task "A" "B"` und die Eingaben der Oberfläche tragen Aufgaben dort ein.
+- *Worker:* ein Lauf an genau einer Aufgabe in eigener Kopie, mit dem Kurzbericht als Ergebnis. Der Agent aus 0.6 bleibt als Gespräch des Menschen bestehen und ist ein Worker mit Vorgeschichte.
+- *Scheduler:* Abhängigkeiten, keine gleichzeitigen Aufgaben mit überlappenden `files`, Versuchslimit.
+- *Merge-Queue:* einzeln auf den neuen Stand bringen, die Checks aus `[checks]` in der Kopie ausführen, übernehmen. Rote Checks lassen die Aufgabe offen und zählen als Versuch. Ein Konflikt erzeugt eine Aufgabe zur Auflösung, statt auf den Menschen zu warten; nach dem Versuchslimit wird er gemeldet.
+- *Geschützte Pfade:* `[protect] paths` in der `agento.toml`. `write` und `edit` lehnen sie ab, und die Übernahme prüft sie noch einmal, weil ein Befehl sie umgehen kann.
+- *`AGENTO.md`* kommt in den Kontext jedes Workers (Abschnitt 4.9).
+- *Gemessene Abschlusszeile:* Dateien und Zeilen netto, Ergebnis der Checks.
+- *`agento doctor`* zeigt die Umgebung mit Begründung, *`agento clean`* löscht Statusordner, deren Projekt es nicht mehr gibt.
+
+**0.8: Planer und Prüfung.**
+
+- *Planer:* Jede Eingabe geht an den Planer. Er liest, schreibt nicht und erzeugt Aufgaben mit Akzeptanzkriterien, `deps` und `files`. Eine kleine Aufgabe wird zu genau einer Aufgabe und startet ohne Freigabe; mehrere Aufgaben zeigt Agento als Plan zur Freigabe. Die Berichte der Worker kommen in den Kontext des Planers zurück.
+- *Reviewer:* prüft den Diff gegen Aufgabe, `AGENTO.md` und Budgets, ohne den Bericht des Workers zu kennen.
+- *Budgets* nach Abschnitt 4.8, zuerst Codezeilen und Abhängigkeiten.
+- *Rückgabe:* Eine Aufgabe, die ihr Versuchslimit erreicht, geht mit den Fehlerberichten an den Planer, der sie kleiner zerlegt oder dem Menschen meldet.
+
+**Danach:** `agento probe` und mehrere Endpunkte.
+
+**Tests**
+
+- Der Lauf ohne Container ist der Normalfall eines neuen Benutzers und wird in CI geprüft wie der mit Container, ohne Testschalter.
+- Szenarien gegen den Fake-Server: zwei widersprechende Aufgaben, Schrittlimit, `failed`, Server auf fremdem Port, Optionen vor dem Unterbefehl, kein Statusordner ohne Aufgabe.
+- Feste Probeaufgaben mit Qwen 4 bei jeder Version: eine unlösbare Aufgabe (erwartet `failed`), eine geschützte Datei (bleibt unverändert), ein Umbau mit Vorher-Nachher-Test.
 
 ## 5. Bedienung
 
@@ -481,7 +548,7 @@ test_scoped = "cargo test -p {package}"
 lint = "cargo clippy -- -D warnings"
 
 [limits]
-steps = 40              # Schritte je Aufgabe
+steps = 100             # Schritte je Aufgabe
 # attempts = 3          # Versuche je Aufgabe, ab Phase 3
 ```
 
@@ -546,8 +613,8 @@ Regeln für den Bau von Agento selbst:
 | Phase | Inhalt | Abnahmekriterium |
 |---|---|---|
 | 1 | Modell-Client mit beiden Tool-Modi, Tools, Worker-Loop, minimale CLI, automatische Prüfung auf Windows und Linux, Veröffentlichung über GitHub-Releases, `agento update` | Die Linux-Version wird von GitHub auf den Testrechner geladen, löst dort mit llama.cpp und Qwen 4 eine kleine Aufgabe in einem Testrepo und aktualisiert sich auf eine Folgeversion |
-| 2 | Gespeicherter Zustand, Arbeitskopien und Container (0.4, 0.5); mehrere Agenten mit Scheduler, Warteschlange und Zeitmessung (0.6, Abschnitt 4.11); `agento probe` für Erkennung und Geschwindigkeit, mehrere Endpunkte (0.7) | Mehrere unabhängige Aufgaben laufen parallel und landen konfliktfrei im Projekt; die Modell-Slots sind dabei durchgehend ausgelastet |
-| 3 | Planer, Freigabe, Reviewer, Verifikation, Merge-Queue, Qualitätsmessung und automatische Rollenzuteilung | Ein Ziel wird geplant, freigegeben, umgesetzt, geprüft und integriert |
+| 2 | Gespeicherter Zustand, Arbeitskopien und Container (0.4, 0.5); mehrere Agenten mit Scheduler, Warteschlange und Zeitmessung (0.6, Abschnitt 4.11); `agento probe` für Erkennung und Geschwindigkeit, mehrere Endpunkte (nach Phase 3, Abschnitt 4.12) | Mehrere unabhängige Aufgaben laufen parallel und landen konfliktfrei im Projekt; die Modell-Slots sind dabei durchgehend ausgelastet |
+| 3 | Ehrliche Umgebung (0.6.1), Worker und Merge-Queue (0.7), Planer, Freigabe, Reviewer, Verifikation (0.8, Abschnitt 4.12); Qualitätsmessung und automatische Rollenzuteilung | Ein Ziel wird geplant, freigegeben, umgesetzt, geprüft und integriert |
 | 4 | Projektprofil, Repo-Karte, Budgets, Maintainer | Agento arbeitet in einem fremden Repo und schlägt nachweisbare Vereinfachungen vor |
 | 5 | Self-Hosting, einstellbarer Autonomiegrad | Agento setzt eine eigene Erweiterung an sich selbst um |
 
