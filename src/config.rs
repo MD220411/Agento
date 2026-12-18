@@ -11,6 +11,67 @@ pub struct Config {
     pub limits: Option<Limits>,
     #[serde(default)]
     pub sandbox: Isolation,
+    /// A section of its own: 0.5 skips unknown sections, but not unknown
+    /// keys under [sandbox].
+    #[serde(default)]
+    pub exec: Exec,
+}
+
+/// How much runs at the same time.
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct Exec {
+    /// Agents that work at the same time. Missing: twice the slots of the
+    /// model server, at least 2 and at most 8. More agents than slots keep
+    /// the model busy, but each costs a copy and a container.
+    #[serde(deserialize_with = "at_least_one")]
+    pub workers: Option<usize>,
+    /// Shell commands that run at the same time. Missing: what the container
+    /// runtime can carry, see `tools::heavy`.
+    #[serde(deserialize_with = "at_least_one")]
+    pub heavy: Option<usize>,
+}
+
+/// 0 would let nothing run at all.
+fn at_least_one<'de, D>(numbers: D) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match usize::deserialize(numbers)? {
+        0 => Err(serde::de::Error::custom("Der Wert muss mindestens 1 sein.")),
+        n => Ok(Some(n)),
+    }
+}
+
+impl Exec {
+    /// Adds what a project wants to what the user allows. A project can only
+    /// lower the values, so that a foreign repository cannot overload the
+    /// computer. That holds for the defaults too, which are known later.
+    pub fn join(self, project: Exec) -> Allowed {
+        Allowed {
+            user: self,
+            project,
+        }
+    }
+}
+
+/// [exec] for one project.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Allowed {
+    user: Exec,
+    project: Exec,
+}
+
+impl Allowed {
+    /// Shell commands at the same time. `default` is only asked when the
+    /// user has set no number.
+    pub async fn heavy(&self, default: impl std::future::Future<Output = usize>) -> usize {
+        let own = match self.user.heavy {
+            Some(heavy) => heavy,
+            None => default.await,
+        };
+        own.min(self.project.heavy.unwrap_or(own))
+    }
 }
 
 /// How shell commands are kept apart from the rest of the computer.
@@ -234,6 +295,34 @@ mod tests {
                 .is_err());
         }
         assert!(toml::from_str::<Config>("[sandbox]\nnetwrok = false").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_project_can_only_lower_exec() {
+        let parse = |text: &str| toml::from_str::<Config>(text).unwrap().exec;
+        let user = parse("[exec]\nworkers = 4\nheavy = 3");
+        assert_eq!((user.workers, user.heavy), (Some(4), Some(3)));
+        let heavy = |user: Exec, project: &str| {
+            let allowed = user.join(parse(project));
+            async move { allowed.heavy(async { 5 }).await }
+        };
+        assert_eq!(heavy(user, "").await, 3);
+        assert_eq!(heavy(user, "[exec]\nheavy = 2").await, 2);
+        assert_eq!(heavy(user, "[exec]\nheavy = 8").await, 3);
+        // Without a number of the user's, the default stays the most.
+        assert_eq!(heavy(Exec::default(), "").await, 5);
+        assert_eq!(heavy(Exec::default(), "[exec]\nheavy = 2").await, 2);
+        assert_eq!(heavy(Exec::default(), "[exec]\nheavy = 8").await, 5);
+
+        for text in [
+            "[exec]\nheavvy = 2",
+            "[exec]\nheavy = 0",
+            "[exec]\nworkers = 0",
+        ] {
+            assert!(toml::from_str::<Config>(text).is_err(), "{text}");
+        }
+        let error = toml::from_str::<Config>("[exec]\nheavy = 0").err().unwrap();
+        assert!(error.to_string().contains("mindestens 1"), "{error}");
     }
 
     #[test]

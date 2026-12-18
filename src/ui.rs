@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::AbortHandle;
 
 /// What the interface is opened with.
@@ -36,6 +36,7 @@ pub struct Setup {
     pub endpoint: Endpoint,
     pub limits: Limits,
     pub isolation: Isolation,
+    pub exec: config::Allowed,
     pub sandbox: Option<Arc<Sandbox>>,
     /// Or why the agent has to work in the project itself.
     pub space: std::result::Result<Workspace, String>,
@@ -314,7 +315,15 @@ pub async fn run(mut setup: Setup) -> Result<()> {
         Ok(space) => space.pending().await.ok(),
         Err(_) => None,
     };
-    let mut app = App::new(setup, tx.clone());
+    // Commands wait until the runtime has said what it can carry, while the
+    // container starts anyway.
+    let queue = Arc::new(Semaphore::new(0));
+    let (places, exec, sandbox) = (queue.clone(), setup.exec, setup.sandbox.clone());
+    tokio::spawn(async move {
+        let heavy = exec.heavy(crate::tools::heavy(sandbox.as_deref()));
+        places.add_permits(heavy.await);
+    });
+    let mut app = App::new(setup, queue, tx.clone());
     let mut screen = Screen::open()?;
     read_input(tx);
     app.connect();
@@ -430,7 +439,8 @@ fn read_input(tx: UnboundedSender<Msg>) {
 }
 
 impl App {
-    fn new(setup: Setup, tx: UnboundedSender<Msg>) -> Self {
+    /// `queue` holds the places for shell commands.
+    fn new(setup: Setup, queue: Arc<Semaphore>, tx: UnboundedSender<Msg>) -> Self {
         let project = setup.root.file_name().map_or_else(
             || setup.root.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
@@ -452,7 +462,9 @@ impl App {
             settling: false,
             restored: false,
             can_resume: false,
-            tools: Arc::new(Tools::new(setup.root.clone(), &setup.limits, setup.sandbox)),
+            tools: Arc::new(
+                Tools::new(setup.root.clone(), &setup.limits, setup.sandbox).queue(queue),
+            ),
             isolation: setup.isolation,
             preparing: None,
             root: setup.root,
@@ -1398,6 +1410,7 @@ impl App {
                     }
                 }
             }
+            worker::Event::Waiting(_) => {}
         }
     }
 
@@ -1637,10 +1650,11 @@ mod tests {
             endpoint: Endpoint::new("http://localhost:1/v1".into()),
             limits: Limits::default(),
             isolation: Isolation::default(),
+            exec: config::Allowed::default(),
             sandbox: None,
             space,
         };
-        App::new(setup, unbounded_channel().0)
+        App::new(setup, Arc::new(Semaphore::new(1)), unbounded_channel().0)
     }
 
     fn press(app: &mut App, code: KeyCode) {

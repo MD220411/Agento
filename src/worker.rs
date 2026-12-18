@@ -186,9 +186,11 @@ impl Session {
             idle = 0;
             self.messages.push(reply.message);
 
-            let started = Instant::now();
+            let (started, queued) = (Instant::now(), self.stats.queue);
             let results = self.execute(&reply.calls, emit).await;
-            self.stats.tools += started.elapsed();
+            // Waiting for a place is no time spent in tools.
+            let waited = self.stats.queue - queued;
+            self.stats.tools += started.elapsed().saturating_sub(waited);
             self.add_results(&reply.calls, &results);
             self.save();
 
@@ -322,15 +324,19 @@ impl Session {
                 results.push(output);
             }
         } else {
+            let waiting = || emit(Event::Waiting(Wait::Command));
             for (i, call) in calls.iter().enumerate() {
                 if is_done(call) {
                     results.push("ok".into());
                     continue;
                 }
                 begin(i, call);
-                let started = Instant::now();
-                let output = self.tools.run(&call.name, &call.args).await;
-                end(i, &output, started.elapsed());
+                let (started, waited) = (Instant::now(), self.tools.waited());
+                let output = self.tools.run_with(&call.name, &call.args, &waiting).await;
+                // The time shown is that of the command, without the queue.
+                let queue = self.tools.waited() - waited;
+                self.stats.queue += queue;
+                end(i, &output, started.elapsed().saturating_sub(queue));
                 results.push(output);
             }
         }
@@ -580,6 +586,45 @@ mod tests {
         let error = session.run("Loop.", &|_| {}).await.unwrap_err();
         assert_eq!(error.to_string(), "Schrittlimit von 2 erreicht");
         assert_eq!(session.stats.steps, 2);
+    }
+
+    #[tokio::test]
+    async fn time_in_the_queue_is_no_tool_time() {
+        let root = crate::tools::temp_project("queued");
+        let replies = vec![
+            text_call("shell", json!({ "command": "echo hi" })),
+            text_call("done", json!({ "summary": "ran" })),
+        ];
+        let (url, _) = mock(replies).await;
+        let mut session = session(&root, url, ToolMode::Text, Limits::default()).await;
+        let queue = Arc::new(tokio::sync::Semaphore::new(1));
+        let tools = Tools::new(root, &Limits::default(), None).queue(queue.clone());
+        session.tools = Arc::new(tools);
+        // The command of another agent has the only place for a while.
+        let other = queue.try_acquire_owned().unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            drop(other);
+        });
+
+        let seen = Mutex::new((Vec::new(), Vec::new()));
+        let emit = |event| match event {
+            Event::Waiting(wait) => seen.lock().unwrap().0.push(wait),
+            Event::Result { elapsed, .. } => seen.lock().unwrap().1.push(elapsed),
+            _ => {}
+        };
+        assert_eq!(session.run("Run it.", &emit).await.unwrap(), "ran");
+        let (waits, elapsed) = seen.into_inner().unwrap();
+        assert_eq!(waits, [Wait::Command]);
+        let stats = &session.stats;
+        assert!(stats.queue > Duration::from_secs(1), "{:?}", stats.queue);
+        assert!(elapsed[0] < stats.queue, "{elapsed:?} {:?}", stats.queue);
+        assert!(
+            stats.tools < stats.queue,
+            "{:?} {:?}",
+            stats.tools,
+            stats.queue
+        );
     }
 
     #[tokio::test]
