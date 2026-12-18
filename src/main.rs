@@ -6,6 +6,10 @@ mod tools;
 mod tree;
 mod ui;
 mod update;
+#[expect(
+    dead_code,
+    reason = "waits for the model server, and showing waits, come with step 2 of 0.6"
+)]
 mod worker;
 mod workspace;
 
@@ -17,6 +21,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use ui::{view, Setup};
 use worker::{Event, Session};
 use workspace::{Place, Workspace};
@@ -140,6 +145,7 @@ impl Options {
         if self.no_container {
             isolation.runtime = Some(Runtime::None);
         }
+        let exec = shared.exec.join(config.exec);
         let data = workspace::data_dir().ok_or("Der Ordner für Daten fehlt.".to_string());
         let space = data.and_then(|data| Workspace::open(&root, &data, fresh));
         let work = space.as_ref().map_or(root.clone(), Workspace::copy);
@@ -147,6 +153,7 @@ impl Options {
             sandbox: Sandbox::find(&root, &work, &isolation)?.map(Arc::new),
             space,
             isolation,
+            exec,
             root,
             config: path,
             user,
@@ -254,9 +261,16 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
             space.warm_up(in_copy).await;
         }
     };
+    // Shared by all agents; it gets its places once the runtime has said
+    // what it can carry.
+    let queue = Arc::new(Semaphore::new(0));
+    let places = async {
+        let heavy = setup.exec.heavy(tools::heavy(setup.sandbox.as_deref()));
+        queue.add_permits(heavy.await);
+    };
     let connect = host.connect(&mut setup.endpoint, &loading);
     let model = tokio::select! {
-        (result, sandbox, ()) = async { tokio::join!(connect, sandbox, copy) } => match result {
+        (result, sandbox, (), ()) = async { tokio::join!(connect, sandbox, copy, places) } => match result {
             Ok(model) => {
                 sandbox?;
                 Arc::new(model)
@@ -270,7 +284,8 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         () = &mut stop => return Err("abgebrochen".into()),
     };
     eprintln!("Modell {}, Kontext {}", model.name(), model.context());
-    let tools = Arc::new(tools::Tools::new(setup.root, &setup.limits, setup.sandbox));
+    let tools = tools::Tools::new(setup.root, &setup.limits, setup.sandbox);
+    let tools = Arc::new(tools.queue(queue));
     let mut session = Session::new(model, tools.clone(), setup.limits, false);
     if let Some(space) = &mut space {
         ui::saved::start(space.dir(), task, text_mode);

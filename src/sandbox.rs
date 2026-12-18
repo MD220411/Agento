@@ -399,6 +399,16 @@ impl Sandbox {
         format!("{name} meldet einen Fehler\n{last}")
     }
 
+    /// The CPUs and the memory in bytes that containers get: on Windows those
+    /// of the WSL machine. Nothing if the runtime does not answer, for
+    /// instance because its machine is not running yet.
+    pub async fn capacity(&self) -> Option<(usize, u64)> {
+        // Older versions of Docker do not know `--format json`.
+        let info = self.call(&["info", "--format", "{{json .}}"]);
+        let info = tokio::time::timeout(Duration::from_secs(10), info).await;
+        capacity(&info.ok()?.ok()?)
+    }
+
     /// A command that runs a line of the model's in the container.
     pub async fn shell(&self, line: &str) -> Result<Command, String> {
         let name = self.prepare(&|_| {}).await?;
@@ -487,6 +497,19 @@ impl Drop for Guard<'_> {
             sandbox.clean();
         }
     }
+}
+
+/// Reads CPUs and memory from what `info` prints. Podman has them as
+/// `host.cpus` and `host.memTotal`, Docker as `NCPU` and `MemTotal`, all in
+/// bytes. Docker's names are from its documentation and not tried here.
+fn capacity(info: &str) -> Option<(usize, u64)> {
+    let info: serde_json::Value = serde_json::from_str(info).ok()?;
+    let host = &info["host"];
+    let cpus = host["cpus"].as_u64().or(info["NCPU"].as_u64());
+    let memory = host["memTotal"].as_u64().or(info["MemTotal"].as_u64());
+    // Zeros come from a runtime that could not ask its server.
+    let (cpus, memory) = (cpus.filter(|&n| n > 0)?, memory.filter(|&n| n > 0)?);
+    Some((usize::try_from(cpus).ok()?, memory))
 }
 
 /// The value is a line of CSV, where quotes allow any character in a path.
@@ -660,6 +683,21 @@ mod tests {
             .filter(|line| names.iter().any(|name| name == line));
         assert_eq!(left.next(), None);
         a.call(&["volume", "rm", &a.volume()]).await.unwrap();
+    }
+
+    #[test]
+    fn the_runtime_tells_its_capacity() {
+        // Shortened from Podman 5.8 under Windows, which reports its WSL machine.
+        let podman = r#"{"host":{"arch":"amd64","cgroupVersion":"v2","cpus":16,
+            "memFree":53664468992,"memTotal":54741549056,"os":"linux","swapTotal":0},
+            "store":{"graphDriverName":"overlay"},"version":{"Version":"5.8.11"}}"#;
+        assert_eq!(capacity(podman), Some((16, 54741549056)));
+        let docker = r#"{"ID":"x","NCPU":8,"MemTotal":8232407040,"ServerVersion":"27.3.1"}"#;
+        assert_eq!(capacity(docker), Some((8, 8232407040)));
+        // Docker prints zeros when its daemon is not running.
+        let failed = r#"{"NCPU":0,"MemTotal":0,"ServerErrors":["Cannot connect"]}"#;
+        assert_eq!(capacity(failed), None);
+        assert_eq!(capacity(""), None);
     }
 
     #[test]
