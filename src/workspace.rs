@@ -42,8 +42,9 @@ static QUEUES: Mutex<BTreeMap<PathBuf, Arc<Line>>> = Mutex::new(BTreeMap::new())
 #[derive(Default)]
 struct Line {
     turn: Arc<tokio::sync::Mutex<()>>,
-    /// The number of the folder whose task holds the lock.
-    holder: Mutex<Option<usize>>,
+    /// The number of the folder whose task has the turn. A watch, because
+    /// the holder changes while those further back still wait.
+    holder: tokio::sync::watch::Sender<Option<usize>>,
 }
 
 /// Never copied, even if the project forgets to ignore them.
@@ -90,7 +91,6 @@ struct Saved {
 /// Agento processes on this computer. It ends when dropped.
 pub struct Held {
     file: File,
-    line: Arc<Line>,
     _queue: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -99,7 +99,6 @@ impl Drop for Held {
     /// file free. Closing alone may unlock it a little later.
     fn drop(&mut self) {
         let _ = self.file.unlock();
-        *self.line.holder.lock().unwrap() = None;
     }
 }
 
@@ -401,11 +400,10 @@ impl Workspace {
             Ok(queue) => queue,
             Err(_) => {
                 waits = true;
-                let holder = *line.holder.lock().unwrap();
-                self.tell(Event::Waiting(Wait::Landing(holder)));
-                line.turn.clone().lock_owned().await
+                self.wait_for_turn(&line).await
             }
         };
+        line.holder.send_replace(self.number());
         let failed = |e: std::io::Error| format!("{}: {e}", path.display());
         let file = File::create(&path).map_err(failed)?;
         loop {
@@ -423,15 +421,34 @@ impl Workspace {
             }
         }
         *self.waited.lock().unwrap() += started.elapsed();
-        *line.holder.lock().unwrap() = self.number();
         if waits {
             self.tell(Event::Waited);
         }
         Ok(Held {
             file,
-            line,
             _queue: queue,
         })
+    }
+
+    /// Waits for the turn in this process, and tells again each time
+    /// another task gets it, as the queue may be long.
+    async fn wait_for_turn(&self, line: &Line) -> tokio::sync::OwnedMutexGuard<()> {
+        let mut holder = line.holder.subscribe();
+        let turn = line.turn.clone().lock_owned();
+        tokio::pin!(turn);
+        let mut told = None;
+        loop {
+            let now = *holder.borrow_and_update();
+            if told != Some(now) {
+                told = Some(now);
+                self.tell(Event::Waiting(Wait::Landing(now)));
+            }
+            tokio::select! {
+                biased;
+                queue = &mut turn => return queue,
+                _ = holder.changed() => {}
+            }
+        }
     }
 
     /// Named after the real path, so that every way of writing the project
@@ -1160,6 +1177,7 @@ mod tests {
     use super::*;
     use crate::tools::temp_project;
     use std::io::Read;
+    use std::sync::atomic::AtomicBool;
 
     struct Test {
         project: PathBuf,
@@ -1722,6 +1740,58 @@ mod tests {
         let holder = format!("{:?}", t.space.number());
         let told = told.lock().unwrap().clone();
         assert_eq!(told, [&*holder, "Waited", "None", "Waited"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn those_further_back_hear_when_the_holder_changes() {
+        let t = Test::new("space-chain", &[("a.txt", "a\n")]);
+        let (mut two, mut three) = (t.agent(), t.agent());
+        let queued = Arc::new(AtomicBool::new(false));
+        let waits = queued.clone();
+        two.watch(move |_| waits.store(true, Ordering::SeqCst));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let seen = told.clone();
+        three.watch(move |event| {
+            let text = match event {
+                Event::Waiting(Wait::Landing(holder)) => format!("{holder:?}"),
+                Event::Waited => "Waited".into(),
+                _ => return,
+            };
+            seen.lock().unwrap().push(text);
+        });
+        let heard = |times: usize| {
+            let told = told.clone();
+            async move {
+                while told.lock().unwrap().len() < times {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        let held = t.space.lock_project().await.unwrap();
+        let second = async {
+            let held = two.lock_project().await.unwrap();
+            // Three names two while two has the turn; bounded, so that
+            // silence fails the test instead of hanging it.
+            let _ = tokio::time::timeout(Duration::from_secs(5), heard(2)).await;
+            drop(held);
+        };
+        let third = async {
+            // Behind two in the queue.
+            while !queued.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let held = three.lock_project().await.unwrap();
+            drop(held);
+        };
+        let release = async {
+            heard(1).await;
+            drop(held);
+        };
+        tokio::join!(second, third, release);
+        let name = |space: &Workspace| format!("{:?}", space.number());
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told, [name(&t.space), name(&two), "Waited".into()]);
     }
 
     #[tokio::test]
