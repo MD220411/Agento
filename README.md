@@ -4,25 +4,25 @@
 
 <br>
 
-[![CI](https://img.shields.io/github/actions/workflow/status/MD220411/Agento/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=05070c)](https://github.com/MD220411/Agento/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/MD220411/Agento?style=for-the-badge&color=00afff&labelColor=05070c)](https://github.com/MD220411/Agento/releases/latest)
-![Rust](https://img.shields.io/badge/Rust-ff8700?style=for-the-badge&logo=rust&logoColor=white)
-![Linux](https://img.shields.io/badge/Linux-00ff00?style=for-the-badge&logo=linux&logoColor=black)
-![Windows](https://img.shields.io/badge/Windows-00ffff?style=for-the-badge&logoColor=black)
+[![CI](https://img.shields.io/github/actions/workflow/status/MD220411/Agento/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=1c120a&color=afd787)](https://github.com/MD220411/Agento/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MD220411/Agento?style=for-the-badge&color=ff8700&labelColor=1c120a)](https://github.com/MD220411/Agento/releases/latest)
+![Rust](https://img.shields.io/badge/Rust-d7875f?style=for-the-badge&logo=rust&logoColor=1c120a)
+![Linux](https://img.shields.io/badge/Linux-ffd75f?style=for-the-badge&logo=linux&logoColor=1c120a)
+![Windows](https://img.shields.io/badge/Windows-ff87af?style=for-the-badge)
 
 **Du beschreibst eine Aufgabe. Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis.**<br>
 Das Modell läuft auf deinem Rechner.
 
-[Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
+[Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Arbeitskopie](#arbeitskopie) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
 
 </div>
 
 <br>
 
 <div align="center">
-<img src="assets/terminal.svg" alt="Die Oberfläche von Agento mit einer fertigen, einer laufenden und einer wartenden Aufgabe" width="860">
+<img src="assets/screenshot.png" alt="Die Oberfläche von Agento mit einer fertigen, einer laufenden und einer wartenden Aufgabe, daneben die Maus" width="900">
 <br>
-<sub>Darstellung der Oberfläche</sub>
+<sub>Die Oberfläche bei der Arbeit, mit Beispieldaten</sub>
 </div>
 
 <br>
@@ -63,7 +63,7 @@ Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur da
 
 **↩️ Rücknehmbar**
 
-`/undo` nimmt die Dateiänderungen der letzten Aufgabe zurück.
+Der Agent arbeitet in einer Kopie. Erst fertige Aufgaben kommen ins Projekt, `/undo` nimmt sie zurück.
 
 </td>
 <td valign="top">
@@ -85,19 +85,20 @@ flowchart LR
     B --> R[lesen · suchen]
     B --> W[schreiben · ändern]
     B --> S[Befehle im Container]
-    R --> E([Ergebnis und Diff])
-    W --> E
-    S --> E
+    R --> K[(Arbeitskopie)]
+    W --> K
+    S --> K
+    K -- fertig --> E([Dein Projekt])
 ```
 
-Stand: Ein einzelner Agent bearbeitet Aufgaben nacheinander, seine Befehle laufen in einem Container. Parallele Agenten und Planung folgen; der Gesamtplan steht in [PLAN.md](PLAN.md).
+Stand: Ein einzelner Agent bearbeitet Aufgaben nacheinander, in einer Kopie des Projekts und mit Befehlen im Container. Parallele Agenten und Planung folgen; der Gesamtplan steht in [PLAN.md](PLAN.md).
 
 > [!WARNING]
-> Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers. In jedem Fall gilt: Der Agent ändert Dateien in deinem Projekt. Sichere den Stand vorher in Git.
+> Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers, und er ändert dein Projekt direkt statt in einer [Arbeitskopie](#arbeitskopie). Sichere den Stand dann vorher in Git.
 
 ## Installation
 
-Agento braucht ein Modell: [llama.cpp](https://github.com/ggml-org/llama.cpp) mit einem GGUF-Modell auf diesem Rechner oder einen erreichbaren Server mit OpenAI-kompatibler Schnittstelle. Git ist empfohlen, weil es die Änderungen anzeigt. Mit [Podman oder Docker](#container) laufen die Befehle des Agenten abgeschirmt.
+Agento braucht ein Modell: [llama.cpp](https://github.com/ggml-org/llama.cpp) mit einem GGUF-Modell auf diesem Rechner oder einen erreichbaren Server mit OpenAI-kompatibler Schnittstelle. Dazu gehört [Git](https://git-scm.com) ab Version 2.26: Ohne Git gibt es keine Arbeitskopie, kein `/undo` und keine Anzeige der Änderungen. Mit [Podman oder Docker](#container) laufen die Befehle des Agenten abgeschirmt.
 
 **Linux (x86_64)**
 
@@ -162,11 +163,27 @@ Ein Server auf einem anderen Rechner oder mit anderer Software (OpenAI-kompatibl
 agento --url http://192.168.0.20:8080/v1
 ```
 
+### Arbeitskopie
+
+Mit Podman oder Docker arbeitet der Agent nicht in deinem Projekt, sondern in einer Kopie davon. Du kannst währenddessen weiterarbeiten.
+
+- **Fertig:** Die Änderungen kommen ins Projekt, uncommittet wie von Hand. Hast du dieselbe Datei an anderer Stelle geändert, bleibt beides erhalten. `/undo` nimmt die Aufgabe zurück, auch was Befehle geändert haben.
+- **Abgebrochen oder gescheitert:** Dein Projekt bleibt, wie es ist. „weiter“ setzt die Arbeit fort, `/apply` übernimmt den Zwischenstand, `/undo` verwirft ihn.
+- **Dieselbe Stelle geändert:** Dein Projekt bleibt, wie es ist. „weiter“ lässt den Agenten beide Fassungen zusammenführen.
+
+Auch das Gespräch liegt auf der Platte. War beim Beenden etwas unfertig, geht es beim nächsten Start dort weiter. Ein abgeschlossenes Gespräch holt `/resume` zurück.
+
+Ignorierte Ordner wie `node_modules` oder `build` gehören nicht zum Ergebnis: Was der Agent dort anlegt, bleibt in der Kopie. Unter Linux bekommt er vorhandene Paketordner mit, unter Windows muss er sie neu installieren. Ignorierte Einzeldateien bis 1 MB, etwa `.env`, sind in der Kopie enthalten.
+
+Ohne Kopie, also direkt im Projekt, arbeitet der Agent ohne Container oder Git, bei Submodulen und weiteren Repositorys im Projekt sowie ab 50.000 Dateien oder 1 GB. Agento weist beim Start darauf hin.
+
+Kopien und Gespräche liegen unter `~/.local/share/agento`, unter Windows in `%LOCALAPPDATA%\agento`. Sie lassen sich jederzeit löschen, solange Agento nicht läuft; offene Änderungen und Gespräche gehen dabei verloren.
+
 ### Container
 
 Ist Podman oder Docker installiert, führt Agento Befehle des Agenten in einem Container aus. Dort gilt:
 
-- Sichtbar ist nur das Projekt, unter `/work`. Deine übrigen Dateien, Umgebungsvariablen und Programme gibt es dort nicht.
+- Sichtbar ist nur die Arbeitskopie des Projekts, unter `/work`. Deine übrigen Dateien, Umgebungsvariablen und Programme gibt es dort nicht.
 - Das Netzwerk ist aus. `/network an` schaltet es ein, zum Beispiel um Pakete zu laden.
 - `.git` ist nur lesbar, weil Git dort hinterlegte Programme später außerhalb ausführt. Committen musst du deshalb selbst.
 - Pakete, Caches und Bauergebnisse liegen je Projekt in einem eigenen Volume, nicht im Projektordner, und bleiben erhalten.
@@ -195,6 +212,14 @@ runtime = "docker"                      # nur in deiner eigenen: "podman", "dock
 
 Für einen einzelnen Lauf gibt es `--network` und `--no-container`, in der Oberfläche `/network` und `/container`. Ist Podman oder Docker installiert, funktioniert aber nicht, führt Agento keine Befehle aus, statt sie ungeschützt zu starten.
 
+### Die Maus
+
+Neben dem Verlauf sitzt die Maus aus dem Logo, sobald das Fenster breit genug ist. Sie raucht, blinzelt, schaut bei der Arbeit herüber und zwinkert, wenn eine Aufgabe fertig ist. Schlägt eine fehl, reißt sie die Augen auf. Ist die Zigarette aufgeraucht, holt sie eine neue Packung; unter ihr steht, wie viel noch übrig ist. `/mouse` blendet sie aus und wieder ein.
+
+<div align="center">
+<img src="assets/welcome.png" alt="Der Startbildschirm von Agento mit Schriftzug und Maus" width="900">
+</div>
+
 ### Tasten und Befehle
 
 | Taste | Wirkung |
@@ -210,12 +235,15 @@ Für einen einzelnen Lauf gibt es `--network` und `--no-container`, in der Oberf
 | Befehl | Wirkung |
 |---|---|
 | `/new` | neues Gespräch: Verlauf, Kontext und Warteschlange leeren |
-| `/undo` | Änderungen der letzten Aufgabe zurücknehmen, soweit sie mit `write` und `edit` entstanden |
+| `/undo` | Änderungen der letzten Aufgabe zurücknehmen oder, wenn sie unfertig ist, verwerfen |
+| `/apply` | Änderungen einer unfertigen Aufgabe ins Projekt übernehmen |
+| `/resume` | letztes Gespräch zurückholen |
 | `/model` | Modell wechseln; startet auch Modelle, die auf diesem Rechner liegen |
 | `/server` | Modellserver wechseln |
 | `/steps`, `/tools` | Schrittlimit, Modus der Tool-Aufrufe |
 | `/network an`, `/network aus` | Netzwerk für Befehle im Container |
 | `/container an`, `/container aus` | Befehle im Container oder mit deinen Rechten ausführen |
+| `/mouse` | die Maus neben dem Verlauf zeigen oder verbergen |
 | `/save` | Server und Modell in `agento.toml` sichern |
 | `/export` | Verlauf in `.agento/verlauf.txt` sichern |
 | `/quit` | beenden |
@@ -255,4 +283,4 @@ cargo clippy --all-targets -- -D warnings
 AGENTO_TEST_RUNTIME=podman cargo test -- --ignored   # mit echten Containern, auch: docker
 ```
 
-Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.4.0`.
+Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.5.0`.

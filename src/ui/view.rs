@@ -1,18 +1,21 @@
 //! Turns the state of the interface into rows of text. Nothing here touches
 //! the terminal.
 //!
-//! Every color has one meaning: white text, cyan controls, magenta human
-//! input, blue reading and lines, orange file changes, yellow commands and
+//! Every color has one meaning: cream text, orange controls, pink human
+//! input, tan reading and lines, copper file changes, gold commands and
 //! work in progress, green success, red failure.
 
+use super::mascot::{wordmark, Mascot};
 use super::screen::{char_width, clean, fit, fit_row, row_width, span, width, Ink, Row, Span};
 use super::{App, Item, Link, Phase, State, Task, View, COMMANDS};
 use crate::model::{prose, Args};
 use crate::worker::Stats;
+use crate::workspace::FileChange;
 use crate::{sandbox, server};
 use std::time::Duration;
 
 /// A tool call as shown in the history.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Call {
     pub name: String,
     pub args: Args,
@@ -58,7 +61,7 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
     if width < 30 || height < 10 {
         let mut rows = vec![Row::new(); height];
         if let Some(first) = rows.first_mut() {
-            *first = fit_row(&[span("Fenster zu klein", Ink::Yellow)], width);
+            *first = fit_row(&[span("Fenster zu klein", Ink::Gold)], width);
         }
         return (rows, (0, 0));
     }
@@ -73,7 +76,7 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
     let queue = queue(app, width, (room - menu.len() - 2).min(MAX_QUEUE));
     let body_height = room - menu.len() - queue.len();
 
-    let body = body(app, width, body_height);
+    let body = beside_mascot(app, width, body_height);
     let below = app.pane().below();
     let mut rows = vec![header(app, width), rule(width, 0)];
     rows.extend(body);
@@ -84,17 +87,11 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
     let cursor = (3 + x, rows.len() + y - skipped);
     if app.input.is_empty() {
         let hint = fit("Was soll Agento tun?", width - 3);
-        rows.push(vec![
-            span(" › ", Ink::Magenta).bold(),
-            span(hint, Ink::Blue),
-        ]);
+        rows.push(vec![span(" › ", Ink::Pink).bold(), span(hint, Ink::Tan)]);
     } else {
         for (i, line) in input.into_iter().enumerate().skip(skipped).take(shown) {
             let head = if i == 0 { " › " } else { "   " };
-            rows.push(vec![
-                span(head, Ink::Magenta).bold(),
-                span(line, Ink::White),
-            ]);
+            rows.push(vec![span(head, Ink::Pink).bold(), span(line, Ink::Cream)]);
         }
     }
     rows.push(rule(width, 0));
@@ -103,7 +100,7 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
 }
 
 fn header(app: &App, columns: usize) -> Row {
-    let mut left = vec![span(" ", Ink::White)];
+    let mut left = vec![span(" ", Ink::Cream)];
     for view in View::ALL {
         let count = match view {
             View::Changes => app.changes.files,
@@ -116,15 +113,15 @@ fn header(app: &App, columns: usize) -> Row {
             format!(" {} ", view.title())
         };
         left.push(if view == app.view {
-            span(label, Ink::Cyan).inverted()
+            span(label, Ink::Orange).inverted()
         } else {
-            span(label, Ink::White)
+            span(label, Ink::Cream)
         });
-        left.push(span(" ", Ink::White));
+        left.push(span(" ", Ink::Cream));
     }
-    let mut right = vec![vec![span(format!("{}  ", app.project), Ink::White).bold()]];
+    let mut right = vec![vec![span(format!("{}  ", app.project), Ink::Cream).bold()]];
     if !app.changes.branch.is_empty() {
-        right.push(vec![span(format!("{}  ", app.changes.branch), Ink::Blue)]);
+        right.push(vec![span(format!("{}  ", app.changes.branch), Ink::Tan)]);
     }
     spread(left, right, columns)
 }
@@ -140,23 +137,66 @@ fn spread(left: Row, right: Vec<Row>, columns: usize) -> Row {
         used -= row_width(&right[first]);
         first += 1;
     }
-    row.push(span(" ".repeat(free - used), Ink::White));
+    row.push(span(" ".repeat(free - used), Ink::Cream));
     row.extend(right.into_iter().skip(first).flatten());
+    row
+}
+
+/// Columns over which a line fades out toward an end, and its colors there
+/// and in the middle.
+const FADE: usize = 16;
+const FAINT: [u8; 3] = [58, 40, 26];
+const LINE: [u8; 3] = [215, 175, 135];
+
+/// A line that glows in the middle and fades out toward both ends.
+fn faded(columns: usize) -> Row {
+    let mut row = Row::new();
+    for column in 0..columns {
+        let edge = column.min(columns - 1 - column);
+        // In steps of two columns, so that few colors are needed.
+        let share = (edge / 2 * 2).min(FADE) as f32 / FADE as f32;
+        let tone = [0, 1, 2].map(|i| {
+            (f32::from(FAINT[i]) + (f32::from(LINE[i]) - f32::from(FAINT[i])) * share) as u8
+        });
+        match row.last_mut() {
+            Some(last) if last.tone == Some(tone) => last.text.push('─'),
+            _ => {
+                let mut new = span("─", Ink::Tan);
+                new.tone = Some(tone);
+                row.push(new);
+            }
+        }
+    }
     row
 }
 
 fn rule(columns: usize, below: usize) -> Row {
     if below == 0 {
-        return vec![span("─".repeat(columns), Ink::Blue)];
+        return faded(columns);
     }
     let note = format!(" ↓ {below} Zeilen ");
-    let line = columns.saturating_sub(width(&note) + 2);
-    vec![
-        span("─".repeat(line), Ink::Blue),
-        span(note, Ink::Yellow),
-        span("──", Ink::Blue),
-    ]
+    let line = columns.saturating_sub(width(&note) + FADE + 2);
+    // The note takes the place of a part near the right end.
+    let mut row = fit_row(&faded(columns), line);
+    row.push(span(note, Ink::Gold));
+    let rest = columns.saturating_sub(row_width(&row));
+    let end = faded(columns);
+    let mut skipped = 0;
+    for part in end {
+        let size = width(&part.text);
+        let keep = (skipped + size).saturating_sub(columns - rest).min(size);
+        skipped += size;
+        if keep > 0 {
+            let mut part = part;
+            part.text = "─".repeat(keep);
+            row.push(part);
+        }
+    }
+    row
 }
+
+/// Columns of the gauge for the context window.
+const GAUGE: usize = 8;
 
 /// What Agento is doing, the model and how full its context window is.
 fn status(app: &App) -> Row {
@@ -164,25 +204,29 @@ fn status(app: &App) -> Row {
     let mut row = vec![span(format!(" ● {text}"), ink)];
     if let Link::Ready(model) = &app.link {
         let name = clean(server::title(model.name()));
-        row.push(span(format!("  {name}"), Ink::White));
+        row.push(span(format!("  {name}"), Ink::Cream));
         if app.used > 0 {
             let percent = (app.used as usize * 100 / model.context().max(1)).min(100);
             let ink = match percent {
-                0..=74 => Ink::Cyan,
-                75..=89 => Ink::Orange,
+                0..=74 => Ink::Orange,
+                75..=89 => Ink::Copper,
                 _ => Ink::Red,
             };
-            row.push(span("  Kontext ", Ink::White));
-            row.push(span(format!("{percent} %"), ink));
+            // A small gauge that fills up with the window.
+            let full = (percent * GAUGE).div_ceil(100).min(GAUGE);
+            row.push(span("  Kontext ", Ink::Cream));
+            row.push(span("━".repeat(full), ink));
+            row.push(span("─".repeat(GAUGE - full), Ink::Tan));
+            row.push(span(format!(" {percent} %"), ink));
         }
     }
     let note = match app.tools.sandbox() {
-        None => Some(("ohne Container".into(), Ink::Orange)),
+        None => Some(("ohne Container".into(), Ink::Copper)),
         Some(sandbox) => match sandbox.state() {
-            sandbox::State::Busy(text) => Some((text, Ink::Yellow)),
+            sandbox::State::Busy(text) => Some((text, Ink::Gold)),
             sandbox::State::Failed => Some(("Container fehlt".into(), Ink::Red)),
             sandbox::State::Ready if sandbox.has_network() => {
-                Some(("Netzwerk an".into(), Ink::Orange))
+                Some(("Netzwerk an".into(), Ink::Copper))
             }
             sandbox::State::Ready => None,
         },
@@ -195,22 +239,22 @@ fn status(app: &App) -> Row {
 
 fn state(app: &App) -> (String, Ink) {
     match &app.link {
-        _ if app.running.is_some() => ("arbeitet".into(), Ink::Yellow),
-        Link::Connecting => ("verbindet".into(), Ink::Yellow),
+        _ if app.running.is_some() => ("arbeitet".into(), Ink::Gold),
+        Link::Connecting => ("verbindet".into(), Ink::Gold),
         Link::Starting(since) => {
             let mut text = format!("llama.cpp startet  {}", seconds(since.elapsed()));
             // Takes so long that something may be wrong.
             if let Some(log) = app.host.log().filter(|_| since.elapsed().as_secs() >= 60) {
                 text += &format!("  Protokoll: {}", log.display());
             }
-            (text, Ink::Yellow)
+            (text, Ink::Gold)
         }
         Link::Lost(_) if !app.startable().is_empty() && app.endpoint.start.is_empty() => {
-            ("noch kein Modell".into(), Ink::Orange)
+            ("noch kein Modell".into(), Ink::Copper)
         }
         Link::Lost(error) => (format!("{} – versucht es weiter", clean(error)), Ink::Red),
         Link::Ready(_) if app.held && app.waiting().next().is_some() => {
-            ("angehalten".into(), Ink::Orange)
+            ("angehalten".into(), Ink::Copper)
         }
         Link::Ready(_) => ("bereit".into(), Ink::Green),
     }
@@ -228,14 +272,15 @@ fn activity(app: &App) -> Option<Row> {
         figures += &format!(" · {:.0} Tok/s", app.speed);
     }
     Some(vec![
-        span(format!("   {dots} "), Ink::Yellow).bold(),
-        span(phase(&run.phase), Ink::Yellow),
-        span(figures, Ink::White),
+        span(format!("   {dots} "), Ink::Gold).bold(),
+        span(phase(&run.phase), Ink::Gold),
+        span(figures, Ink::Cream),
     ])
 }
 
 fn phase(phase: &Phase) -> String {
     match phase {
+        Phase::Copying => "kopiert das Projekt".into(),
         Phase::Reading => "liest den Kontext".into(),
         Phase::Thinking => "denkt".into(),
         Phase::Answering => "antwortet".into(),
@@ -264,8 +309,8 @@ fn hints(app: &App) -> Vec<Row> {
     };
     keys.map(|(key, about)| {
         vec![
-            span(key, Ink::Cyan).bold(),
-            span(format!(" {about}  "), Ink::White),
+            span(key, Ink::Orange).bold(),
+            span(format!(" {about}  "), Ink::Cream),
         ]
     })
     .to_vec()
@@ -281,10 +326,7 @@ fn queue(app: &App, columns: usize, height: usize) -> Vec<Row> {
         height.saturating_sub(1)
     };
     let row = |text: String| {
-        let row = [
-            span("   wartet  ", Ink::Blue).bold(),
-            span(text, Ink::White),
-        ];
+        let row = [span("   wartet  ", Ink::Tan).bold(), span(text, Ink::Cream)];
         fit_row(&row, columns)
     };
     let mut rows: Vec<Row> = waiting[..shown]
@@ -308,20 +350,51 @@ fn menu(app: &App, columns: usize, height: usize) -> Vec<Row> {
         .take(height)
         .map(|(i, (name, about))| {
             let pad = " ".repeat(name_width - width(name));
-            let name = span(format!(" {name}{pad} "), Ink::Cyan);
+            let name = span(format!(" {name}{pad} "), Ink::Orange);
             let name = if i == app.selected {
                 name.inverted()
             } else {
                 name
             };
             let row = [
-                span(" ", Ink::White),
+                span(" ", Ink::Cream),
                 name,
-                span(format!("  {about}"), Ink::White),
+                span(format!("  {about}"), Ink::Cream),
             ];
             fit_row(&row, columns)
         })
         .collect()
+}
+
+/// Columns the text keeps when the mouse is shown, and the most it takes.
+const BESIDE: usize = 64;
+const MAX_MASCOT: usize = 56;
+
+/// The body, with the mouse beside the history if there is room for both.
+fn beside_mascot(app: &mut App, columns: usize, height: usize) -> Vec<Row> {
+    let room = columns.saturating_sub(BESIDE + 2).min(MAX_MASCOT);
+    let wanted = app.mascot.on && app.view == View::History;
+    // Two lines of the height are for what is written below it.
+    let size = Mascot::size(room, height.saturating_sub(2)).filter(|_| wanted);
+    app.mascot.drawn = size.is_some();
+    let Some((wide, high)) = size else {
+        return body(app, columns, height);
+    };
+    let text = columns - wide - 2;
+    let mut rows = body(app, text, height);
+    app.mascot.watching = app.is_busy();
+    let mut art = app.mascot.rows(wide, high);
+    // A line below it says how much is left, if there is one to spare.
+    if height > high + 1 {
+        art.push(vec![span(" ".repeat(wide), Ink::Cream)]);
+        art.push(app.mascot.caption(wide));
+    }
+    let top = (height - art.len()) / 2;
+    for (row, art) in rows.iter_mut().skip(top).zip(art) {
+        row.push(span(" ".repeat(text + 2 - row_width(row)), Ink::Cream));
+        row.extend(art);
+    }
+    rows
 }
 
 fn body(app: &mut App, columns: usize, height: usize) -> Vec<Row> {
@@ -395,26 +468,56 @@ fn add_block(rows: &mut Vec<Row>, block: Vec<Row>) {
 fn welcome(app: &App, columns: usize) -> Vec<Row> {
     let root = clean(&app.root.display().to_string());
     let text = "   Beschreibe eine Aufgabe oder stelle eine Frage zum Projekt.";
-    let mut rows = vec![
-        Row::new(),
+    let mut rows = vec![Row::new()];
+    let mark = wordmark(columns.saturating_sub(6), app.mascot.seconds());
+    if !mark.is_empty() {
+        let space = || span("   ", Ink::Cream);
+        rows.extend(indent(mark, space(), space()));
+        rows.push(Row::new());
+    }
+    rows.extend([
         vec![
-            span("   Agento ", Ink::Cyan).bold(),
-            span(env!("CARGO_PKG_VERSION"), Ink::White),
+            span("   Agento ", Ink::Orange).bold(),
+            span(env!("CARGO_PKG_VERSION"), Ink::Cream),
+            span("  ·  Coding-Agent für lokale Modelle", Ink::Tan),
         ],
-        vec![span(format!("   {root}"), Ink::Blue)],
+        vec![span(format!("   {root}"), Ink::Tan)],
         Row::new(),
-        vec![span(text, Ink::White)],
+        vec![span(text, Ink::Cream)],
+        Row::new(),
+    ]);
+    // Where to begin, for whoever sees this for the first time.
+    let starts = [
+        ("/", "zeigt alle Befehle"),
+        ("Tab", "wechselt zu Änderungen, Aufgaben und Hilfe"),
+        ("/mouse", "schickt die Maus weg und holt sie wieder"),
     ];
+    for (key, about) in starts {
+        rows.push(vec![
+            span(format!("   {key:<8}"), Ink::Orange).bold(),
+            span(about, Ink::Tan),
+        ]);
+    }
+    let mut notes = Vec::new();
     // Whoever has switched it off knows.
     if app.tools.sandbox().is_none() && app.isolation.runtime.is_none() {
         let text = "Befehle laufen mit deinen Rechten. Ist Podman oder Docker installiert, \
             sperrt Agento sie in einen Container.";
+        notes.push((text.to_string(), Ink::Copper));
+    } else if let Some(why) = &app.no_space {
+        let text = format!("Der Agent ändert das Projekt direkt, ohne Arbeitskopie. {why}");
+        notes.push((clean(&text), Ink::Copper));
+    }
+    if app.can_resume {
+        notes.push((
+            "/resume holt das letzte Gespräch zurück.".into(),
+            Ink::Orange,
+        ));
+    }
+    for (text, ink) in notes {
         rows.push(Row::new());
-        rows.extend(
-            wrap(&[span(text, Ink::Orange)], columns - 4)
-                .into_iter()
-                .map(|row| [vec![span("   ", Ink::Orange)], row].concat()),
-        );
+        let lines = wrap(&[span(text, ink)], columns - 4);
+        rows.extend(indent(lines, span("   ", ink), span("   ", ink)));
     }
     rows
 }
@@ -425,19 +528,19 @@ fn advice(app: &App) -> Option<(String, Ink)> {
     match (&app.link, &app.found) {
         (Link::Starting(_), _) => {
             let text = "Du kannst schon schreiben, die Aufgabe beginnt danach.";
-            Some((format!("llama.cpp lädt {model}.\n{text}"), Ink::Yellow))
+            Some((format!("llama.cpp lädt {model}.\n{text}"), Ink::Gold))
         }
         (Link::Lost(_), Some(found)) if app.endpoint.start.is_empty() => {
             let (text, ink) = if found.models.is_empty() {
                 let text = "Es läuft kein Modellserver, und Agento findet kein llama.cpp mit \
                     Modell.\nStarte llama.cpp einmal wie gewohnt. Agento merkt sich den Befehl \
                     und startet es ab dann selbst.";
-                (text, Ink::Orange)
+                (text, Ink::Copper)
             } else {
                 let text = "Welches Modell soll Agento starten? /model zeigt die Auswahl.\n\
                     Hast du llama.cpp schon eingerichtet? Dann starte es einmal wie gewohnt, \
                     und Agento übernimmt deine Einstellungen.";
-                (text, Ink::Cyan)
+                (text, Ink::Orange)
             };
             Some((text.into(), ink))
         }
@@ -447,20 +550,20 @@ fn advice(app: &App) -> Option<(String, Ink)> {
 
 fn tasks(app: &App, columns: usize) -> Vec<Row> {
     if app.tasks.is_empty() {
-        return vec![vec![span(" Noch keine Aufgaben.", Ink::White)]];
+        return vec![vec![span(" Noch keine Aufgaben.", Ink::Cream)]];
     }
     let mut rows = Vec::new();
     for (i, task) in app.tasks.iter().enumerate() {
         let (mark, word, ink) = match task.state {
-            State::Waiting => ("○", "wartet", Ink::Blue),
-            State::Running => ("●", "läuft", Ink::Yellow),
+            State::Waiting => ("○", "wartet", Ink::Tan),
+            State::Running => ("●", "läuft", Ink::Gold),
             State::Done => ("✓", "fertig", Ink::Green),
             State::Failed => ("✗", "Fehler", Ink::Red),
-            State::Cancelled => ("✗", "abgebrochen", Ink::Orange),
+            State::Cancelled => ("✗", "abgebrochen", Ink::Copper),
         };
         let mut row = vec![
             span(format!(" {mark} {word:<12}"), ink).bold(),
-            span(format!("{:>2}  ", i + 1), Ink::Cyan),
+            span(format!("{:>2}  ", i + 1), Ink::Orange),
         ];
         let figures = task
             .figures
@@ -470,7 +573,7 @@ fn tasks(app: &App, columns: usize) -> Vec<Row> {
         let text = clean(task.text.lines().next().unwrap_or(""));
         let text = fit(&text, free);
         let pad = " ".repeat(free - width(&text));
-        row.push(span(text + &pad, Ink::White));
+        row.push(span(text + &pad, Ink::Cream));
         row.push(span(figures, ink));
         rows.push(row);
     }
@@ -478,11 +581,11 @@ fn tasks(app: &App, columns: usize) -> Vec<Row> {
 }
 
 fn help() -> Vec<Row> {
-    let title = |text: &str| vec![span(format!(" {text}"), Ink::White).bold()];
+    let title = |text: &str| vec![span(format!(" {text}"), Ink::Cream).bold()];
     let line = |key: &str, about: &str| {
         vec![
-            span(format!("   {key:<18}"), Ink::Cyan).bold(),
-            span(about, Ink::White),
+            span(format!("   {key:<18}"), Ink::Orange).bold(),
+            span(about, Ink::Cream),
         ]
     };
     let mut rows = vec![title("Tasten")];
@@ -516,19 +619,19 @@ fn help() -> Vec<Row> {
     rows.extend([Row::new(), title("Farben")]);
     rows.extend(
         [
-            (Ink::Magenta, "deine Eingaben"),
-            (Ink::Blue, "lesen und suchen"),
-            (Ink::Orange, "Dateien schreiben und ändern"),
-            (Ink::Yellow, "Befehle und laufende Arbeit"),
+            (Ink::Pink, "deine Eingaben"),
+            (Ink::Tan, "lesen und suchen"),
+            (Ink::Copper, "Dateien schreiben und ändern"),
+            (Ink::Gold, "Befehle und laufende Arbeit"),
             (Ink::Green, "Erfolg und neue Zeilen"),
             (Ink::Red, "Fehler und entfernte Zeilen"),
-            (Ink::Cyan, "Bedienung und Code im Text"),
+            (Ink::Orange, "Bedienung und Code im Text"),
         ]
         .map(|(ink, about)| {
             vec![
-                span("   ", Ink::White),
+                span("   ", Ink::Cream),
                 span("    ", ink).inverted(),
-                span(format!("  {about}"), Ink::White),
+                span(format!("  {about}"), Ink::Cream),
             ]
         }),
     );
@@ -584,23 +687,23 @@ fn task(items: &[Item], columns: usize, detail: bool) -> Vec<Row> {
 
 /// One item of a task. The result also depends on the items before it.
 fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
-    let space = || span("   ", Ink::White);
+    let space = || span("   ", Ink::Cream);
     match &items[at] {
         Item::User(text) => {
-            let bar = || span(" ▌ ", Ink::Magenta);
+            let bar = || span(" ▌ ", Ink::Pink);
             let lines = clean(text);
             let rows = lines
                 .lines()
-                .flat_map(|l| wrap(&[span(l, Ink::White).bold()], columns - 4))
+                .flat_map(|l| wrap(&[span(l, Ink::Cream).bold()], columns - 4))
                 .collect();
             indent(rows, bar(), bar())
         }
         Item::Thought(text) if detail => {
-            let bar = || span(" ┆ ", Ink::Cyan);
+            let bar = || span(" ┆ ", Ink::Orange);
             let text = clean(text.trim());
             let rows = text
                 .lines()
-                .flat_map(|l| wrap(&[span(l, Ink::Cyan)], columns - 4))
+                .flat_map(|l| wrap(&[span(l, Ink::Orange)], columns - 4))
                 .collect();
             indent(rows, bar(), bar())
         }
@@ -612,10 +715,11 @@ fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
             text,
             stats,
             elapsed,
+            files,
         } => {
             let (title, ink) = match state {
                 State::Done => ("✓ Fertig", Ink::Green),
-                State::Cancelled => ("✗ Abgebrochen", Ink::Orange),
+                State::Cancelled => ("✗ Abgebrochen", Ink::Copper),
                 _ => ("✗ Fehler", Ink::Red),
             };
             let mut figures = figures(stats, *elapsed);
@@ -627,7 +731,7 @@ fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
                 span(format!("  {figures}"), ink),
             ];
             let text = indent(markdown(text.trim(), columns - 4), space(), space());
-            let mut files = files(&items[..at], columns);
+            let mut files = self::files(files, columns);
             let mut rows = Vec::new();
             if *state == State::Done {
                 files.push(title);
@@ -752,33 +856,20 @@ fn reading(calls: &[&Call], columns: usize) -> Row {
         }
         text += &format!("{comma}{name}");
     }
-    vec![head(verb, ink), span(fit(&text, free), Ink::White)]
+    vec![head(verb, ink), span(fit(&text, free), Ink::Cream)]
 }
 
-/// The files a task has changed.
-fn files(items: &[Item], columns: usize) -> Vec<Row> {
-    let mut files: Vec<(String, usize, usize)> = Vec::new();
-    for item in items {
-        let Item::Call(call) = item else { continue };
-        let Some(name) = call.file().map(line) else {
-            continue;
-        };
-        let (added, removed) = call.size();
-        match files.iter_mut().find(|(known, ..)| *known == name) {
-            Some(file) => *file = (name, file.1 + added, file.2 + removed),
-            None => files.push((name, added, removed)),
-        }
-    }
-    let longest = files.iter().map(|(name, ..)| width(name)).max();
+fn files(files: &[FileChange], columns: usize) -> Vec<Row> {
+    let longest = files.iter().map(|f| width(&clean(&f.name))).max();
     let longest = longest.unwrap_or(0).min(columns / 2);
-    let row = |(name, added, removed): (String, usize, usize)| {
-        let name = fit(&name, longest);
+    let row = |file: &FileChange| {
+        let name = fit(&clean(&file.name), longest);
         let pad = " ".repeat(longest - width(&name));
-        let mut row = vec![span(format!("   {name}{pad}"), Ink::Orange)];
-        row.extend(counts(added, removed));
+        let mut row = vec![span(format!("   {name}{pad}"), Ink::Copper)];
+        row.extend(counts(file.added, file.removed));
         row
     };
-    files.into_iter().map(row).collect()
+    files.iter().map(row).collect()
 }
 
 /// Numbers of added and removed lines, if there are any.
@@ -792,11 +883,11 @@ pub fn counts(added: usize, removed: usize) -> Row {
 
 fn verb(name: &str) -> (&str, Ink) {
     match name {
-        "read" => ("lesen", Ink::Blue),
-        "search" => ("suchen", Ink::Blue),
-        "write" => ("schreiben", Ink::Orange),
-        "edit" => ("ändern", Ink::Orange),
-        "shell" => ("ausführen", Ink::Yellow),
+        "read" => ("lesen", Ink::Tan),
+        "search" => ("suchen", Ink::Tan),
+        "write" => ("schreiben", Ink::Copper),
+        "edit" => ("ändern", Ink::Copper),
+        "shell" => ("ausführen", Ink::Gold),
         other => (other, Ink::Red),
     }
 }
@@ -813,7 +904,7 @@ fn step(call: &Call, tail: Row, columns: usize) -> Row {
     let (verb, ink) = verb(&call.name);
     let head = head(verb, ink);
     let free = columns.saturating_sub(width(&head.text) + row_width(&tail) + 1);
-    let target = span(fit(&target(&call.name, &call.args), free), Ink::White);
+    let target = span(fit(&target(&call.name, &call.args), free), Ink::Cream);
     let mut row = vec![head, target];
     row.extend(tail);
     row
@@ -859,7 +950,7 @@ pub fn call(call: &Call, columns: usize, detail: bool) -> Vec<Row> {
     let (added, removed) = call.size();
     let mut tail = counts(added, removed);
     if let Some((_, elapsed)) = call.result.as_ref().filter(|(_, d)| d.as_secs() >= 1) {
-        tail.push(span(format!("  {}", seconds(*elapsed)), Ink::Yellow));
+        tail.push(span(format!("  {}", seconds(*elapsed)), Ink::Gold));
     }
     if failed {
         tail.push(span("  ✗", Ink::Red).bold());
@@ -889,17 +980,17 @@ pub fn call(call: &Call, columns: usize, detail: bool) -> Vec<Row> {
             let command = clean(command);
             let lines = command
                 .lines()
-                .map(|l| vec![bar(Ink::Yellow), span(l, Ink::Yellow)]);
+                .map(|l| vec![bar(Ink::Gold), span(l, Ink::Gold)]);
             push_limited(&mut rows, lines.collect(), DETAILED, false);
         }
         let text = clean(output);
-        let lines = text.lines().map(|l| vec![bar(ink), span(l, Ink::White)]);
+        let lines = text.lines().map(|l| vec![bar(ink), span(l, Ink::Cream)]);
         push_limited(&mut rows, lines.collect(), DETAILED, false);
     } else if code.is_some() {
         // The last lines usually say what went wrong.
         let text = clean(output);
         let lines = text.lines().skip(1).filter(|l| !l.trim().is_empty());
-        let lines = lines.map(|l| vec![bar(Ink::Red), span(l, Ink::White)]);
+        let lines = lines.map(|l| vec![bar(Ink::Red), span(l, Ink::Cream)]);
         push_limited(&mut rows, lines.collect(), 4, true);
     }
     rows
@@ -919,7 +1010,7 @@ fn push_limited(rows: &mut Vec<Row>, mut more: Vec<Row>, limit: usize, end: bool
     if hidden > 0 {
         rows.push(vec![span(
             format!("     … {hidden} weitere Zeilen"),
-            Ink::Blue,
+            Ink::Tan,
         )]);
     }
 }
@@ -1015,13 +1106,13 @@ fn markdown(text: &str, columns: usize) -> Vec<Row> {
             continue;
         }
         if code {
-            rows.extend(wrap(&[span(format!("  {line}"), Ink::Cyan)], columns));
+            rows.extend(wrap(&[span(format!("  {line}"), Ink::Orange)], columns));
             continue;
         }
         let title = content.trim_start_matches('#');
         if title.len() < content.len() && title.starts_with(' ') {
             let title = title.trim().replace("**", "");
-            rows.extend(wrap(&[span(title, Ink::White).bold()], columns));
+            rows.extend(wrap(&[span(title, Ink::Cream).bold()], columns));
             continue;
         }
         let bullet = content
@@ -1033,7 +1124,11 @@ fn markdown(text: &str, columns: usize) -> Vec<Row> {
         };
         let tail = " ".repeat(width(&head));
         let body = wrap(&inline(rest), columns.saturating_sub(width(&head)));
-        rows.extend(indent(body, span(head, Ink::Cyan), span(tail, Ink::White)));
+        rows.extend(indent(
+            body,
+            span(head, Ink::Orange),
+            span(tail, Ink::Cream),
+        ));
     }
     rows
 }
@@ -1051,7 +1146,7 @@ fn inline(line: &str) -> Row {
             if !text.is_empty() {
                 let part = span(
                     std::mem::take(&mut text),
-                    if code { Ink::Cyan } else { Ink::White },
+                    if code { Ink::Orange } else { Ink::Cream },
                 );
                 row.push(if bold { part.bold() } else { part });
             }
@@ -1113,10 +1208,10 @@ mod tests {
 
     #[test]
     fn wraps_at_spaces_and_keeps_styles() {
-        let row = [span("eins ", Ink::Red), span("zwei drei", Ink::Blue)];
+        let row = [span("eins ", Ink::Red), span("zwei drei", Ink::Tan)];
         let rows = wrap(&row, 9);
         assert_eq!(text(&rows), ["eins zwei", "drei"]);
-        assert_eq!(rows[0][1].ink, Ink::Blue);
+        assert_eq!(rows[0][1].ink, Ink::Tan);
         assert_eq!(
             text(&wrap(&[span("abcdefg", Ink::Red)], 3)),
             ["abc", "def", "g"]
@@ -1133,7 +1228,7 @@ mod tests {
         let rows = markdown("# Titel\n- **fett** und `x*y`\n```rs\nlet a;\n```", 12);
         assert_eq!(text(&rows), ["Titel", "• fett und", "  x*y", "  let a;"]);
         assert!(rows[0][0].bold && rows[1][1].bold);
-        assert_eq!(rows[2][1].ink, Ink::Cyan);
+        assert_eq!(rows[2][1].ink, Ink::Orange);
     }
 
     #[test]
@@ -1197,7 +1292,13 @@ mod tests {
 
     #[test]
     fn finished_tasks_are_folded() {
+        let file = |name: &str, added| FileChange {
+            name: name.into(),
+            added,
+            removed: 0,
+        };
         let end = |state| Item::End {
+            files: vec![file("a.txt", 2), file("lang.txt", 1)],
             state,
             text: "Ist **da**.".into(),
             stats: Stats {
@@ -1212,7 +1313,7 @@ mod tests {
             done("write", json!({ "path": "a.txt", "content": "1\n2\n" })),
             done("write", json!({ "path": "lang.txt", "content": "1\n" })),
             end(State::Done),
-            Item::Note("Hinweis".into(), Ink::Cyan),
+            Item::Note("Hinweis".into(), Ink::Orange),
         ];
         let expected = [
             " ▌ Baue",

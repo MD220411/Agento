@@ -4,7 +4,7 @@
 //! is tied to Agento. However Agento ends, the container ends with it.
 
 use crate::config::{self, Isolation, Runtime};
-use sha2::{Digest, Sha256};
+use crate::workspace;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -65,7 +65,9 @@ pub enum State {
 pub struct Sandbox {
     program: PathBuf,
     docker: bool,
-    root: PathBuf,
+    project: PathBuf,
+    /// What is visible as the project: itself or a copy.
+    work: PathBuf,
     image: String,
     network: bool,
     state: Mutex<State>,
@@ -84,7 +86,7 @@ struct Container {
 
 impl Sandbox {
     /// Nothing if it is switched off or there is no program for containers.
-    pub fn find(root: &Path, wanted: &Isolation) -> config::Result<Option<Self>> {
+    pub fn find(project: &Path, work: &Path, wanted: &Isolation) -> config::Result<Option<Self>> {
         let (name, program) = match wanted.runtime {
             Some(Runtime::None) => return Ok(None),
             Some(runtime) => {
@@ -108,7 +110,7 @@ impl Sandbox {
             Some(image) => image.clone(),
             None => {
                 let mut known = IMAGES.iter();
-                let image = known.find(|(file, _)| root.join(file).is_file());
+                let image = known.find(|(file, _)| project.join(file).is_file());
                 image.map_or(OTHER_IMAGE, |(_, image)| image).to_string()
             }
         };
@@ -120,7 +122,8 @@ impl Sandbox {
         Ok(Some(Sandbox {
             program,
             docker: name == "docker",
-            root: root.to_path_buf(),
+            project: project.to_path_buf(),
+            work: work.to_path_buf(),
             image,
             network: wanted.network.unwrap_or(false),
             state: Mutex::new(State::Busy("Container startet".into())),
@@ -248,21 +251,20 @@ impl Sandbox {
         // Podman maps the container's root to the user.
         add("--user", self.user());
         add("--tmpfs", "/tmp".into());
-        add("--mount", bind(&self.root, ROOT));
+        add("--mount", bind(&self.work, ROOT));
+        // One per project, so that projects cannot get at each other.
+        let volume = workspace::name_of(&self.project);
         add(
             "--mount",
-            format!("type=volume,source={},target={CACHE}", self.volume()),
+            format!("type=volume,source={volume},target={CACHE}"),
         );
         // Git runs programs named in its folder, later and outside.
-        let git = self.root.join(".git");
-        add(
-            "--mount",
-            if is_absent(&git) {
-                format!("type=tmpfs,target={ROOT}/.git,readonly")
-            } else {
-                bind(&git, &format!("{ROOT}/.git")) + ",readonly"
-            },
-        );
+        let git = self.project.join(".git");
+        if !is_absent(&git) {
+            add("--mount", bind(&git, &format!("{ROOT}/.git")) + ",readonly");
+        } else {
+            add("--mount", format!("type=tmpfs,target={ROOT}/.git,readonly"));
+        }
         add("--workdir", ROOT.into());
         for (name, value) in ENV {
             add("--env", format!("{name}={value}"));
@@ -272,7 +274,7 @@ impl Sandbox {
             // Otherwise Git would see changes in every file with CRLF.
             let args = ["config", "--get", "core.autocrlf"];
             let mut cmd = std::process::Command::new("git");
-            let output = cmd.args(args).current_dir(&self.root).output();
+            let output = cmd.args(args).current_dir(&self.project).output();
             let value = output.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
             if let Some(value) = value.ok().filter(|v| !v.is_empty()) {
                 git.push(("core.autocrlf", value));
@@ -293,7 +295,7 @@ impl Sandbox {
     #[cfg(unix)]
     fn user(&self) -> String {
         use std::os::unix::fs::MetadataExt;
-        match std::fs::metadata(&self.root) {
+        match std::fs::metadata(&self.project) {
             Ok(owner) if self.docker => format!("{}:{}", owner.uid(), owner.gid()),
             _ => "0".into(),
         }
@@ -302,16 +304,6 @@ impl Sandbox {
     #[cfg(windows)]
     fn user(&self) -> String {
         "0".into()
-    }
-
-    /// One per project, so that projects cannot get at each other.
-    fn volume(&self) -> String {
-        let name = self.root.file_name().unwrap_or_default().to_string_lossy();
-        let is_plain = |c: &char| c.is_ascii_alphanumeric() || "._-".contains(*c);
-        let name: String = name.chars().filter(is_plain).take(30).collect();
-        let hash = Sha256::digest(self.root.to_string_lossy().as_bytes());
-        let hash: String = hash.iter().take(5).map(|b| format!("{b:02x}")).collect();
-        format!("agento-{name}-{hash}")
     }
 
     /// The program, set up so that Ctrl+C in the terminal does not reach it.
@@ -384,7 +376,7 @@ impl Sandbox {
             let _ = tokio::time::timeout(limit, container.child.wait()).await;
         }
         // Left behind by the runtime as the place for its empty folder.
-        let git = self.root.join(".git");
+        let git = self.project.join(".git");
         if is_absent(&git) {
             let _ = std::fs::remove_dir(git);
         }
@@ -456,10 +448,12 @@ mod tests {
     use crate::tools::temp_project;
 
     fn sandbox(name: &str) -> Sandbox {
+        let project = temp_project(name);
         Sandbox {
             program: "podman".into(),
             docker: false,
-            root: temp_project(name),
+            work: project.clone(),
+            project,
             image: OTHER_IMAGE.into(),
             network: false,
             state: Mutex::new(State::Ready),
@@ -478,13 +472,18 @@ mod tests {
         assert!(options.contains("target=/work/.git,readonly"), "{options}");
         assert!(options.contains("--read-only docker.io/library/python:3 -c"));
 
-        std::fs::create_dir(sandbox.root.join(".git")).unwrap();
-        std::fs::write(sandbox.root.join(".git/config"), "").unwrap();
+        std::fs::create_dir(sandbox.project.join(".git")).unwrap();
+        std::fs::write(sandbox.project.join(".git/config"), "").unwrap();
         sandbox.network = true;
         let options = sandbox.options("a").join(" ");
         assert_eq!(options.matches("type=bind").count(), 2, "{options}");
         assert!(options.contains("target=/work/.git,readonly"), "{options}");
         assert!(!options.contains("--network"), "{options}");
+
+        sandbox.work = sandbox.project.join("copy");
+        let options = sandbox.options("a").join(" ");
+        let project = format!("source={}\"", sandbox.project.display());
+        assert!(!options.contains(&project), "{options}");
     }
 
     /// Needs a container runtime, named in `AGENTO_TEST_RUNTIME`.
@@ -500,7 +499,7 @@ mod tests {
             network: None,
         };
         let root = temp_project("sandbox-killed");
-        let sandbox = Sandbox::find(&root, &wanted).unwrap().unwrap();
+        let sandbox = Sandbox::find(&root, &root, &wanted).unwrap().unwrap();
         let name = sandbox.prepare(&|_| {}).await.unwrap();
         assert_eq!(sandbox.state(), State::Ready);
         let list = ["ps", "--all", "--format", "{{.Names}}"];
@@ -533,7 +532,7 @@ mod tests {
                 image: wanted.map(String::from),
                 ..Isolation::default()
             };
-            let found = Sandbox::find(&root, &wanted)?;
+            let found = Sandbox::find(&root, &root, &wanted)?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(found.map(|s| s.image().to_string()))
         };
         // Without a runtime on this computer there is nothing to find.

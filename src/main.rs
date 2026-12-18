@@ -7,6 +7,7 @@ mod tree;
 mod ui;
 mod update;
 mod worker;
+mod workspace;
 
 use clap::{Parser, Subcommand};
 use config::{Config, Endpoint, Result, Runtime, ToolMode};
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ui::{view, Setup};
 use worker::{Event, Session};
+use workspace::{Place, Workspace};
 
 /// KI-Agenten, die mit lokalen Modellen Software entwickeln.
 ///
@@ -80,7 +82,8 @@ struct Options {
 }
 
 impl Options {
-    fn setup(self) -> Result<Setup> {
+    /// With `fresh`, unfinished work of an earlier run is left alone.
+    fn setup(self, fresh: bool) -> Result<Setup> {
         if !self.dir.is_dir() {
             return Err(format!("{} ist kein Verzeichnis", self.dir.display()).into());
         }
@@ -137,8 +140,12 @@ impl Options {
         if self.no_container {
             isolation.runtime = Some(Runtime::None);
         }
+        let data = workspace::data_dir().ok_or("Der Ordner für Daten fehlt.".to_string());
+        let space = data.and_then(|data| Workspace::open(&root, &data, fresh));
+        let work = space.as_ref().map_or(root.clone(), Workspace::copy);
         Ok(Setup {
-            sandbox: Sandbox::find(&root, &isolation)?.map(Arc::new),
+            sandbox: Sandbox::find(&root, &work, &isolation)?.map(Arc::new),
+            space,
             isolation,
             root,
             config: path,
@@ -172,7 +179,7 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        None => ui::run(cli.options.setup()?).await,
+        None => ui::run(cli.options.setup(false)?).await,
         Some(Cmd::Task { task, options }) => run_task(&task, options).await,
         Some(Cmd::Update { check }) => update::run(check).await,
     }
@@ -203,7 +210,7 @@ pub async fn closing() {
 }
 
 async fn run_task(task: &str, options: Options) -> Result<()> {
-    let setup = options.setup()?;
+    let setup = options.setup(true)?;
     let sandbox = setup.sandbox.clone();
     let result = work(task, setup).await;
     if let Some(sandbox) = sandbox {
@@ -238,9 +245,17 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
             }
         }
     };
+    let in_copy = setup.sandbox.is_some();
+    let text_mode = setup.endpoint.tools == ToolMode::Text;
+    let mut space = setup.space.ok();
+    let copy = async {
+        if let Some(space) = &mut space {
+            space.warm_up(in_copy).await;
+        }
+    };
     let connect = host.connect(&mut setup.endpoint, &loading);
     let model = tokio::select! {
-        (result, sandbox) = async { tokio::join!(connect, sandbox) } => match result {
+        (result, sandbox, ()) = async { tokio::join!(connect, sandbox, copy) } => match result {
             Ok(model) => {
                 sandbox?;
                 Arc::new(model)
@@ -255,7 +270,12 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
     };
     eprintln!("Modell {}, Kontext {}", model.name(), model.context());
     let tools = Arc::new(tools::Tools::new(setup.root, &setup.limits, setup.sandbox));
-    let mut session = Session::new(model, tools, setup.limits, false);
+    let mut session = Session::new(model, tools.clone(), setup.limits, false);
+    if let Some(space) = &mut space {
+        ui::saved::start(space.dir(), task, text_mode);
+        session.keep(ui::saved::conversation(space.dir()));
+        tools.set_root(space.begin(in_copy).await?);
+    }
 
     // Calls are printed once their result is known.
     let open = Mutex::new(HashMap::new());
@@ -293,5 +313,26 @@ async fn work(task: &str, mut setup: Setup) -> Result<String> {
         stats.prompt_tokens,
         stats.completion_tokens
     );
+    if let Some(space) = &mut space {
+        let outcome = match &result {
+            Ok(_) => space.finish().await?,
+            Err(_) => space.pending().await?,
+        };
+        for file in &outcome.files {
+            eprintln!("   {}  +{}  −{}", file.name, file.added, file.removed);
+        }
+        match outcome.place {
+            Place::Project => ui::saved::end(space.dir(), result.is_ok()),
+            Place::Copy => eprintln!("Diese Änderungen sind nicht im Projekt. `agento` zeigt sie."),
+            Place::Conflict(files) => {
+                let files = files.join(", ");
+                return Err(format!(
+                    "Inzwischen hat sich auch das Projekt geändert: {files}. Es blieb, wie es \
+                    ist. `agento` zeigt die Änderungen und führt sie zusammen."
+                )
+                .into());
+            }
+        }
+    }
     result
 }

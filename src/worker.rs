@@ -1,7 +1,10 @@
 use crate::config::{Limits, Result, ToolMode};
 use crate::model::{self, Args, Call, Model};
 use crate::tools::Tools;
+use crate::workspace::write_safely;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,7 +54,7 @@ pub enum Event {
 
 pub type Emit<'a> = &'a (dyn Fn(Event) + Send + Sync);
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Stats {
     pub steps: usize,
     pub model: Duration,
@@ -72,6 +75,8 @@ pub struct Session {
     /// With a human present, a reply without tool calls is an answer.
     /// Without one, the model is asked to carry on.
     interactive: bool,
+    /// Where the conversation is saved after every step.
+    file: Option<PathBuf>,
 }
 
 impl Session {
@@ -84,6 +89,26 @@ impl Session {
             messages: Vec::new(),
             calls: 0,
             interactive,
+            file: None,
+        }
+    }
+
+    /// Keeps the conversation in a file.
+    pub fn keep(&mut self, file: PathBuf) {
+        self.file = Some(file);
+    }
+
+    /// Continues the conversation in the file.
+    pub fn restore(&mut self) {
+        let text = self.file.as_ref().and_then(|file| std::fs::read(file).ok());
+        let messages = text.and_then(|text| serde_json::from_slice(&text).ok());
+        self.messages = messages.unwrap_or_default();
+    }
+
+    fn save(&self) {
+        if let (Some(file), Ok(text)) = (&self.file, serde_json::to_vec(&self.messages)) {
+            // Without it, only a restart loses the conversation.
+            let _ = write_safely(file, &text);
         }
     }
 
@@ -92,8 +117,8 @@ impl Session {
     pub async fn run(&mut self, task: &str, emit: Emit<'_>) -> Result<String> {
         let defs = self.tools.definitions();
         self.stats = Stats::default();
-        self.tools.begin();
         self.add_task(task, &defs);
+        self.save();
         // Roughly three quarters of the window, at about four characters a token.
         let budget = self.model.context() * 3;
         let mut idle = 0;
@@ -113,6 +138,7 @@ impl Session {
                 let answer = model::prose(reply.message["content"].as_str().unwrap_or(""));
                 let answer = answer.to_string();
                 self.messages.push(reply.message);
+                self.save();
                 if self.interactive && !answer.is_empty() {
                     return Ok(answer);
                 }
@@ -131,6 +157,7 @@ impl Session {
             let results = self.execute(&reply.calls, emit).await;
             self.stats.tools += started.elapsed();
             self.add_results(&reply.calls, &results);
+            self.save();
 
             let done = reply.calls.iter().find(|c| is_done(c));
             if let Some(Ok(args)) = done.map(|c| &c.args) {
