@@ -496,6 +496,16 @@ fn tagged(tag: &str, mut rows: Vec<Row>) -> Vec<Row> {
     rows
 }
 
+/// Puts `tag` in front of each line of a text, so that a summary or an
+/// error over several lines stays with its agent among the others' lines.
+fn each_line(tag: &str, text: &str) -> String {
+    if text.is_empty() {
+        return tag.to_string();
+    }
+    let lines: Vec<String> = text.lines().map(|line| format!("{tag}{line}")).collect();
+    lines.join("\n")
+}
+
 fn print_stats(tag: &str, stats: &Stats) {
     eprintln!(
         "{tag}{} Schritte, Modell {:.1} s, Tools {:.1} s, {} Tokens gelesen, {} geschrieben",
@@ -601,7 +611,8 @@ async fn batch(
         let (sandbox, space) = match place {
             Ok(place) => place,
             Err(e) => {
-                eprintln!("[{}] Fehler: {e}", i + 1);
+                let tag = format!("[{}] ", i + 1);
+                eprintln!("{}", each_line(&tag, &format!("Fehler: {e}")));
                 reports[i] = Some(Report::failed(Some(i + 1), e));
                 continue;
             }
@@ -634,13 +645,13 @@ async fn batch(
             End::Open(reason) => format!("offen: {reason}"),
             End::Failed(reason) => format!("gescheitert: {reason}"),
         };
-        match report.number {
-            Some(number) => eprintln!("[{number}] {state}"),
-            None => eprintln!("{state}: {task}"),
-        }
         let tag = report
             .number
             .map_or_else(String::new, |n| format!("[{n}] "));
+        match report.number {
+            Some(_) => eprintln!("{}", each_line(&tag, &state)),
+            None => eprintln!("{state}: {task}"),
+        }
         print_files(&tag, &report.files);
     }
     let kept = |report: &Report| matches!(report.end, End::Conflict(_) | End::Open(_));
@@ -689,7 +700,7 @@ async fn job(
     let ran = match ran {
         Ok(ran) => ran,
         Err(e) => {
-            eprintln!("{tag}Fehler: {e}");
+            eprintln!("{}", each_line(&tag, &format!("Fehler: {e}")));
             let failed = Report::failed(Some(number), e.to_string());
             return Report {
                 _folder: agent.space,
@@ -700,8 +711,8 @@ async fn job(
     let end = ran.end();
     print_stats(&tag, &ran.stats);
     match &ran.result {
-        Some(Ok(answer)) => println!("{tag}{answer}"),
-        Some(Err(e)) => eprintln!("{tag}Fehler: {e}"),
+        Some(Ok(answer)) => println!("{}", each_line(&tag, answer)),
+        Some(Err(e)) => eprintln!("{}", each_line(&tag, &format!("Fehler: {e}"))),
         None => {}
     }
     let outcome = match ran.settled {
@@ -831,6 +842,17 @@ mod tests {
 
     fn all_landed(done: &Done) -> bool {
         matches!(done, Done::Many(ends) if ends.iter().all(|end| *end == End::Landed))
+    }
+
+    #[test]
+    fn every_line_of_a_summary_carries_the_agent_number() {
+        let summary = "Erledigt:\n- a.txt angelegt\r\n- Test ergänzt\n";
+        assert_eq!(
+            each_line("[1] ", summary),
+            "[1] Erledigt:\n[1] - a.txt angelegt\n[1] - Test ergänzt"
+        );
+        assert_eq!(each_line("[2] ", ""), "[2] ");
+        assert_eq!(each_line("", "eins\nzwei"), "eins\nzwei");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -875,9 +875,14 @@ mod tests {
 pub mod fake {
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::watch;
+
+    /// How long a chat takes. An answer at once would let chats almost
+    /// never overlap, so the load would look right even without a limit.
+    const THINK: Duration = Duration::from_millis(100);
 
     /// Chats a server works on right now, and the most at once so far.
     #[derive(Default, Clone, Copy, Debug)]
@@ -887,8 +892,9 @@ pub mod fake {
     }
 
     /// A llama.cpp with `slots` slots for several agents at once. It works
-    /// on all requests at the same time and answers a chat with what
-    /// `reply` gives for its task and step, counted from 1. First steps wait
+    /// on all requests at the same time and answers a chat after `THINK`
+    /// with what `reply` gives for its task and step, counted from 1. First
+    /// steps also wait
     /// until `gather` of them have come, so that so many agents have begun
     /// before any is done. Returns the address and the load.
     pub async fn agents<F>(slots: usize, gather: usize, reply: F) -> (String, Arc<Mutex<Load>>)
@@ -945,6 +951,7 @@ pub mod fake {
             first.send_modify(|n| *n += 1);
             let _ = first.subscribe().wait_for(|n| *n >= gather).await;
         }
+        tokio::time::sleep(THINK).await;
         let message = reply(task, step);
         // Before the answer: only with it can the client send the next.
         load.lock().unwrap().now -= 1;
