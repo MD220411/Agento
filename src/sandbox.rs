@@ -768,22 +768,25 @@ mod tests {
             ..Isolation::default()
         };
         let fence = Fence::find(&wanted, false).expect("bwrap works here");
+        // The home folder is outside of the fence's own `/tmp`. What is
+        // written next to the copy lands there and not on the computer.
         let line = "pwd; echo in > in.txt; echo tmp > \"$TMPDIR/t.txt\"; \
-            echo new > ../outside.txt 2>/dev/null || echo outside refused; \
+            echo new > ../outside.txt; \
+            touch \"$HOME/.agento-fence-test\" 2>/dev/null || echo home refused; \
             echo hook > .git/hook 2>/dev/null || echo git refused; \
-            ls /sys/class/net";
+            grep -c : /proc/net/dev";
         let mut cmd = fence.shell(Path::new("sh"), line, &root, Some(&scratch));
         let output = cmd.output().await.unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{output:?}");
         assert!(text.starts_with(&root.display().to_string()), "{text}");
         assert!(
-            text.contains("outside refused") && text.contains("git refused"),
+            text.contains("home refused") && text.contains("git refused"),
             "{text}"
         );
         assert_eq!(
             text.lines().last(),
-            Some("lo"),
+            Some("1"),
             "no network but its own: {text}"
         );
         assert_eq!(
