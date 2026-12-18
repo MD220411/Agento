@@ -79,3 +79,38 @@ pub fn end(folder: &Path, done: bool) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_conversation_of_an_older_version_still_loads() {
+        let folder = crate::tools::temp_project("older");
+        // As 0.5 saved it, without the figures about waiting and the cache.
+        let stats = json!({
+            "steps": 2,
+            "model": { "secs": 3, "nanos": 0 },
+            "tools": { "secs": 1, "nanos": 0 },
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+        });
+        let elapsed = json!({ "secs": 4, "nanos": 0 });
+        let end = json!({
+            "state": "Done", "text": "ok", "stats": stats, "elapsed": elapsed, "files": [],
+        });
+        let old = json!({
+            "tasks": [{ "text": "Baue", "state": "Done", "figures": [stats, elapsed] }],
+            "items": [{ "User": "Baue" }, { "End": end }],
+            "used": 15,
+            "text_mode": false,
+        });
+        std::fs::write(folder.join("session.json"), old.to_string()).unwrap();
+        let saved = load(&folder).unwrap();
+        let (stats, _) = saved.tasks[0].figures.clone().unwrap();
+        assert_eq!((stats.steps, stats.cached_tokens), (2, 0));
+        assert!(stats.slot_wait.is_zero() && stats.queue.is_zero() && stats.lock.is_zero());
+        assert_eq!(saved.items.len(), 2);
+    }
+}

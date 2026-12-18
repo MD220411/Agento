@@ -5,6 +5,7 @@
 
 use crate::config::{self, Isolation, Runtime};
 use crate::workspace;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -36,22 +37,43 @@ const IMAGES: [(&str, &str); 3] = [
 ];
 const OTHER_IMAGE: &str = "docker.io/library/python:3";
 
-/// Keeps build results and packages out of the project, where those for
-/// Linux would get in the way of those for Windows, and lets installed
-/// programs end up in one folder.
-const ENV: [(&str, &str); 11] = [
-    ("HOME", "/var/tmp/home"),
+/// Keeps packages out of the project, where those for Linux would get in the
+/// way of those for Windows. Caches for downloads are made for use by several
+/// at once, so all agents share them.
+const ENV: [(&str, &str); 8] = [
     ("LANG", "C.UTF-8"),
     ("CARGO_HOME", "/var/tmp/home/.cargo"),
-    ("CARGO_INSTALL_ROOT", "/var/tmp/home/.local"),
-    ("CARGO_TARGET_DIR", "/var/tmp/target"),
     ("GOPATH", "/var/tmp/home/go"),
-    ("GOBIN", "/var/tmp/home/.local/bin"),
-    ("npm_config_prefix", "/var/tmp/home/.local"),
+    ("GOCACHE", "/var/tmp/home/.cache/go-build"),
+    ("PIP_CACHE_DIR", "/var/tmp/home/.cache/pip"),
+    ("npm_config_cache", "/var/tmp/home/.npm"),
     ("npm_config_update_notifier", "false"),
-    ("PYTHONPYCACHEPREFIX", "/var/tmp/pycache"),
     ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
 ];
+
+/// Build results and installed programs, in the agent's own folder of the
+/// volume. Builds at the same time would otherwise wait for each other or
+/// test what another copy has built, and installations would write into the
+/// same folder. Programs end up in `$HOME/.local/bin`, where `RUN` looks.
+const AGENT_ENV: [(&str, &str); 6] = [
+    ("HOME", ""),
+    ("CARGO_TARGET_DIR", "/target"),
+    ("PYTHONPYCACHEPREFIX", "/pycache"),
+    ("CARGO_INSTALL_ROOT", "/.local"),
+    ("npm_config_prefix", "/.local"),
+    ("GOBIN", "/.local/bin"),
+];
+
+/// Steps that are needed once, and that fail or are done twice when several
+/// sandboxes take them at once: starting the machine, fetching an image and
+/// creating a volume. Holds the volumes that this process has created. Taken
+/// after the lock of a sandbox's container, never before it.
+static STARTING: tokio::sync::Mutex<BTreeSet<String>> =
+    tokio::sync::Mutex::const_new(BTreeSet::new());
+
+/// This process has started the virtual machine that Podman needs on
+/// Windows, and stops it at the end.
+static MACHINE: AtomicBool = AtomicBool::new(false);
 
 /// What the human should know about the container.
 #[derive(Clone, PartialEq, Debug)]
@@ -74,8 +96,6 @@ pub struct Sandbox {
     container: tokio::sync::Mutex<Option<Container>>,
     /// Stops the commands of a cancelled call.
     cleaner: Mutex<Option<Child>>,
-    /// Agento has started the virtual machine that Podman needs on Windows.
-    machine: AtomicBool,
 }
 
 /// Dropping it ends the container.
@@ -129,14 +149,7 @@ impl Sandbox {
             state: Mutex::new(State::Busy("Container startet".into())),
             container: tokio::sync::Mutex::default(),
             cleaner: Mutex::default(),
-            machine: AtomicBool::new(false),
         }))
-    }
-
-    /// Takes the place of another sandbox, which is closed afterwards.
-    pub fn replace(&self, old: &Sandbox) {
-        let machine = old.machine.swap(false, Ordering::Relaxed);
-        self.machine.store(machine, Ordering::Relaxed);
     }
 
     pub fn state(&self) -> State {
@@ -166,7 +179,7 @@ impl Sandbox {
             report(text);
         };
         let started = async {
-            self.fetch(&report).await?;
+            self.set_up(&report).await?;
             report("Container startet");
             self.start().await
         };
@@ -179,6 +192,31 @@ impl Sandbox {
         let name = container.name.clone();
         *slot = Some(container);
         Ok(name)
+    }
+
+    /// Takes the steps that are needed once, one sandbox after the other.
+    /// The containers themselves start at the same time.
+    async fn set_up(&self, report: &(dyn Fn(&str) + Sync)) -> Result<(), String> {
+        let mut volumes = STARTING.lock().await;
+        self.fetch(report).await?;
+        let volume = self.volume();
+        if !volumes.contains(&volume) {
+            self.create(&volume).await?;
+            volumes.insert(volume);
+        }
+        Ok(())
+    }
+
+    /// Creates the volume, which `run` would otherwise do on the side, where
+    /// several at once can get in each other's way.
+    async fn create(&self, volume: &str) -> Result<(), String> {
+        // Docker returns an existing volume of that name as it is.
+        let args: &[&str] = if self.docker {
+            &["volume", "create", volume]
+        } else {
+            &["volume", "create", "--ignore", volume]
+        };
+        self.call(args).await.map(drop)
     }
 
     /// Makes sure that the image is there.
@@ -195,7 +233,7 @@ impl Sandbox {
             if state.trim() != "running" {
                 report("Podman startet");
                 self.call(&["machine", "start"]).await?;
-                self.machine.store(true, Ordering::Relaxed);
+                MACHINE.store(true, Ordering::Relaxed);
                 if self.call(&look).await.is_ok() {
                     return Ok(());
                 }
@@ -252,8 +290,7 @@ impl Sandbox {
         add("--user", self.user());
         add("--tmpfs", "/tmp".into());
         add("--mount", bind(&self.work, ROOT));
-        // One per project, so that projects cannot get at each other.
-        let volume = workspace::name_of(&self.project);
+        let volume = self.volume();
         add(
             "--mount",
             format!("type=volume,source={volume},target={CACHE}"),
@@ -268,6 +305,10 @@ impl Sandbox {
         add("--workdir", ROOT.into());
         for (name, value) in ENV {
             add("--env", format!("{name}={value}"));
+        }
+        let home = format!("{CACHE}/agents/{}", self.agent());
+        for (name, place) in AGENT_ENV {
+            add("--env", format!("{name}={home}{place}"));
         }
         let mut git = vec![("safe.directory", "*".to_string())];
         if cfg!(windows) {
@@ -290,6 +331,28 @@ impl Sandbox {
         options.push(self.image.clone());
         options.extend(["-c", WAIT].map(String::from));
         options
+    }
+
+    /// One per project, so that projects cannot get at each other.
+    fn volume(&self) -> String {
+        workspace::name_of(&self.project)
+    }
+
+    /// The agent's folder in the volume: the number of the folder its copy
+    /// is in, or `project` without a copy.
+    fn agent(&self) -> String {
+        let folder = self.work.parent().and_then(Path::file_name);
+        let folder = folder
+            .filter(|_| self.work != self.project)
+            .unwrap_or_default();
+        // It becomes part of paths in the options.
+        let is_plain = |c: &char| c.is_ascii_alphanumeric() || "_-".contains(*c);
+        let agent: String = folder.to_string_lossy().chars().filter(is_plain).collect();
+        if agent.is_empty() {
+            "project".into()
+        } else {
+            agent
+        }
     }
 
     #[cfg(unix)]
@@ -336,6 +399,16 @@ impl Sandbox {
         format!("{name} meldet einen Fehler\n{last}")
     }
 
+    /// The CPUs and the memory in bytes that containers get: on Windows those
+    /// of the WSL machine. Nothing if the runtime does not answer, for
+    /// instance because its machine is not running yet.
+    pub async fn capacity(&self) -> Option<(usize, u64)> {
+        // Older versions of Docker do not know `--format json`.
+        let info = self.call(&["info", "--format", "{{json .}}"]);
+        let info = tokio::time::timeout(Duration::from_secs(10), info).await;
+        capacity(&info.ok()?.ok()?)
+    }
+
     /// A command that runs a line of the model's in the container.
     pub async fn shell(&self, line: &str) -> Result<Command, String> {
         let name = self.prepare(&|_| {}).await?;
@@ -363,7 +436,7 @@ impl Sandbox {
         *self.cleaner.lock().unwrap() = cmd.kill_on_drop(false).spawn().ok();
     }
 
-    /// Ends the container, and the virtual machine if nobody else uses it.
+    /// Ends the container. The virtual machine stays for the others.
     pub async fn close(&self) {
         // Whoever is starting it right now is about to be stopped as well.
         let limit = Duration::from_secs(1);
@@ -376,18 +449,29 @@ impl Sandbox {
             let _ = tokio::time::timeout(limit, container.child.wait()).await;
         }
         // Left behind by the runtime as the place for its empty folder.
-        let git = self.project.join(".git");
+        let git = self.work.join(".git");
         if is_absent(&git) {
             let _ = std::fs::remove_dir(git);
         }
-        if self.machine.swap(false, Ordering::Relaxed) {
-            let others = self.call(&["ps", "-q"]).await;
-            if others.is_ok_and(|names| names.trim().is_empty()) {
-                let mut cmd = self.command();
-                cmd.args(["machine", "stop"]).kill_on_drop(false);
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                let _ = cmd.spawn();
-            }
+    }
+
+    /// Stops the virtual machine if this process has started it and no
+    /// container runs any more. Called when no sandbox is left: at the end,
+    /// or when containers are switched off, because another sandbox may
+    /// still need it before.
+    pub async fn stop_machine(&self) {
+        // Only Podman can stop its machine.
+        if self.docker || !MACHINE.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        // Nobody may be starting it at the same time.
+        let _starting = STARTING.lock().await;
+        let others = self.call(&["ps", "-q"]).await;
+        if others.is_ok_and(|names| names.trim().is_empty()) {
+            let mut cmd = self.command();
+            cmd.args(["machine", "stop"]).kill_on_drop(false);
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            let _ = cmd.spawn();
         }
     }
 }
@@ -413,6 +497,19 @@ impl Drop for Guard<'_> {
             sandbox.clean();
         }
     }
+}
+
+/// Reads CPUs and memory from what `info` prints. Podman has them as
+/// `host.cpus` and `host.memTotal`, Docker as `NCPU` and `MemTotal`, all in
+/// bytes. Docker's names are from its documentation and not tried here.
+fn capacity(info: &str) -> Option<(usize, u64)> {
+    let info: serde_json::Value = serde_json::from_str(info).ok()?;
+    let host = &info["host"];
+    let cpus = host["cpus"].as_u64().or(info["NCPU"].as_u64());
+    let memory = host["memTotal"].as_u64().or(info["MemTotal"].as_u64());
+    // Zeros come from a runtime that could not ask its server.
+    let (cpus, memory) = (cpus.filter(|&n| n > 0)?, memory.filter(|&n| n > 0)?);
+    Some((usize::try_from(cpus).ok()?, memory))
 }
 
 /// The value is a line of CSV, where quotes allow any character in a path.
@@ -459,7 +556,17 @@ mod tests {
             state: Mutex::new(State::Ready),
             container: tokio::sync::Mutex::default(),
             cleaner: Mutex::default(),
-            machine: AtomicBool::new(false),
+        }
+    }
+
+    fn runtime() -> Isolation {
+        Isolation {
+            runtime: match std::env::var("AGENTO_TEST_RUNTIME").as_deref() {
+                Ok("docker") => Some(Runtime::Docker),
+                _ => Some(Runtime::Podman),
+            },
+            image: std::env::var("AGENTO_TEST_IMAGE").ok(),
+            network: None,
         }
     }
 
@@ -486,20 +593,50 @@ mod tests {
         assert!(!options.contains(&project), "{options}");
     }
 
+    #[test]
+    fn every_copy_builds_in_its_own_folder() {
+        let mut sandbox = sandbox("sandbox-agents");
+        let home = temp_project("sandbox-agents-home");
+        let mut volumes = BTreeSet::new();
+        for (work, agent) in [
+            (home.join("1").join("copy"), "1"),
+            (home.join("2").join("copy"), "2"),
+            (sandbox.project.clone(), "project"),
+        ] {
+            sandbox.work = work;
+            let options = sandbox.options("a");
+            let value = |name: &str| {
+                let prefix = format!("{name}=");
+                let mut values = options.iter().filter_map(|o| o.strip_prefix(&prefix));
+                values.next().unwrap().to_string()
+            };
+            let folder = format!("/var/tmp/agents/{agent}");
+            assert_eq!(value("CARGO_TARGET_DIR"), format!("{folder}/target"));
+            assert_eq!(value("HOME"), folder);
+            for (name, _) in AGENT_ENV {
+                assert!(value(name).starts_with(&folder), "{name}");
+            }
+            // Caches for downloads are the same for everybody.
+            for name in [
+                "CARGO_HOME",
+                "GOPATH",
+                "GOCACHE",
+                "PIP_CACHE_DIR",
+                "npm_config_cache",
+            ] {
+                assert!(value(name).starts_with("/var/tmp/home/"), "{name}");
+            }
+            volumes.extend(options.into_iter().filter(|o| o.starts_with("type=volume")));
+        }
+        assert_eq!(volumes.len(), 1, "{volumes:?}");
+    }
+
     /// Needs a container runtime, named in `AGENTO_TEST_RUNTIME`.
     #[tokio::test]
     #[ignore]
     async fn the_container_ends_with_agento() {
-        let wanted = Isolation {
-            runtime: match std::env::var("AGENTO_TEST_RUNTIME").as_deref() {
-                Ok("docker") => Some(Runtime::Docker),
-                _ => Some(Runtime::Podman),
-            },
-            image: std::env::var("AGENTO_TEST_IMAGE").ok(),
-            network: None,
-        };
         let root = temp_project("sandbox-killed");
-        let sandbox = Sandbox::find(&root, &root, &wanted).unwrap().unwrap();
+        let sandbox = Sandbox::find(&root, &root, &runtime()).unwrap().unwrap();
         let name = sandbox.prepare(&|_| {}).await.unwrap();
         assert_eq!(sandbox.state(), State::Ready);
         let list = ["ps", "--all", "--format", "{{.Names}}"];
@@ -515,6 +652,52 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         sandbox.close().await;
+    }
+
+    /// Needs a container runtime, like the test above.
+    #[tokio::test]
+    #[ignore]
+    async fn copies_of_a_new_project_start_at_the_same_time() {
+        let home = temp_project("sandbox-several");
+        // A new path, and with it a volume that does not exist yet.
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let sandboxes = [1, 2, 3].map(|number| {
+            let work = home.join(number.to_string()).join("copy");
+            std::fs::create_dir_all(&work).unwrap();
+            Sandbox::find(&project, &work, &runtime()).unwrap().unwrap()
+        });
+        let [a, b, c] = &sandboxes;
+        let started = tokio::join!(a.prepare(&|_| {}), b.prepare(&|_| {}), c.prepare(&|_| {}));
+        let names = [started.0, started.1, started.2].map(Result::unwrap);
+        for sandbox in &sandboxes {
+            assert_eq!(sandbox.state(), State::Ready);
+        }
+
+        tokio::join!(a.close(), b.close(), c.close());
+        let list = ["ps", "--all", "--format", "{{.Names}}"];
+        let list = a.call(&list).await.unwrap();
+        // Other tests of this process may have containers of their own.
+        let mut left = list
+            .lines()
+            .filter(|line| names.iter().any(|name| name == line));
+        assert_eq!(left.next(), None);
+        a.call(&["volume", "rm", &a.volume()]).await.unwrap();
+    }
+
+    #[test]
+    fn the_runtime_tells_its_capacity() {
+        // Shortened from Podman 5.8 under Windows, which reports its WSL machine.
+        let podman = r#"{"host":{"arch":"amd64","cgroupVersion":"v2","cpus":16,
+            "memFree":53664468992,"memTotal":54741549056,"os":"linux","swapTotal":0},
+            "store":{"graphDriverName":"overlay"},"version":{"Version":"5.8.11"}}"#;
+        assert_eq!(capacity(podman), Some((16, 54741549056)));
+        let docker = r#"{"ID":"x","NCPU":8,"MemTotal":8232407040,"ServerVersion":"27.3.1"}"#;
+        assert_eq!(capacity(docker), Some((8, 8232407040)));
+        // Docker prints zeros when its daemon is not running.
+        let failed = r#"{"NCPU":0,"MemTotal":0,"ServerErrors":["Cannot connect"]}"#;
+        assert_eq!(capacity(failed), None);
+        assert_eq!(capacity(""), None);
     }
 
     #[test]

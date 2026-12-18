@@ -1,6 +1,6 @@
 # Agento – Plan
 
-Stand: 2026-12-17
+Stand: 2026-12-18
 
 ## 1. Ziel
 
@@ -142,7 +142,7 @@ In der schweren Warteschlange gilt eine Reihenfolge: Checks der Merge-Queue zuer
 - Die Kopien verwaltet ein eigenes Git-Repository neben ihnen, nicht das des Projekts. Damit bleibt dessen `.git` unberührt, nicht committete Änderungen des Menschen sind in der Kopie enthalten, und es geht auch ohne Git im Projekt. Echte Worktrees begännen beim letzten Commit.
 - Übernommen wird je Datei mit einem Dreiwege-Vergleich gegen den Stand bei Beginn der Aufgabe. Bei einem Konflikt ändert sich im Projekt nichts; die Kopie enthält dann beide Fassungen, und der Agent führt sie auf Wunsch zusammen. `/undo` ist derselbe Vergleich in Gegenrichtung.
 - Läuft kein Container, arbeitet der Agent direkt im Projekt, weil Befehle außerhalb eines Containers ohnehin alles erreichen. Dasselbe gilt für Projekte mit weiteren Repositorys und für sehr große.
-- Jeder Worker erhält einen eigenen Container, der für die Dauer der Aufgabe lebt. Shell-Befehle werden in den laufenden Container hineingereicht, statt pro Befehl einen neuen zu starten.
+- Jeder Worker erhält einen eigenen Container, der für die Dauer der Aufgabe lebt; in der Oberfläche lebt er so lange wie das Gespräch seines Agenten (Abschnitt 4.11). Shell-Befehle werden in den laufenden Container hineingereicht, statt pro Befehl einen neuen zu starten.
 - Im Container sind nur die Arbeitskopie (unter `/work`) und ein Volume je Projekt für Caches, Pakete und Bauergebnisse eingebunden. Der Rest ist schreibgeschützt, der Container hat keine besonderen Rechte. Netzwerkzugriff ist standardmäßig aus; nur der Mensch schaltet ihn frei.
 - Agento ruft das Programm der Container-Laufzeit auf (Podman oder Docker, konfigurierbar) und bindet keine Container-Bibliothek ein. Das Image wählt Agento nach dem Projekt, oder das Projekt legt es in der Konfiguration fest.
 - Der Container startet im Hintergrund, bevor der erste Befehl kommt. Gemessen unter Windows: 0,4 s für den Start, 0,35 s zusätzlich je Befehl. Ein Vorrat an Containern ist deshalb nicht nötig.
@@ -231,6 +231,117 @@ Die Sammlung bleibt klein, damit eine Messung Minuten dauert und nicht Stunden.
 
 Die Messwerte aus dem echten Betrieb fließen zurück: Erfolgsquote im ersten Versuch, Ablehnungen durch den Reviewer, ungültige Tool-Aufrufe, tatsächlicher Durchsatz. Fällt ein Endpunkt aus oder kommt einer hinzu, passt sich die Zuteilung ohne Neustart an.
 
+### 4.11 Mehrere Agenten gleichzeitig (Version 0.6)
+
+Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige Aufgaben laufen gleichzeitig, landen im Projekt, und die Slots des Modellservers sind dabei ausgelastet. `agento probe` und mehrere Endpunkte folgen mit 0.7.
+
+**Umgesetzt** mit 0.6.0 (2026-12-18). Abnahme auf dem Testrechner mit Qwen 4 und `-np 2`, Container: `agento task` mit vier unabhängigen Aufgaben an einem Python-Projekt (Fehler beheben, Funktion ergänzen, Aufräumen, README). Alle vier landeten nach 62 s ohne Konflikt; die Slots waren bei voller Last zu 100 % und über den ganzen Lauf zu 81 % belegt, bei 96 Tokens/s. Danach liefen die 11 Tests im Projekt durch. Die Oberfläche wurde im Pseudoterminal mit dem echten Modell geprüft: zwei Agenten gleichzeitig, Meldungen, Ansicht „Aufgaben“, Konflikt zwischen Agenten, `/undo`, Strg+C, Wiederherstellen angehaltener Agenten und `/close`.
+
+**Begriffe**
+
+- Ein **Agent** ist ein Gespräch mit eigener Warteschlange, eigener Arbeitskopie und eigenem Container. Er bearbeitet seine Aufgaben nacheinander, Folgeaufgaben kennen sein Gespräch. Das ist der eine Agent aus 0.5, nur mehrfach.
+- Ein **Worker** im Sinne von Abschnitt 4 ist der Lauf eines Agenten an einer Aufgabe.
+
+**Grundsatz:** Agenten-Schleife und Übernahme (Beginn, Übernehmen, Zusammenführen, Zurücknehmen) bleiben, wie sie sind. Ein Agent ist ein nummerierter Datenordner, wie 0.5 ihn schon je laufender Instanz vergibt. Neu ist nur, was mit mehreren Agenten kaputtginge oder was die Abnahme messbar macht.
+
+**Ablage auf der Platte**
+
+- Unverändert: ein Ordner je Agent mit Kopie, eigenem Git-Repository und Gespräch. Neu ist nur eine leere Sperrdatei je Projekt im Datenordner. Es gibt keinen Umzug der Daten, und 0.5 kann die Daten von 0.6 noch lesen.
+- Der Aufgabengraph braucht noch keine eigene Datei: Ohne Planer gibt es keine Abhängigkeiten, und die Aufgaben eines Agenten stehen schon in seiner `session.json`. `graph.json`, `deps` und `files` kommen mit dem Planer.
+- Die Nummer eines Agenten ist die Nummer seines Ordners. Sie bleibt über Neustarts gleich.
+
+**Übernahme nacheinander**
+
+- Nur eine Aufgabe zur Zeit liest oder ändert das Projekt, in allen Agento-Prozessen dieses Rechners. Das regelt eine Projektsperre in zwei Stufen: erst eine Warteschlange im Prozess, dann die Dateisperre zwischen Prozessen. Die Reihenfolge, in der sie vergeben wird, ist die Merge-Queue von 0.6.
+- Gehalten wird sie beim Erfassen des Projektstands zu Beginn einer Aufgabe, beim Übernehmen vom Zusammenführen bis zum Eintrag ins Protokoll und beim Zurücknehmen. Funktionen, die das Projekt berühren, verlangen einen Nachweis der Sperre als Parameter, damit der Compiler die Regel prüft.
+- Der Name der Sperrdatei kommt vom kanonischen Projektpfad, damit zwei Schreibweisen desselben Ordners nicht gleichzeitig übernehmen.
+- Ändert jemand eine Datei zwischen Zusammenführen und Schreiben, verweigert Git das Schreiben. Agento führt dann bis zu dreimal neu zusammen und lässt die Änderungen sonst offen in der Kopie.
+- Die Wartezeit auf die Sperre wird gemessen. Die Oberfläche zeigt „wartet auf die Übernahme von Agent 2“.
+
+**Konflikte zwischen Agenten** werden behandelt wie die zwischen Mensch und Agent in 0.5: Wer später übernimmt, hält an, das Projekt bleibt unverändert, „weiter“ führt zusammen, `/undo` verwirft. Die Konfliktmarker heißen künftig `project` statt `user`; offene Konflikte aus 0.5 bleiben erkannt. Agento zählt Konflikte, damit sich später entscheiden lässt, ob eine automatische Auflösung lohnt.
+
+**`/undo`** wirkt auf den geöffneten Agenten und nimmt dessen letzte Übernahme zurück, auch wenn andere Agenten seitdem übernommen haben. Das geht, weil der Dreiwegevergleich gegen den aktuellen Stand läuft. Hat sich dieselbe Stelle seitdem geändert, ändert sich nichts. Beginnt ein Ordner ein neues Gespräch, leert sich sein Protokoll, damit ein neuer Agent nie die Arbeit eines früheren zurücknimmt.
+
+**Container**
+
+- In der Oberfläche lebt der Container so lange wie das Gespräch seines Agenten. Er startet mit dessen erster Aufgabe und endet mit `/close` oder mit Agento. Absichtlich gestartete Hintergrundprozesse bleiben so für Folgeaufgaben erhalten, wie in 0.5. Ohne Oberfläche lebt er je Aufgabe.
+- Bauergebnisse (`CARGO_TARGET_DIR`, Python-Cache) und `HOME` mit `.local` liegen je Ordnernummer im Volume, damit gleichzeitige Builds und Installationen sich nicht stören. Download-Caches (Cargo-Registry, Go-Module, pip) bleiben geteilt.
+- Einmalige Schritte laufen einmal unter einer Sperre: die Podman-Maschine starten, ein Image laden, das Volume anlegen. Danach starten Container gleichzeitig. Die Maschine hält erst beim Beenden von Agento an.
+- Container tragen Labels mit Projekt, Prozess und Ordner. Beim Start räumt Agento liegengebliebene eigene Container auf.
+
+**Ohne Container** arbeitet genau ein Agent direkt im Projekt, wie in 0.5: Eine Kopie trennt ohne Container nichts, und im Direktmodus lassen sich Änderungen nicht einem Agenten zuordnen. Kopien ohne Container gibt es nur über einen versteckten Schalter für Tests.
+
+**Modell-Slots**
+
+- Die Slotzahl kommt aus der Konfiguration, sonst von llama.cpp (`/props`, `total_slots`), sonst gilt 1.
+- Die Slot-Grenze gehört dem Endpunkt und übersteht eine Neuverbindung.
+- Teilen sich mehrere Slots einen gemeinsamen KV-Speicher, meldet jeder Slot den vollen Kontext. Dann teilt Agento das Kontextbudget je Agent durch die Slotzahl. Das wird auf dem Testrechner geprüft.
+- Ein selbst gefundenes Modell startet weiter mit einem Slot. Ist mehr als ein Agent eingestellt, aber nur ein Slot da, sagt Agento, wie man `-np` im gemerkten Startbefehl ändert; selbst überschreibt es ihn nie (Abschnitt 5.2).
+- Gemessen werden je Anfrage die Wartezeit auf einen Slot, die belegte Slotzeit, die Zeit bis zum ersten Token und die Cache-Treffer, die llama.cpp in `timings` meldet. Damit lässt sich prüfen, ob die Slots arbeiten oder nur Prompts neu lesen.
+
+**Serverausfall:** Bei Verbindungsfehlern und 5xx wartet ein Agent („wartet auf den Modellserver“) und wiederholt denselben Schritt mit wachsendem Abstand bis 30 s. Einen selbst gestarteten llama.cpp startet Agento neu. 4xx bleibt ein Fehler, und 5xx wird nur begrenzt oft wiederholt, weil manche Server zu lange Kontexte so ablehnen. Sonst hielte jeder Ausfall alle Agenten einzeln an.
+
+**Schwere Befehle**
+
+- Jeder `shell`-Befehl wartet in einer Warteschlange mit `heavy` Plätzen, der Reihe nach. Der Platz wird erst genommen, wenn der Container bereit ist, und das Zeitlimit beginnt mit dem Platz.
+- Standard für `heavy`: aus `podman info` bzw. `docker info` die Kerne und der Speicher der Laufzeit (unter Windows die der WSL-VM), ein Viertel davon, mindestens 1 und höchstens `workers`. Ohne Antwort ein Viertel der Kerne des Rechners.
+- Die Wartezeit wird gemessen und angezeigt. Vorrang für kurze Befehle (Abschnitt 4.4) kommt erst, wenn die Messung zeigt, dass Warten zählt.
+
+**Scheduler**
+
+- Ohne Oberfläche: `agento task "A" "B" "C"` bearbeitet bis zu `workers` Aufgaben gleichzeitig, jede mit eigenem Agenten. Mit einer Aufgabe verhält es sich wie bisher. Jede Ausgabezeile trägt `[n]`. Am Ende steht je Aufgabe, ob sie gelandet ist, einen Konflikt hat, offen ist oder gescheitert ist, dazu die Auslastung. Der Exit-Code ist ungleich 0, wenn nicht alles gelandet ist. Offene Aufgaben kommen beim nächsten `agento` als angehaltene Agenten zurück.
+- In der Oberfläche füllt der Scheduler freie Plätze, zuerst mit dem geöffneten Agenten, dann nach Nummer. Ein Agent startet, wenn er eine wartende Aufgabe hat, nicht angehalten ist, nicht gerade übernimmt, der Server bereit ist und weniger als `workers` Agenten laufen.
+- Eine Regel gegen überlappende Dateien gibt es noch nicht, weil Aufgaben des Menschen keine `files` haben. Verschiedene Stellen derselben Datei führt der Dreiwegevergleich zusammen.
+- `workers` ist standardmäßig die doppelte Slotzahl, mindestens 2 und höchstens 8: Mehr Agenten als Slots halten das Modell beschäftigt, aber jeder kostet eine Kopie und einen Container. Ohne Container gilt 1.
+- `[exec]` steht in der Konfiguration des Benutzers. Die `agento.toml` eines Projekts darf die Werte nur senken, damit ein fremdes Repository die Maschine nicht überlastet.
+
+**Oberfläche**
+
+- Enter geht immer an den geöffneten Agenten, genau wie in 0.5: Während er arbeitet, kommt die Eingabe in seine Warteschlange.
+- Ein zweiter Agent entsteht nur ausdrücklich: `/new`, während der geöffnete Agent arbeitet oder offene Änderungen hat, oder `/new <Aufgabe>`. Ruht der geöffnete Agent, beginnt `/new` wie bisher ein neues Gespräch, `/resume` holt das alte zurück. Der Platzhalter der Eingabe nennt das Ziel, etwa „Kommt nach der laufenden Aufgabe dran“ oder „Weiter mit Agent 2“.
+- Die Ansicht „Aufgaben“ zeigt je Agent eine Kopfzeile mit Zustand und darunter seine Aufgaben. ↑↓ wählt einen Agenten, Enter öffnet ihn, Alt+1…9 öffnet direkt. Mit nur einem Agenten sieht alles aus wie in 0.5.
+- Verlauf, Änderungen, Aktivitätszeile und Warteliste zeigen den geöffneten Agenten. Was andere melden (fertig, Fehler, Konflikt), steht in höchstens zwei Zeilen über der Eingabe, bis man den Agenten öffnet.
+- Esc bricht nur den geöffneten Agenten ab. Strg+C bei leerer Eingabe beendet Agento erst beim zweiten Drücken, solange andere Agenten arbeiten.
+- `/close` schließt einen ruhenden Agenten und gibt Ordner und Container frei.
+- Die Statuszeile zeigt „3 arbeiten“ und die belegten Slots, sobald es mehr als einen Agenten oder Slot gibt.
+- `/model`, `/server` und `/tools` gehen nur, wenn kein Agent arbeitet. `/steps`, `/network` und `/container` gelten ab der nächsten Aufgabe bzw. dem nächsten Container.
+- Die Maus schaut zu, solange irgendein Agent arbeitet. Bei einem Konflikt zwinkert sie nicht.
+
+**Speichern und Wiederherstellen**
+
+- Je Ordner wie bisher. Das Gespräch wird während der Arbeit höchstens alle 2 s gespeichert, bei Eingabe, Ende und Beenden immer.
+- Beim Start kommen alle unfertigen Ordner, die kein anderer Prozess hält, als angehaltene Agenten zurück. Ihr Container startet erst, wenn sie weiterarbeiten.
+- Vor dem Schreiben ins Projekt merkt sich der Ordner Stand vorher und nachher. Endet Agento mitten in einer Übernahme, erkennt der nächste Start, ob alle Dateien der Übernahme schon den neuen Stand haben, und schließt sie dann ab. Andere Dateien dürfen sich inzwischen geändert haben, etwa durch einen anderen Agenten. In 0.5 entsteht dabei ein leerer Eintrag, und die Aufgabe lässt sich nicht mehr zurücknehmen.
+- Beim Beenden wartet Agento bis zu 3 s auf laufende Übernahmen und zeigt das an.
+- Kopien ruhender Ordner jenseits von `workers` löscht Agento beim Start, damit sich der Platz nicht füllt.
+
+**Zwei Agento-Prozesse** am selben Projekt sind erlaubt, die Projektsperre ordnet ihre Übernahmen. Jeder Prozess hat dann seine eigene Slot-Grenze; das erkennt Agento nicht, die README sagt es.
+
+**Abnahme**
+
+- Auslastung bei voller Last ist die in diesen Zeiten belegte Slotzeit geteilt durch Slots mal die Zeit, in der mindestens so viele Agenten liefen oder bereit waren wie Slots. Nur die Slotzeit dieser Zeiten zählt, sonst läge der Wert über 100 %, wenn Slots weiterarbeiten, während weniger Agenten bereit sind. Bereit ist ein Agent in seiner Agenten-Schleife, außer während ein Befehl auf seinen Platz wartet; Warten auf einen Slot oder den Server zählt mit. Der Wert über den ganzen Lauf steht daneben, dazu Tokens je Sekunde.
+- „Konfliktfrei“ heißt in 0.6: ohne Konflikt im Text. Ob Aufgaben zusammen bauen, prüft erst die Merge-Queue in Phase 3. Das Abnahmeskript lässt nach dem Landen trotzdem einmal Build und Tests im Projekt laufen.
+- Gemessen wird auf dem Testrechner mit Qwen 4 und einem Startbefehl mit `-np 2` oder mehr.
+
+**Tests**
+
+- Ein Fake-Modellserver für Tests nimmt Anfragen gleichzeitig an, wählt die Antwort nach Aufgabe und Schritt, beantwortet `/props` und zählt gleichzeitige Anfragen.
+- Der Abnahmetest läuft in CI auf Windows und Linux: `agento task` mit mehreren Aufgaben gegen den Fake, mit Kopien ohne Container über den Testschalter. Geprüft wird, dass alles landet, dass der Fake nie mehr gleichzeitige Anfragen sieht als Slots und diesen Höchstwert erreicht. Prozentwerte werden nicht geprüft, weil sie von der Zeit abhängen.
+- Die Oberfläche testet ein Skript im Pseudoterminal wie bei 0.5, einmal mit dem Fake und einmal mit dem echten Modell.
+
+**Einführung in Schritten.** Jeder Schritt hinterlässt ein lauffähiges Programm.
+
+1. **Sicher für mehrere:** Projektsperre, Bau- und `HOME`-Ordner je Kopie, einmalige Container-Schritte, Maschine bis zum Ende. Dazu die Korrekturen an 0.5: Abbruch mitten in der Übernahme, eindeutige Namen beim sicheren Schreiben, der Platzhalter für `.git` liegt in der Kopie.
+2. **Slots und Server:** Slotzahl von llama.cpp, Grenze am Endpunkt, Warten bei Serverausfall, Messung.
+3. **Warteschlange:** `[exec]`, Plätze für `shell`, Messung der Wartezeit.
+4. **Scheduler-Modul:** den Lauf einer Aufgabe, den es heute in Oberfläche und `agento task` je einmal gibt, zusammenführen, ohne neues Verhalten.
+5. **`agento task "A" "B" "C"`:** Damit ist die Abnahme erfüllt, und diese Version ließe sich schon ausliefern.
+6. **Oberfläche, Teil 1:** Zustand eines Agenten in eine eigene Struktur und Datei, mit genau einem Agenten und ohne neues Verhalten. Dabei wird `ui.rs` aufgeteilt.
+7. **Oberfläche, Teil 2:** mehrere Agenten, Ansicht „Aufgaben“, Meldungen, `/close`.
+8. README, Abnahme auf dem Testrechner, Release 0.6.0.
+
+**Bewusst später:** `agento probe` und mehrere Endpunkte (0.7); `graph.json`, `deps`, `files` und Versuchslimit (mit dem Planer); Ergebnis-Cache, Vorrang in der Warteschlange und Merge-Checks (mit der Merge-Queue); `agento status` und `agento log`; automatische Auflösung von Konflikten, sobald gezählt ist, wie oft sie vorkommen.
+
 ## 5. Bedienung
 
 ```
@@ -314,7 +425,7 @@ Der Freigabeschritt gilt für jeden Plan, auch für die Vorschläge des Maintain
 - Ist der Modellserver nicht erreichbar, versucht Agento es von selbst weiter.
 - Strg+O schaltet zwischen knapper Darstellung und allen Details um (Ausgaben, Gedanken des Modells).
 
-**Ausblick Phase 2:** Laufen mehrere Agenten, zeigt die Ansicht „Aufgaben" eine Zeile je Agent, und der Verlauf gilt für den ausgewählten.
+**Mehrere Agenten (0.6):** Die Ansicht „Aufgaben“ zeigt eine Zeile je Agent, und der Verlauf gilt für den geöffneten. Einzelheiten in Abschnitt 4.11.
 
 **Technik:** `crossterm` für Tastatur und Terminal, dazu ein eigener Zeichner, der nur geänderte Zeilen ausgibt. Ein UI-Framework wie ratatui brächte rund 30 weitere Pakete für eine Oberfläche, die nur aus farbigen Zeilen besteht. Der Agent meldet seine Arbeit als Ereignisse, die Oberfläche und `agento task` stellen sie nur dar.
 
@@ -356,9 +467,9 @@ image = "docker.io/library/rust:1"
 # runtime = "podman"    # "docker" oder "none"
 # network = true
 
-[exec]
-workers = 12            # mehr als die Summe der Slots
-heavy = 4               # gleichzeitige schwere Befehle
+[exec]                  # im Projekt nur zum Senken
+workers = 4             # Agenten gleichzeitig, Standard: doppelte Slotzahl
+heavy = 2               # gleichzeitige schwere Befehle
 
 [roles]                 # optional, sonst automatische Zuteilung
 # planner = "<Modellname>"
@@ -370,8 +481,8 @@ test_scoped = "cargo test -p {package}"
 lint = "cargo clippy -- -D warnings"
 
 [limits]
-attempts = 3
-steps_per_task = 40
+steps = 40              # Schritte je Aufgabe
+# attempts = 3          # Versuche je Aufgabe, ab Phase 3
 ```
 
 ## 6. Technische Umsetzung
@@ -435,7 +546,7 @@ Regeln für den Bau von Agento selbst:
 | Phase | Inhalt | Abnahmekriterium |
 |---|---|---|
 | 1 | Modell-Client mit beiden Tool-Modi, Tools, Worker-Loop, minimale CLI, automatische Prüfung auf Windows und Linux, Veröffentlichung über GitHub-Releases, `agento update` | Die Linux-Version wird von GitHub auf den Testrechner geladen, löst dort mit llama.cpp und Qwen 4 eine kleine Aufgabe in einem Testrepo und aktualisiert sich auf eine Folgeversion |
-| 2 | Gespeicherter Zustand, Aufgabengraph, Scheduler, Arbeitskopien, Container, Tool-Ausführung mit Warteschlangen und Zeitmessung, `agento probe` für Erkennung und Geschwindigkeit, mehrere Endpunkte | Mehrere unabhängige Aufgaben laufen parallel und landen konfliktfrei im Hauptbranch; die Modell-Slots sind dabei durchgehend ausgelastet |
+| 2 | Gespeicherter Zustand, Arbeitskopien und Container (0.4, 0.5); mehrere Agenten mit Scheduler, Warteschlange und Zeitmessung (0.6, Abschnitt 4.11); `agento probe` für Erkennung und Geschwindigkeit, mehrere Endpunkte (0.7) | Mehrere unabhängige Aufgaben laufen parallel und landen konfliktfrei im Projekt; die Modell-Slots sind dabei durchgehend ausgelastet |
 | 3 | Planer, Freigabe, Reviewer, Verifikation, Merge-Queue, Qualitätsmessung und automatische Rollenzuteilung | Ein Ziel wird geplant, freigegeben, umgesetzt, geprüft und integriert |
 | 4 | Projektprofil, Repo-Karte, Budgets, Maintainer | Agento arbeitet in einem fremden Repo und schlägt nachweisbare Vereinfachungen vor |
 | 5 | Self-Hosting, einstellbarer Autonomiegrad | Agento setzt eine eigene Erweiterung an sich selbst um |

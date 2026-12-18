@@ -4,6 +4,7 @@
 //! Git does the work, with a repository of its own next to the copy. The
 //! project's own repository is never changed, and a project needs none.
 
+use crate::worker::{Event, Wait};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,6 +12,9 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -24,6 +28,24 @@ const MAX_IGNORED_FILES: usize = 200;
 const MAX_OLD: u64 = 256 << 20;
 /// Steps that can be taken back.
 const MAX_UNDO: usize = 50;
+/// Times the changes are merged and written into the project before they
+/// stay in the copy.
+const ATTEMPTS: usize = 3;
+/// How often another Agento is asked whether it still has the project.
+const POLL: Duration = Duration::from_millis(75);
+
+/// The queue in this process for each project lock, by the path of its file.
+static QUEUES: Mutex<BTreeMap<PathBuf, Arc<Line>>> = Mutex::new(BTreeMap::new());
+
+/// The queue for a project lock in this process, and who holds the lock, so
+/// that those who wait can say for whom.
+#[derive(Default)]
+struct Line {
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// The number of the folder whose task has the turn. A watch, because
+    /// the holder changes while those further back still wait.
+    holder: tokio::sync::watch::Sender<Option<usize>>,
+}
 
 /// Never copied, even if the project forgets to ignore them.
 const JUNK: [&str; 4] = [".agento", "node_modules", ".venv", "__pycache__"];
@@ -42,6 +64,10 @@ pub struct Workspace {
     size: u64,
     /// Held as long as this exists, so that nobody else uses the folder.
     _lock: File,
+    /// How long this folder has waited for the project lock, in total.
+    waited: Mutex<Duration>,
+    /// Told when a task begins to wait for the project lock and when it has it.
+    watch: Option<Box<dyn Fn(Event) + Send + Sync>>,
 }
 
 /// What must survive the end of Agento. All strings are Git trees.
@@ -56,6 +82,24 @@ struct Saved {
     conflicts: Vec<String>,
     /// The project before and after each finished task.
     applied: Vec<(String, String)>,
+    /// The project before and after the changes that are being written into
+    /// it. If Agento ends halfway, the next start finds out which it has.
+    landing: Option<(String, String)>,
+}
+
+/// Proof that this task alone reads or changes the project, among all
+/// Agento processes on this computer. It ends when dropped.
+pub struct Held {
+    file: File,
+    _queue: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for Held {
+    /// Unlocked before the queue moves on, so that the next one finds the
+    /// file free. Closing alone may unlock it a little later.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -99,6 +143,7 @@ impl Workspace {
     /// one, or with `fresh` certainly not such a one.
     pub fn open(project: &Path, data: &Path, fresh: bool) -> Result<Self> {
         let home = data.join(name_of(project));
+        let mut size = None;
         let mut free = None;
         for number in 1..100 {
             let dir = home.join(number.to_string());
@@ -106,7 +151,7 @@ impl Workspace {
             if is_new && free.is_some() {
                 break;
             }
-            let Some(space) = Self::take(project, dir)? else {
+            let Some(space) = Self::take(project, dir, &mut size)? else {
                 continue;
             };
             let unfinished = space.is_open() || Self::is_unfinished(space.dir());
@@ -120,7 +165,9 @@ impl Workspace {
         free.ok_or_else(|| format!("In {} ist alles belegt.", home.display()))
     }
 
-    fn take(project: &Path, dir: PathBuf) -> Result<Option<Self>> {
+    /// The size of the project is found out once, and only for a folder that
+    /// is free, because that walks the whole project.
+    fn take(project: &Path, dir: PathBuf, size: &mut Option<u64>) -> Result<Option<Self>> {
         let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
         create_private(&dir).map_err(failed)?;
         let lock = File::create(dir.join("lock")).map_err(failed)?;
@@ -129,14 +176,20 @@ impl Workspace {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
         }
+        let size = match *size {
+            Some(size) => size,
+            None => *size.insert(check(project)?),
+        };
         let saved = std::fs::read(dir.join("workspace.json")).ok();
         let state = saved.and_then(|text| serde_json::from_slice(&text).ok());
         let mut space = Workspace {
             project: project.to_path_buf(),
             state: state.unwrap_or_default(),
             dir,
-            size: check(project)?,
+            size,
             _lock: lock,
+            waited: Mutex::default(),
+            watch: None,
         };
         space.set_up()?;
         Ok(Some(space))
@@ -169,9 +222,80 @@ impl Workspace {
         Ok(())
     }
 
+    /// All folders of the project with unfinished work that nobody uses,
+    /// such as those of tasks that `agento task` has left open. Folders that
+    /// this process holds are in use too.
+    pub fn unfinished(project: &Path, data: &Path) -> Vec<Self> {
+        let home = data.join(name_of(project));
+        let mut size = None;
+        let mut found = Vec::new();
+        for number in 1..100 {
+            let dir = home.join(number.to_string());
+            let open = Self::rests(&dir) == Some(false);
+            if !open && !Self::is_unfinished(&dir) {
+                continue;
+            }
+            if let Ok(Some(space)) = Self::take(project, dir, &mut size) {
+                if space.is_open() || Self::is_unfinished(space.dir()) {
+                    found.push(space);
+                }
+            }
+        }
+        found
+    }
+
+    /// Deletes the copies of the folders that nobody uses and that hold no
+    /// unfinished work, except those of the first `keep`, which new agents
+    /// take first. A copy comes back with the next task; the repository
+    /// stays, so that finished tasks can still be taken back.
+    pub fn remove_spare_copies(project: &Path, data: &Path, keep: usize) {
+        let home = data.join(name_of(project));
+        let mut kept = 0;
+        for number in 1..100 {
+            let dir = home.join(number.to_string());
+            let lock = File::options().write(true).open(dir.join("lock"));
+            // Held by somebody, or no folder at all.
+            let Some(_lock) = lock.ok().filter(|lock| lock.try_lock().is_ok()) else {
+                continue;
+            };
+            if Self::rests(&dir) == Some(false) || Self::is_unfinished(&dir) {
+                continue;
+            }
+            if kept < keep {
+                kept += 1;
+                continue;
+            }
+            remove_copy(&dir);
+        }
+    }
+
+    /// Whether a folder has no open task, or nothing if it has no state.
+    fn rests(dir: &Path) -> Option<bool> {
+        let text = std::fs::read(dir.join("workspace.json")).ok()?;
+        let state: Saved = serde_json::from_slice(&text).ok()?;
+        Some(state.base.is_none() || !state.in_copy)
+    }
+
     /// The folder for everything that belongs to this workspace.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The number of the folder, which stays the same over restarts.
+    pub fn number(&self) -> Option<usize> {
+        self.dir.file_name()?.to_str()?.parse().ok()
+    }
+
+    /// Tells `watch` when a task begins to wait for the project lock, and
+    /// when it has it.
+    pub fn watch(&mut self, watch: impl Fn(Event) + Send + Sync + 'static) {
+        self.watch = Some(Box::new(watch));
+    }
+
+    fn tell(&self, event: Event) {
+        if let Some(watch) = &self.watch {
+            watch(event);
+        }
     }
 
     /// Whether somebody wants to carry on here later.
@@ -192,6 +316,31 @@ impl Workspace {
         self.dir.join("copy")
     }
 
+    /// Forgets the finished tasks, so that a new agent in this folder never
+    /// takes back the work of an earlier one.
+    pub fn forget(&mut self) -> Result<()> {
+        self.state.applied.clear();
+        self.save()
+    }
+
+    /// Deletes the copy of an agent that is closed, so that it takes no room.
+    /// The next task makes a new one; the conversation stays.
+    pub fn remove_copy(&self) {
+        remove_copy(&self.dir);
+    }
+
+    /// The folder with the folders of all projects, in which `open` finds
+    /// another one for this project.
+    pub fn data(&self) -> &Path {
+        // The folder is <data>/<project>/<number>.
+        self.dir.ancestors().nth(2).unwrap_or(&self.dir)
+    }
+
+    /// How long this folder has waited for the project lock so far.
+    pub fn waited(&self) -> Duration {
+        *self.waited.lock().unwrap()
+    }
+
     /// Whether there are changes that the project does not have yet.
     pub fn is_open(&self) -> bool {
         self.state.base.is_some() && self.state.in_copy
@@ -201,7 +350,7 @@ impl Workspace {
     /// continued where it is.
     pub async fn begin(&mut self, in_copy: bool) -> Result<PathBuf> {
         if !self.is_open() {
-            let base = self.snapshot(Side::Project).await?;
+            let base = self.read_project().await?;
             if in_copy {
                 self.reset_copy(&base).await?;
             }
@@ -220,12 +369,99 @@ impl Workspace {
     pub async fn warm_up(&mut self, in_copy: bool) {
         if !self.is_open() {
             let _ = self.tidy().await;
-            if let Ok(tree) = self.snapshot(Side::Project).await {
+            if let Ok(tree) = self.read_project().await {
                 if in_copy {
                     let _ = self.reset_copy(&tree).await;
                 }
             }
         }
+    }
+
+    /// The project for the start of a task. The lock is free again for the
+    /// copying that follows.
+    async fn read_project(&self) -> Result<String> {
+        let held = self.lock_project().await?;
+        self.project_tree(&held).await
+    }
+
+    /// Waits until this task alone may read or change the project: first in
+    /// line in this process, then against other processes.
+    async fn lock_project(&self) -> Result<Held> {
+        let started = Instant::now();
+        let path = self.lock_path();
+        let line = QUEUES
+            .lock()
+            .unwrap()
+            .entry(path.clone())
+            .or_default()
+            .clone();
+        let mut waits = false;
+        let queue = match line.turn.clone().try_lock_owned() {
+            Ok(queue) => queue,
+            Err(_) => {
+                waits = true;
+                self.wait_for_turn(&line).await
+            }
+        };
+        line.holder.send_replace(self.number());
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        let file = File::create(&path).map_err(failed)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                // Waiting on the file would block a thread of the runtime.
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    // Another process, whose agents nobody here knows.
+                    if !std::mem::replace(&mut waits, true) {
+                        self.tell(Event::Waiting(Wait::Landing(None)));
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
+            }
+        }
+        *self.waited.lock().unwrap() += started.elapsed();
+        if waits {
+            self.tell(Event::Waited);
+        }
+        Ok(Held {
+            file,
+            _queue: queue,
+        })
+    }
+
+    /// Waits for the turn in this process, and tells again each time
+    /// another task gets it, as the queue may be long.
+    async fn wait_for_turn(&self, line: &Line) -> tokio::sync::OwnedMutexGuard<()> {
+        let mut holder = line.holder.subscribe();
+        let turn = line.turn.clone().lock_owned();
+        tokio::pin!(turn);
+        let mut told = None;
+        loop {
+            let now = *holder.borrow_and_update();
+            if told != Some(now) {
+                told = Some(now);
+                self.tell(Event::Waiting(Wait::Landing(now)));
+            }
+            tokio::select! {
+                biased;
+                queue = &mut turn => return queue,
+                _ = holder.changed() => {}
+            }
+        }
+    }
+
+    /// Named after the real path, so that every way of writing the project
+    /// gets the same lock, while its folders keep the names they had in 0.5.
+    fn lock_path(&self) -> PathBuf {
+        let real = std::fs::canonicalize(&self.project).unwrap_or_else(|_| self.project.clone());
+        self.data().join(format!("{}.lock", name_of(&real)))
+    }
+
+    /// The project as it is. Only the holder of the lock may look, so that
+    /// nobody reads it halfway through the changes of another task.
+    async fn project_tree(&self, _held: &Held) -> Result<String> {
+        self.snapshot(Side::Project).await
     }
 
     /// Every version of every file stays in the repository. Once that is too
@@ -275,7 +511,8 @@ impl Workspace {
             return Ok(nothing);
         };
         if !self.state.in_copy {
-            let after = self.snapshot(Side::Project).await?;
+            let held = self.lock_project().await?;
+            let after = self.project_tree(&held).await?;
             if after == base {
                 self.close()?;
                 return Ok(nothing);
@@ -283,8 +520,9 @@ impl Workspace {
             return self.settle(base, after).await;
         }
         let pending = self.pending().await?;
-        if pending.files.is_empty() {
-            return Ok(nothing);
+        // Nothing, or what an Agento that ended halfway has written.
+        if pending.place == Place::Project {
+            return Ok(pending);
         }
         let copy = self.copy();
         self.state
@@ -298,11 +536,12 @@ impl Workspace {
             });
         }
         let after = self.snapshot(Side::Copy).await?;
-        let merged = self.merge(&base, &after).await?;
+        let held = self.lock_project().await?;
+        let merged = self.land(&held, &base, &after, true).await?;
         if merged.conflicts.is_empty() {
-            self.update_project(&merged).await?;
             return self.settle(merged.before, merged.after).await;
         }
+        drop(held);
         // The copy gets everything, so that the agent can sort it out.
         self.reset_copy(&merged.after).await?;
         let files = self.changes(&merged.before, &merged.after).await?;
@@ -327,6 +566,7 @@ impl Workspace {
         self.state.applied.push((before, after));
         let extra = self.state.applied.len().saturating_sub(MAX_UNDO);
         self.state.applied.drain(..extra);
+        self.state.landing = None;
         self.close()?;
         Ok(Outcome {
             files,
@@ -334,9 +574,45 @@ impl Workspace {
         })
     }
 
+    /// Merges a step into the project and writes the result. Git refuses to
+    /// write if a file has changed since, such as one the user has just
+    /// saved; then it merges again. With `keep`, it notes beforehand what it
+    /// writes, so that the next start can finish a landing that was cut
+    /// short. With conflicts, nothing is written.
+    async fn land(&mut self, held: &Held, base: &str, theirs: &str, keep: bool) -> Result<Merged> {
+        let mut attempt = 1;
+        loop {
+            let merged = self.merge(held, base, theirs).await?;
+            if !merged.conflicts.is_empty() {
+                // A note from a refused attempt is no longer true.
+                self.state.landing = None;
+                return Ok(merged);
+            }
+            if keep {
+                self.state.landing = Some((merged.before.clone(), merged.after.clone()));
+                self.save()?;
+            }
+            match self.update_project(held, &merged).await {
+                Ok(()) => return Ok(merged),
+                Err(e) if attempt == ATTEMPTS => return Err(e),
+                Err(_) => attempt += 1,
+            }
+        }
+    }
+
     /// What the open task has changed in the copy. Ends it if that is
-    /// nothing.
+    /// nothing, or if an Agento that ended while writing the changes into
+    /// the project got them all there.
     pub async fn pending(&mut self) -> Result<Outcome> {
+        if let Some((before, after)) = self.state.landing.clone() {
+            let held = self.lock_project().await?;
+            let now = self.project_tree(&held).await?;
+            if self.has_arrived(&before, &after, &now).await? {
+                return self.settle(before, after).await;
+            }
+            self.state.landing = None;
+            self.save()?;
+        }
         let mut outcome = Outcome {
             files: Vec::new(),
             place: Place::Project,
@@ -356,6 +632,15 @@ impl Workspace {
         Ok(outcome)
     }
 
+    /// Whether every file of the step from `before` to `after` is in the
+    /// project as `after` has it. Other files may have changed meanwhile,
+    /// such as those another agent has brought in.
+    async fn has_arrived(&self, before: &str, after: &str, now: &str) -> Result<bool> {
+        let step = self.compare(before, after).await?;
+        let since = self.compare(after, now).await?;
+        Ok(step.keys().all(|name| !since.contains_key(name)))
+    }
+
     /// The same as a diff; nothing if the project has all changes.
     pub async fn diff(&self) -> Result<Option<String>> {
         let Some(base) = self.state.base.as_ref().filter(|_| self.state.in_copy) else {
@@ -373,7 +658,8 @@ impl Workspace {
     /// places since.
     pub async fn undo(&mut self) -> Result<Option<Outcome>> {
         let mut pending = self.pending().await?;
-        if !pending.files.is_empty() {
+        // A landing that was cut short is finished now and taken back below.
+        if pending.place != Place::Project {
             pending.place = Place::Copy;
             self.close()?;
             return Ok(Some(pending));
@@ -381,7 +667,8 @@ impl Workspace {
         let Some((before, after)) = self.state.applied.last().cloned() else {
             return Ok(None);
         };
-        let merged = self.merge(&after, &before).await?;
+        let held = self.lock_project().await?;
+        let merged = self.land(&held, &after, &before, false).await?;
         let files = self.changes(&before, &after).await?;
         if !merged.conflicts.is_empty() {
             return Ok(Some(Outcome {
@@ -389,7 +676,6 @@ impl Workspace {
                 place: Place::Conflict(merged.conflicts),
             }));
         }
-        self.update_project(&merged).await?;
         self.state.applied.pop();
         self.save()?;
         Ok(Some(Outcome {
@@ -503,8 +789,8 @@ impl Workspace {
     }
 
     /// Puts the step from `base` to `theirs` on top of the project.
-    async fn merge(&self, base: &str, theirs: &str) -> Result<Merged> {
-        let before = self.snapshot(Side::Project).await?;
+    async fn merge(&self, held: &Held, base: &str, theirs: &str) -> Result<Merged> {
+        let before = self.project_tree(held).await?;
         let wanted = self.compare(base, theirs).await?;
         let mut ours = self.compare(base, &before).await?;
         let mut conflicts = Vec::new();
@@ -569,7 +855,7 @@ impl Workspace {
         };
         let mut paths = Vec::new();
         for (label, entry) in [
-            ("user", Some(ours)),
+            ("project", Some(ours)),
             ("before", base.as_ref()),
             ("agent", Some(theirs)),
         ] {
@@ -584,7 +870,7 @@ impl Workspace {
             std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
             paths.push(path.to_string_lossy().into_owned());
         }
-        let labels = ["-L", "user", "-L", "before", "-L", "agent"];
+        let labels = ["-L", "project", "-L", "before", "-L", "agent"];
         let files: Vec<&str> = paths.iter().map(String::as_str).collect();
         let args = [&["merge-file", "-p"][..], &labels, &files].concat();
         let output = self.run(Side::Merge, &args, b"").await?;
@@ -605,7 +891,7 @@ impl Workspace {
 
     /// Writes the changed files into the project. Git refuses, without
     /// changing anything, if one of them is no longer as it was.
-    async fn update_project(&self, merged: &Merged) -> Result<()> {
+    async fn update_project(&self, _held: &Held, merged: &Merged) -> Result<()> {
         let args = ["read-tree", "-m", "-u", &merged.before, &merged.after];
         self.git(Side::Project, &args, b"").await.map(|_| ())
     }
@@ -791,12 +1077,45 @@ pub fn name_of(project: &Path) -> String {
     format!("agento-{name}-{hash}")
 }
 
-/// Replaces a file in one go, so that it is never half written.
+/// Replaces a file in one go, so that it is never half written. Every call
+/// writes a file of its own first, because others may write at the same time.
 pub fn write_safely(path: &Path, content: &[u8]) -> Result<()> {
-    let new = path.with_extension("new");
-    std::fs::write(&new, content)
-        .and_then(|()| std::fs::rename(&new, path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
+    let number = WRITES.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}-{number}.new", std::process::id()));
+    let new = path.with_file_name(name);
+    let result = std::fs::write(&new, content).and_then(|()| replace(&new, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    result.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Windows refuses for a moment to replace a file that somebody else is
+/// replacing or reading at the same time.
+fn replace(new: &Path, path: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(new, path) {
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && tries < 5 =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Deletes the copy in a folder and Git's list of its files, which the next
+/// task makes anew.
+fn remove_copy(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("copy.index"));
+    let _ = std::fs::remove_dir_all(dir.join("copy"));
 }
 
 /// The copies may contain what other users must not read.
@@ -808,11 +1127,13 @@ fn create_private(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-/// Whether a file still contains both versions of a place.
+/// Whether a file still contains both versions of a place. The side of
+/// the project was called `user` up to 0.5, and its conflicts may still be
+/// open.
 fn has_markers(path: &Path) -> bool {
     let content = std::fs::read(path).unwrap_or_default();
     let mut lines = content.split(|b| *b == b'\n');
-    lines.any(|line| line.trim_ascii_end() == b"<<<<<<< user")
+    lines.any(|line| matches!(line.trim_ascii_end(), b"<<<<<<< project" | b"<<<<<<< user"))
 }
 
 const NESTED: &str =
@@ -856,6 +1177,7 @@ mod tests {
     use super::*;
     use crate::tools::temp_project;
     use std::io::Read;
+    use std::sync::atomic::AtomicBool;
 
     struct Test {
         project: PathBuf,
@@ -880,6 +1202,12 @@ mod tests {
 
         fn copy(&self, name: &str) -> String {
             std::fs::read_to_string(self.space.copy().join(name)).unwrap_or("-".into())
+        }
+
+        /// Another agent at the same project, with a folder of its own.
+        fn agent(&self) -> Workspace {
+            let data = self.project.parent().unwrap().join("data");
+            Workspace::open(&self.project, &data, true).unwrap()
         }
     }
 
@@ -984,7 +1312,7 @@ mod tests {
         );
         let both = t.copy("a.txt");
         assert!(
-            both.contains("<<<<<<< user\nuser\n") && both.contains("agent\n>>>>>>> agent"),
+            both.contains("<<<<<<< project\nuser\n") && both.contains("agent\n>>>>>>> agent"),
             "{both}"
         );
         assert_eq!(
@@ -1216,5 +1544,363 @@ mod tests {
         assert_eq!(names(&t.space.finish().await.unwrap()), ["a.txt +1 -1"]);
         t.space.undo().await.unwrap().unwrap();
         assert_eq!(t.project("a.txt"), "1\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_copies_of_one_project_land_at_the_same_time() {
+        let t = Test::new("space-together", &[("a.txt", "a\n")]);
+        let (mut one, mut two) = (t.agent(), t.agent());
+        for (space, name) in [(&mut one, "one.txt"), (&mut two, "two.txt")] {
+            let dir = space.begin(true).await.unwrap();
+            write(&dir.join(name), "new\n");
+        }
+        let (first, second) = tokio::join!(one.finish(), two.finish());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(
+            (names(&first), first.place),
+            (vec!["one.txt +1 -0".into()], Place::Project)
+        );
+        assert_eq!(
+            (names(&second), second.place),
+            (vec!["two.txt +1 -0".into()], Place::Project)
+        );
+        assert_eq!(
+            (t.project("one.txt"), t.project("two.txt")),
+            ("new\n".into(), "new\n".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_lines_changed_by_two_tasks_stop_the_later_one() {
+        let t = Test::new("space-rivals", &[("a.txt", "1\n")]);
+        let (mut one, mut two) = (t.agent(), t.agent());
+        for (space, content) in [(&mut one, "one\n"), (&mut two, "two\n")] {
+            let dir = space.begin(true).await.unwrap();
+            write(&dir.join("a.txt"), content);
+        }
+        assert_eq!(one.finish().await.unwrap().place, Place::Project);
+        let outcome = two.finish().await.unwrap();
+        assert_eq!(outcome.place, Place::Conflict(vec!["a.txt".into()]));
+        assert_eq!(t.project("a.txt"), "one\n");
+        assert!(two.is_open() && has_markers(&two.copy().join("a.txt")));
+    }
+
+    #[test]
+    fn open_conflicts_of_0_5_are_still_recognised() {
+        let root = temp_project("space-markers");
+        let file = root.join("a.txt");
+        for (head, marked) in [("project", true), ("user", true), ("agent", false)] {
+            write(
+                &file,
+                &format!("<<<<<<< {head}\n1\n=======\n2\n>>>>>>> agent\n"),
+            );
+            assert_eq!(has_markers(&file), marked, "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_earlier_task_can_be_taken_back_after_a_later_one_landed() {
+        let t = Test::new("space-order", &[("a.txt", "a\n")]);
+        let (mut one, mut two) = (t.agent(), t.agent());
+        for (space, name) in [(&mut one, "one.txt"), (&mut two, "two.txt")] {
+            let dir = space.begin(true).await.unwrap();
+            write(&dir.join(name), "new\n");
+        }
+        one.finish().await.unwrap();
+        two.finish().await.unwrap();
+        let undone = one.undo().await.unwrap().unwrap();
+        assert_eq!(
+            (names(&undone), undone.place),
+            (vec!["one.txt +1 -0".into()], Place::Project)
+        );
+        assert_eq!(
+            (t.project("one.txt"), t.project("two.txt")),
+            ("-".into(), "new\n".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_landing_cut_short_is_finished_on_the_next_start() {
+        let mut t = Test::new("space-cut", &[("a.txt", "1\n")]);
+        let dir = t.space.begin(true).await.unwrap();
+        write(&dir.join("a.txt"), "2\n");
+        // What `finish` does until Agento is killed.
+        let base = t.space.state.base.clone().unwrap();
+        let after = t.space.snapshot(Side::Copy).await.unwrap();
+        let held = t.space.lock_project().await.unwrap();
+        let merged = t.space.merge(&held, &base, &after).await.unwrap();
+        let step = (merged.before.clone(), merged.after.clone());
+        t.space.state.landing = Some(step.clone());
+        t.space.save().unwrap();
+        t.space.update_project(&held, &merged).await.unwrap();
+        drop(held);
+        assert_eq!(t.project("a.txt"), "2\n");
+        let Test { project, space } = t;
+        drop(space);
+
+        let data = project.parent().unwrap().join("data");
+        // Processes that other tests are just starting hold the lock too.
+        let space = loop {
+            let space = Workspace::open(&project, &data, false).unwrap();
+            if space.is_open() {
+                break space;
+            }
+            drop(space);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let mut t = Test { project, space };
+        let outcome = t.space.pending().await.unwrap();
+        assert_eq!(
+            (names(&outcome), outcome.place),
+            (vec!["a.txt +1 -1".into()], Place::Project)
+        );
+        assert!(!t.space.is_open() && t.space.state.landing.is_none());
+        assert_eq!(t.space.state.applied.last(), Some(&step));
+        t.space.undo().await.unwrap().unwrap();
+        assert_eq!(t.project("a.txt"), "1\n");
+    }
+
+    #[tokio::test]
+    async fn a_landing_cut_short_counts_although_others_landed_since() {
+        let mut t = Test::new("space-cut-others", &[("a.txt", "1\n"), ("b.txt", "b\n")]);
+        let dir = t.space.begin(true).await.unwrap();
+        write(&dir.join("a.txt"), "2\n");
+        let base = t.space.state.base.clone().unwrap();
+        let after = t.space.snapshot(Side::Copy).await.unwrap();
+        let held = t.space.lock_project().await.unwrap();
+        let merged = t.space.merge(&held, &base, &after).await.unwrap();
+        let step = (merged.before.clone(), merged.after.clone());
+        t.space.state.landing = Some(step.clone());
+        t.space.update_project(&held, &merged).await.unwrap();
+        drop(held);
+        // Another agent brings in its change before this one starts again.
+        write(&t.project.join("b.txt"), "other\n");
+
+        let outcome = t.space.pending().await.unwrap();
+        assert_eq!(outcome.place, Place::Project);
+        assert_eq!(t.space.state.applied.last(), Some(&step));
+        t.space.undo().await.unwrap().unwrap();
+        assert_eq!(
+            (t.project("a.txt"), t.project("b.txt")),
+            ("1\n".into(), "other\n".into())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_task_waits_for_the_project_lock() {
+        let t = Test::new("space-wait", &[("a.txt", "a\n")]);
+        let mut two = t.agent();
+        // Those who wait say for whom, as far as this process knows.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let seen = told.clone();
+        two.watch(move |event| {
+            let text = match event {
+                Event::Waiting(Wait::Landing(holder)) => format!("{holder:?}"),
+                Event::Waited => "Waited".into(),
+                _ => return,
+            };
+            seen.lock().unwrap().push(text);
+        });
+        // Until the task has told so many times.
+        let heard = |times: usize| {
+            let told = told.clone();
+            async move {
+                while told.lock().unwrap().len() < times {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        // In this process.
+        let dir = two.begin(true).await.unwrap();
+        write(&dir.join("two.txt"), "new\n");
+        let held = t.space.lock_project().await.unwrap();
+        let release = async {
+            heard(1).await;
+            assert_eq!(t.project("two.txt"), "-");
+            drop(held);
+        };
+        let (outcome, ()) = tokio::join!(two.finish(), release);
+        assert_eq!(outcome.unwrap().place, Place::Project);
+        assert_eq!(t.project("two.txt"), "new\n");
+
+        // From another process, which only the file tells.
+        let dir = two.begin(true).await.unwrap();
+        write(&dir.join("three.txt"), "new\n");
+        let file = File::create(t.space.lock_path()).unwrap();
+        file.try_lock().unwrap();
+        let release = async {
+            heard(3).await;
+            assert_eq!(t.project("three.txt"), "-");
+            drop(file);
+        };
+        let (outcome, ()) = tokio::join!(two.finish(), release);
+        assert_eq!(outcome.unwrap().place, Place::Project);
+        assert_eq!(t.project("three.txt"), "new\n");
+        let holder = format!("{:?}", t.space.number());
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told, [&*holder, "Waited", "None", "Waited"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn those_further_back_hear_when_the_holder_changes() {
+        let t = Test::new("space-chain", &[("a.txt", "a\n")]);
+        let (mut two, mut three) = (t.agent(), t.agent());
+        let queued = Arc::new(AtomicBool::new(false));
+        let waits = queued.clone();
+        two.watch(move |_| waits.store(true, Ordering::SeqCst));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let seen = told.clone();
+        three.watch(move |event| {
+            let text = match event {
+                Event::Waiting(Wait::Landing(holder)) => format!("{holder:?}"),
+                Event::Waited => "Waited".into(),
+                _ => return,
+            };
+            seen.lock().unwrap().push(text);
+        });
+        let heard = |times: usize| {
+            let told = told.clone();
+            async move {
+                while told.lock().unwrap().len() < times {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        let held = t.space.lock_project().await.unwrap();
+        let second = async {
+            let held = two.lock_project().await.unwrap();
+            // Three names two while two has the turn; bounded, so that
+            // silence fails the test instead of hanging it.
+            let _ = tokio::time::timeout(Duration::from_secs(5), heard(2)).await;
+            drop(held);
+        };
+        let third = async {
+            // Behind two in the queue.
+            while !queued.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let held = three.lock_project().await.unwrap();
+            drop(held);
+        };
+        let release = async {
+            heard(1).await;
+            drop(held);
+        };
+        tokio::join!(second, third, release);
+        let name = |space: &Workspace| format!("{:?}", space.number());
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told, [name(&t.space), name(&two), "Waited".into()]);
+    }
+
+    #[tokio::test]
+    async fn unfinished_folders_that_nobody_holds_are_found() {
+        let t = Test::new("space-unfinished", &[("a.txt", "a\n")]);
+        let data = t.project.parent().unwrap().join("data");
+        let mut open = t.agent();
+        open.begin(true).await.unwrap();
+        let marked = t.agent();
+        Workspace::set_unfinished(marked.dir(), true);
+        let resting = t.agent();
+        // Held, here or by another process, they are in use.
+        assert!(Workspace::unfinished(&t.project, &data).is_empty());
+        let mut wanted = [open.number(), marked.number()];
+        wanted.sort();
+        drop((open, marked, resting));
+        let mut numbers = Vec::new();
+        eventually(|| {
+            let found = Workspace::unfinished(&t.project, &data);
+            numbers = found.iter().map(Workspace::number).collect();
+            numbers.len() == 2
+        });
+        assert_eq!(numbers, wanted);
+    }
+
+    /// Repeats `attempt` until it succeeds: on Linux, processes that other
+    /// tests are just starting hold the locks of folders for a moment.
+    fn eventually(mut attempt: impl FnMut() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !attempt() {
+            assert!(Instant::now() < limit, "never succeeded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn copies_of_resting_folders_beyond_those_kept_are_deleted() {
+        let t = Test::new("space-spare", &[("a.txt", "a\n")]);
+        let data = t.project.parent().unwrap().join("data");
+        let mut resting = Vec::new();
+        for _ in 0..3 {
+            let mut space = t.agent();
+            space.begin(true).await.unwrap();
+            space.finish().await.unwrap();
+            resting.push(space);
+        }
+        let copies: Vec<PathBuf> = resting.iter().map(Workspace::copy).collect();
+        let mut open = t.agent();
+        open.begin(true).await.unwrap();
+        let unfinished = open.copy();
+        drop((resting, open));
+        eventually(|| {
+            Workspace::remove_spare_copies(&t.project, &data, 1);
+            !copies[1].exists() && !copies[2].exists()
+        });
+        assert!(copies[0].join("a.txt").exists());
+        assert!(unfinished.join("a.txt").exists());
+        // Held by this test, so it stays too.
+        assert!(t.space.copy().exists());
+        // The next task in such a folder makes a new copy.
+        let mut others = Vec::new();
+        let mut again = loop {
+            let space = t.agent();
+            if space.copy() == copies[1] {
+                break space;
+            }
+            assert!(others.len() < 50);
+            others.push(space);
+        };
+        again.begin(true).await.unwrap();
+        let copied = std::fs::read_to_string(copies[1].join("a.txt")).unwrap();
+        assert_eq!(copied, "a\n");
+    }
+
+    #[test]
+    fn many_threads_can_write_one_file_safely() {
+        let root = temp_project("space-write");
+        let path = root.join("session.json");
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for step in 0..50 {
+                        write_safely(&path, format!("{writer} {step}").as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut written = (0..8).flat_map(|w| (0..50).map(move |s| format!("{w} {s}")));
+        assert!(written.any(|content| content == text), "{text}");
+        // Nothing is left behind.
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn every_spelling_of_a_project_shares_one_lock() {
+        let root = temp_project("space-lock");
+        let (data, project, other) = (root.join("data"), root.join("project"), root.join("other"));
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let lock = |path: PathBuf| Workspace::open(&path, &data, false).unwrap().lock_path();
+        let path = lock(project.clone());
+        assert_eq!(path.parent(), Some(&*data));
+        assert_eq!(lock(project.join(".")), path);
+        assert_eq!(lock(project.join("sub").join("..")), path);
+        assert_ne!(lock(other), path);
     }
 }

@@ -1,5 +1,6 @@
 use crate::config::Limits;
 use crate::sandbox::{self, Guard, Sandbox};
+use crate::scheduler::{Demand, Presence};
 use crate::tree::Tree;
 use ignore::WalkBuilder;
 use regex::Regex;
@@ -9,9 +10,10 @@ use std::fmt::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const MAX_MATCHES: usize = 50;
 const MAX_SEARCH_FILE: u64 = 1_000_000;
@@ -27,6 +29,32 @@ pub struct Tools {
     sandbox: Mutex<Option<Arc<Sandbox>>>,
     shell_timeout: u64,
     max_out: usize,
+    /// Places for shell commands, shared by all agents of the process, so
+    /// that builds at the same time do not slow each other down. Without
+    /// it, commands never wait.
+    queue: Option<Arc<Semaphore>>,
+    /// How long commands have waited for a place, in total.
+    waited: Mutex<Duration>,
+    /// Where the agent counts as running or ready, if anywhere.
+    demand: Option<Arc<Demand>>,
+}
+
+/// How many shell commands can run at once without slowing each other down
+/// much: a quarter of the CPUs and of the memory in GiB that containers get,
+/// from 1 to 8. Without an answer from the runtime, a quarter of the CPUs of
+/// this computer, where commands then run.
+pub async fn heavy(sandbox: Option<&Sandbox>) -> usize {
+    let capacity = match sandbox {
+        Some(sandbox) => sandbox.capacity().await,
+        None => None,
+    };
+    match capacity {
+        Some((cpus, memory)) => (cpus as u64 / 4).min((memory >> 30) / 4).clamp(1, 8) as usize,
+        None => {
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            (cpus / 4).max(1)
+        }
+    }
 }
 
 /// Tool list in OpenAI format. Kept short: it is part of every request.
@@ -108,7 +136,32 @@ impl Tools {
             sandbox: Mutex::new(sandbox),
             shell_timeout: limits.shell_timeout,
             max_out: limits.output_chars,
+            queue: None,
+            waited: Mutex::default(),
+            demand: None,
         }
+    }
+
+    /// Lets shell commands wait for a place in the queue.
+    pub fn queue(mut self, queue: Arc<Semaphore>) -> Self {
+        self.queue = Some(queue);
+        self
+    }
+
+    /// Counts the agent in the demand for the model while it works.
+    pub fn track(mut self, demand: Arc<Demand>) -> Self {
+        self.demand = Some(demand);
+        self
+    }
+
+    /// The agent counts as running or ready until the guard is dropped.
+    pub fn ready(&self) -> Option<Presence<'_>> {
+        self.demand.as_deref().map(Demand::enter)
+    }
+
+    /// How long commands have waited for a place so far.
+    pub fn waited(&self) -> Duration {
+        *self.waited.lock().unwrap()
     }
 
     fn root(&self) -> PathBuf {
@@ -160,13 +213,25 @@ impl Tools {
 
     /// Never fails: errors come back as text so the model can correct itself.
     pub async fn run(&self, name: &str, args: &Result<Value, String>) -> String {
+        self.run_with(name, args, &|_| {}).await
+    }
+
+    /// Like `run`; `waiting` is told with true when a command has to wait
+    /// for a place, and with false once it has one. Only then, once the
+    /// container is ready, is it known.
+    pub async fn run_with(
+        &self,
+        name: &str,
+        args: &Result<Value, String>,
+        waiting: &(dyn Fn(bool) + Sync),
+    ) -> String {
         let result = match (name, args) {
             (_, Err(e)) => Err(e.clone()),
             ("read", Ok(a)) => self.read(a),
             ("write", Ok(a)) => self.write(a),
             ("edit", Ok(a)) => self.edit(a),
             ("search", Ok(a)) => self.search(a),
-            ("shell", Ok(a)) => self.shell(a).await,
+            ("shell", Ok(a)) => self.shell(a, waiting).await,
             (other, Ok(_)) => Err(format!(
                 "unknown tool '{other}'; available: read, write, edit, search, shell, done"
             )),
@@ -379,7 +444,23 @@ impl Tools {
         Ok(out)
     }
 
-    async fn shell(&self, args: &Value) -> ToolResult {
+    /// Waits for a place for a shell command, which is kept until dropped.
+    /// A wait that is dropped leaves the queue.
+    async fn place(&self, waiting: &(dyn Fn(bool) + Sync)) -> Option<SemaphorePermit<'_>> {
+        let queue = self.queue.as_ref()?;
+        if let Ok(place) = queue.try_acquire() {
+            return Some(place);
+        }
+        waiting(true);
+        let started = Instant::now();
+        let _away = self.demand.as_deref().map(Demand::leave);
+        let place = queue.acquire().await.ok();
+        *self.waited.lock().unwrap() += started.elapsed();
+        waiting(false);
+        place
+    }
+
+    async fn shell(&self, args: &Value, waiting: &(dyn Fn(bool) + Sync)) -> ToolResult {
         let command = text(args, "command")?;
         let secs = number(args, "timeout")
             .unwrap_or(self.shell_timeout)
@@ -392,6 +473,9 @@ impl Tools {
             })?,
             None => shell_command(command),
         };
+        // Only now, so that starting a container takes no place from others.
+        // The timeout begins after it, and the place is kept to the end.
+        let _place = self.place(waiting).await;
         cmd.current_dir(self.root())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -781,7 +865,7 @@ mod tests {
 
         std::fs::write(root.join("a.txt"), "ä\n").unwrap();
         let out = shell("cat a.txt; pwd; echo \"$HOME\"; echo b > b.txt; exit 3").await;
-        assert_eq!(out, "exit code 3\nä\n/work\n/var/tmp/home\n");
+        assert_eq!(out, "exit code 3\nä\n/work\n/var/tmp/agents/project\n");
         // The file belongs to the user and not to root.
         std::fs::write(root.join("b.txt"), "c\n").unwrap();
         assert_eq!(
@@ -867,6 +951,95 @@ mod tests {
         // As long as any descendant lives, the output stays open.
         assert!(started.elapsed() < Duration::from_millis(2500));
         assert!(out.contains("timeout") && out.contains("started"), "{out}");
+    }
+
+    /// A command that takes about `secs` seconds in the shell there is.
+    fn sleep(secs: u32) -> Result<Value, String> {
+        let command = if shell().1.contains("cmd") {
+            format!("ping -n {} 127.0.0.1 > nul", secs + 1)
+        } else {
+            format!("sleep {secs}")
+        };
+        Ok(json!({ "command": command }))
+    }
+
+    /// Tools of several agents with one place for commands between them.
+    fn queued<const N: usize>(name: &str) -> (Arc<Semaphore>, [Arc<Tools>; N]) {
+        let queue = Arc::new(Semaphore::new(1));
+        let agents =
+            std::array::from_fn(|i| Arc::new(tools(&format!("{name}-{i}")).queue(queue.clone())));
+        (queue, agents)
+    }
+
+    #[tokio::test]
+    async fn commands_wait_for_a_place() {
+        let (queue, [first, second]) = queued("queue");
+        let (told, long) = (std::sync::atomic::AtomicBool::new(false), sleep(1));
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let started = Instant::now();
+            let tell = |waits| {
+                told.fetch_or(waits, std::sync::atomic::Ordering::Relaxed);
+            };
+            let out = second.run_with("shell", &long, &tell).await;
+            (out, started.elapsed())
+        };
+        let (out, (later_out, elapsed)) = tokio::join!(first.run("shell", &long), later);
+        assert!(out.starts_with("exit code 0"), "{out}");
+        assert!(later_out.starts_with("exit code 0"), "{later_out}");
+        let waited = second.waited();
+        assert!(
+            told.into_inner() && waited > Duration::from_millis(400),
+            "{waited:?}"
+        );
+        assert_eq!(first.waited(), Duration::ZERO);
+        // What is left is the command's own time.
+        let own = elapsed - waited;
+        assert!(own >= Duration::from_secs(1), "{own:?}");
+        // Room for starting a shell on a busy Windows.
+        assert!(own < Duration::from_millis(2000), "{own:?}");
+        assert_eq!(queue.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_timeout_begins_with_the_place() {
+        let (_, [first, second]) = queued("queue-timeout");
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let args = json!({ "command": "echo ran", "timeout": 1 });
+            second.run("shell", &Ok(args)).await
+        };
+        let long = sleep(2);
+        let (_, out) = tokio::join!(first.run("shell", &long), later);
+        assert!(second.waited() > Duration::from_secs(1));
+        assert!(
+            out.starts_with("exit code 0") && out.contains("ran"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_wait_leaves_the_queue() {
+        let (queue, [first, second, third]) = queued("queue-cancel");
+        let run = |tools: &Arc<Tools>, args: Result<Value, String>| {
+            let tools = tools.clone();
+            tokio::spawn(async move { tools.run("shell", &args).await })
+        };
+        let pause = || tokio::time::sleep(Duration::from_millis(200));
+        let running = run(&first, sleep(2));
+        pause().await;
+        let cancelled = run(&second, Ok(json!({ "command": "echo x > cancelled.txt" })));
+        pause().await;
+        let behind = run(&third, Ok(json!({ "command": "echo ok" })));
+        pause().await;
+        cancelled.abort();
+
+        let out = tokio::time::timeout(Duration::from_secs(20), behind).await;
+        let out = out.expect("the third command got no place").unwrap();
+        assert!(out.starts_with("exit code 0"), "{out}");
+        assert!(running.await.unwrap().starts_with("exit code 0"));
+        assert!(!second.root().join("cancelled.txt").exists());
+        assert_eq!(queue.available_permits(), 1);
     }
 
     #[test]
