@@ -243,17 +243,19 @@ fn status(app: &App) -> Row {
         }
         let (used, total) = model.slots().in_use();
         if several || total > 1 {
-            let working = match app.working() {
-                1 => "1 arbeitet".to_string(),
-                n => format!("{n} arbeiten"),
-            };
-            row.push(span(format!("  {working}"), Ink::Gold));
+            match app.working() {
+                0 => {}
+                1 => row.push(span("  1 arbeitet", Ink::Gold)),
+                n => row.push(span(format!("  {n} arbeiten"), Ink::Gold)),
+            }
             row.push(span(format!("  Slots {used}/{total}"), Ink::Cream));
         }
     }
     let note = match app.lane().tools.sandbox() {
         None => Some(("ohne Container".into(), Ink::Copper)),
         Some(sandbox) => match sandbox.state() {
+            // Its container starts with its first task.
+            sandbox::State::Busy(_) if app.lane().preparing.is_none() => None,
             sandbox::State::Busy(text) => Some((text, Ink::Gold)),
             sandbox::State::Failed => Some(("Container fehlt".into(), Ink::Red)),
             sandbox::State::Ready if sandbox.has_network() => {

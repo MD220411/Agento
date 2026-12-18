@@ -13,7 +13,7 @@
 **Du beschreibst eine Aufgabe. Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis.**<br>
 Das Modell läuft auf deinem Rechner.
 
-[Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Arbeitskopie](#arbeitskopie) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
+[Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Arbeitskopie](#arbeitskopie) · [Mehrere Agenten](#mehrere-agenten) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
 
 </div>
 
@@ -91,7 +91,7 @@ flowchart LR
     K -- fertig --> E([Dein Projekt])
 ```
 
-Stand: Ein einzelner Agent bearbeitet Aufgaben nacheinander, in einer Kopie des Projekts und mit Befehlen im Container. Parallele Agenten und Planung folgen; der Gesamtplan steht in [PLAN.md](PLAN.md).
+Stand: Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie des Projekts und mit Befehlen in seinem eigenen Container. Fertige Aufgaben kommen nacheinander ins Projekt. Planung folgt; der Gesamtplan steht in [PLAN.md](PLAN.md).
 
 > [!WARNING]
 > Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers, und er ändert dein Projekt direkt statt in einer [Arbeitskopie](#arbeitskopie). Sichere den Stand dann vorher in Git.
@@ -157,6 +157,8 @@ start = ["llama-server", "-m", "/models/qwen4.gguf", "--port", "8080", "--jinja"
 
 Agento überschreibt einen gemerkten Befehl nie. Zum Ändern die Datei bearbeiten oder `start` löschen. Daneben liegt `server.log` mit der Ausgabe des letzten Starts.
 
+Antwortet der Server nicht mehr, wartet der Agent bis zu 15 Minuten auf ihn und wiederholt dann denselben Schritt; einen Server, den Agento selbst gestartet hat, startet es dabei neu. Meldet der Server einen Fehler (5xx), versucht der Agent es bis zu fünfmal.
+
 Ein Server auf einem anderen Rechner oder mit anderer Software (OpenAI-kompatible Schnittstelle) braucht nur die Adresse:
 
 ```sh
@@ -178,6 +180,32 @@ Ignorierte Ordner wie `node_modules` oder `build` gehören nicht zum Ergebnis: W
 Ohne Kopie, also direkt im Projekt, arbeitet der Agent ohne Container oder Git, bei Submodulen und weiteren Repositorys im Projekt sowie ab 50.000 Dateien oder 1 GB. Agento weist beim Start darauf hin.
 
 Kopien und Gespräche liegen unter `~/.local/share/agento`, unter Windows in `%LOCALAPPDATA%\agento`. Sie lassen sich jederzeit löschen, solange Agento nicht läuft; offene Änderungen und Gespräche gehen dabei verloren.
+
+### Mehrere Agenten
+
+Ein Agent ist ein Gespräch mit eigener Warteschlange, eigener Arbeitskopie und eigenem Container. Mit nur einem Agenten sieht alles aus wie bisher.
+
+- **Einen zweiten Agenten** öffnet `/new`, während der geöffnete arbeitet oder offene Änderungen hat; `/new <Aufgabe>` gibt ihm gleich eine Aufgabe. Ruht der geöffnete Agent, beginnt `/new` wie bisher ein neues Gespräch.
+- **Enter** geht immer an den geöffneten Agenten. Arbeitet er, reiht sich die Eingabe bei ihm ein.
+- **Wechseln:** Alt+1 … 9 öffnet einen Agenten direkt. Die Ansicht „Aufgaben“ zeigt alle Agenten mit ihren Aufgaben; ↑↓ wählt, Enter öffnet.
+- **Meldungen** anderer Agenten (fertig, Fehler, Konflikt) stehen über der Eingabe, bis du den Agenten öffnest.
+- **Fertig** gewordene Aufgaben kommen nacheinander ins Projekt. Haben zwei Agenten dieselbe Stelle geändert, hält der spätere an wie bei einer Änderung von dir. `/undo` nimmt die letzte Aufgabe des geöffneten Agenten zurück, auch wenn andere seitdem etwas übernommen haben.
+- **Esc** bricht nur den geöffneten Agenten ab. Strg+C beendet Agento erst beim zweiten Mal, solange andere arbeiten. `/close` schließt einen ruhenden Agenten und gibt Kopie und Container frei.
+- **Beim nächsten Start** kommen unfertige Agenten angehalten zurück; „weiter“ setzt sie fort.
+
+Wie viele gleichzeitig arbeiten, hängt von den Slots des Modellservers ab: Agento fragt llama.cpp danach und lässt doppelt so viele Agenten arbeiten, mindestens 2 und höchstens 8. Mehr Slots gibt `-np` im Startbefehl, etwa `-np 2`; jeder Slot bekommt dabei seinen Teil von `-c`. Ohne Container arbeitet nur ein Agent, direkt im Projekt.
+
+Befehle wie Builds und Tests warten in einer gemeinsamen Warteschlange, damit mehrere Agenten den Rechner nicht überlasten. Die Zahl der Plätze richtet sich nach Kernen und Speicher von Podman oder Docker. Die Statuszeile zeigt, wie viele Agenten arbeiten und wie viele Slots belegt sind; worauf ein Agent gerade wartet, steht in seiner Aktivitätszeile.
+
+Auch ohne Oberfläche arbeiten mehrere Agenten gleichzeitig:
+
+```sh
+agento task "Schreibe Tests für parse" "Dokumentiere die Konfiguration" "Räume die Warnungen auf"
+```
+
+Jede Zeile trägt die Nummer ihres Agenten. Am Ende steht je Aufgabe, ob sie gelandet ist, einen Konflikt hat, offen ist oder gescheitert ist, dazu die Auslastung der Slots. Der Exit-Code ist 0, wenn alles gelandet ist.
+
+Zwei Agento-Fenster am selben Projekt sind möglich; ihre Übernahmen kommen nacheinander. Jedes Fenster zählt die Slots aber für sich.
 
 ### Container
 
@@ -225,16 +253,19 @@ Neben dem Verlauf sitzt die Maus aus dem Logo, sobald das Fenster breit genug is
 | Taste | Wirkung |
 |---|---|
 | Enter / Alt+Enter | senden / neue Zeile |
-| Esc | laufende Arbeit abbrechen |
+| Esc | laufende Arbeit des geöffneten Agenten abbrechen |
 | Tab | Ansicht wechseln: Verlauf, Änderungen, Aufgaben, Hilfe |
+| Alt+1 … 9 | Agent 1 … 9 öffnen |
 | ↑ ↓, Bild↑ Bild↓ | blättern |
 | Strg+P, Strg+N | frühere und spätere Eingaben |
 | Strg+O | alle Details: jeder Schritt, Diffs, Ausgaben, Gedanken des Modells |
-| Strg+C | abbrechen, Eingabe leeren, beenden |
+| Strg+C | abbrechen, Eingabe leeren, beenden (zweimal, solange andere Agenten arbeiten) |
 
 | Befehl | Wirkung |
 |---|---|
-| `/new` | neues Gespräch: Verlauf, Kontext und Warteschlange leeren |
+| `/new` | neues Gespräch; während der Agent arbeitet oder offene Änderungen hat, ein zweiter Agent |
+| `/new <Aufgabe>` | ein weiterer Agent mit dieser Aufgabe |
+| `/close` | einen ruhenden Agenten schließen |
 | `/undo` | Änderungen der letzten Aufgabe zurücknehmen oder, wenn sie unfertig ist, verwerfen |
 | `/apply` | Änderungen einer unfertigen Aufgabe ins Projekt übernehmen |
 | `/resume` | letztes Gespräch zurückholen |
@@ -248,7 +279,7 @@ Neben dem Verlauf sitzt die Maus aus dem Logo, sobald das Fenster breit genug is
 | `/export` | Verlauf in `.agento/verlauf.txt` sichern |
 | `/quit` | beenden |
 
-Für Skripte gibt es denselben Agenten ohne Oberfläche. Das Ergebnis steht auf der Standardausgabe, der Fortschritt auf der Fehlerausgabe:
+Für Skripte gibt es denselben Agenten ohne Oberfläche. Das Ergebnis steht auf der Standardausgabe, der Fortschritt auf der Fehlerausgabe. Mehrere Aufgaben bearbeiten [mehrere Agenten](#mehrere-agenten) gleichzeitig:
 
 ```sh
 agento task "Schreibe einen Test für die Funktion parse"
@@ -264,6 +295,11 @@ url = "http://localhost:8080/v1"
 # model = "qwen4"       # Standard: das erste Modell, das der Server meldet
 # context = 32768       # Kontext je Slot in Tokens, Standard: Angabe des Servers
 # tools = "text"        # nur nötig, wenn der Server keine Tool-Aufrufe unterstützt
+# slots = 2             # gleichzeitige Anfragen, Standard: Angabe des Servers
+
+[exec]                  # optional; ein Projekt darf die Werte nur senken
+# workers = 4           # Agenten gleichzeitig, Standard: doppelte Slotzahl, 2 bis 8
+# heavy = 2             # Befehle gleichzeitig, Standard: nach Kernen und Speicher
 
 [limits]                # optional, hier die Standardwerte
 steps = 40
@@ -283,4 +319,4 @@ cargo clippy --all-targets -- -D warnings
 AGENTO_TEST_RUNTIME=podman cargo test -- --ignored   # mit echten Containern, auch: docker
 ```
 
-Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.5.0`.
+Eine Version entsteht durch Anheben von `version` in `Cargo.toml` und einen passenden Tag, etwa `v0.6.0`.
