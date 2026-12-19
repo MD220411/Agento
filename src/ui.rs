@@ -5,6 +5,7 @@ mod commands;
 mod input;
 mod lane;
 mod mascot;
+mod plan;
 pub mod saved;
 pub mod screen;
 #[cfg(test)]
@@ -14,7 +15,9 @@ pub mod view;
 pub use lane::{Item, State, Task};
 
 use crate::config::{self, Endpoint, Isolation, Limits, Result, ToolMode};
+use crate::graph::Store;
 use crate::model::Model;
+use crate::planner::{Planned, Planner};
 use crate::sandbox::Sandbox;
 use crate::scheduler::{self, Seat};
 use crate::server::{self, Failure, Found, Host};
@@ -71,6 +74,10 @@ enum Msg {
     /// Result of `/undo`, if true, or `/apply`.
     Settled(usize, bool, Settled),
     Changes(usize, Changes),
+    /// What the planner is looking at.
+    Planning(String),
+    /// The planner and its tasks, or why there are none.
+    Planned(Box<Planner>, std::result::Result<Vec<Planned>, String>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -173,6 +180,12 @@ pub struct App {
     exec: config::Allowed,
     /// Where new agents get their folders; without it there is only one.
     data: Option<PathBuf>,
+    /// The tasks of the project, which a plan is entered in.
+    store: Store,
+    /// The goal that agents work on, or that waits for its approval.
+    plan: Option<plan::Plan>,
+    /// The planner thinks.
+    planning: bool,
     /// Ctrl+C has just said that other agents still work.
     warned: bool,
     /// The oldest first.
@@ -354,6 +367,7 @@ impl App {
             ..Pane::default()
         };
         let data = setup.space.as_ref().ok().map(|s| s.data().to_path_buf());
+        let home = setup.space.as_ref().ok().map(|s| s.home().to_path_buf());
         let tools = Tools::new(setup.root.clone(), &setup.limits, setup.sandbox);
         tools.fence_as(&setup.isolation);
         let tools = tools.queue(queue.clone());
@@ -364,6 +378,9 @@ impl App {
             queue,
             exec: setup.exec,
             data,
+            store: Store::new(home.as_deref()),
+            plan: None,
+            planning: false,
             warned: false,
             notices: Vec::new(),
             chosen: 0,
@@ -603,6 +620,8 @@ impl App {
         lane.close(text_mode);
         self.open_lane(self.open.min(self.lanes.len() - 1));
         self.note(&format!("Agent {id} ist geschlossen."), Ink::Green);
+        // If it had a task of the plan, that one has ended with it.
+        self.advance();
     }
 
     /// Gives the agents up to `limit` to end what they do after they have
@@ -874,6 +893,8 @@ impl App {
                 self.finish(id, *session, result, settled);
             }
             Msg::Settled(id, undo, settled) => self.settled(id, undo, settled),
+            Msg::Planning(text) => self.note(&text, Ink::Tan),
+            Msg::Planned(planner, result) => self.planned(planner, result),
             Msg::Changes(id, changes) => {
                 if let Some(lane) = self.find(id) {
                     lane.changes = changes;
@@ -1076,6 +1097,11 @@ impl App {
             .running
             .as_ref()
             .map(|run| lane.tasks[run.task].text.clone());
+        let report = match &result {
+            Some(Ok(answer)) => answer.clone(),
+            Some(Err(e)) => e.to_string(),
+            None => String::new(),
+        };
         let Some(state) = lane.finish(session, result, settled, text_mode) else {
             return;
         };
@@ -1094,6 +1120,7 @@ impl App {
             // Finds out whether the server is still there.
             self.connect();
         }
+        self.plan_task_ended(id, state, (open, conflict), &report);
         self.start();
     }
 
