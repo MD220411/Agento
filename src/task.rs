@@ -478,7 +478,7 @@ async fn confirm(shared: &Shared) -> bool {
 }
 
 /// The tasks of a plan with what each is checked by and builds on.
-fn show_plan(graph: &graph::Graph, ids: &[usize]) -> String {
+pub fn show_plan(graph: &graph::Graph, ids: &[usize]) -> String {
     let mut lines = vec![match ids.len() {
         1 => "Plan mit einer Aufgabe:".to_string(),
         n => format!("Plan mit {n} Aufgaben:"),
@@ -503,7 +503,7 @@ fn show_plan(graph: &graph::Graph, ids: &[usize]) -> String {
 
 /// Enters the tasks of a plan into the graph and returns their ids. With
 /// `fresh`, a list that is settled gives way to the plan, as in `enter`.
-fn enter_planned(
+pub fn enter_planned(
     store: &Store,
     planned: &[Planned],
     goal: &str,
@@ -990,7 +990,7 @@ async fn batch(
 
 /// Takes up to `free` of the tasks with these ids that can start now, marks
 /// them as running, and returns each with what its worker is told.
-fn take(graph: &mut graph::Graph, ids: &[usize], free: usize) -> Vec<(graph::Task, String)> {
+pub fn take(graph: &mut graph::Graph, ids: &[usize], free: usize) -> Vec<(graph::Task, String)> {
     graph.fail_blocked();
     let own = |id: &usize| ids.contains(id);
     let next: Vec<usize> = graph

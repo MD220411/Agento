@@ -265,7 +265,14 @@ Was du `agento task` gibst, ist ein Ziel. Ein Planer liest zuerst das Projekt, o
 - Landet nicht alles, bekommt der Planer die Berichte zurück und plant neu, zum Beispiel kleinere Aufgaben. Für beides zusammen gibt es eine Runde; danach meldet Agento, was offen ist.
 - Liefert der Planer keinen brauchbaren Plan, laufen die Texte als Aufgaben, wie sie eingegeben sind. `--no-plan` überspringt den Planer ganz.
 
-Die Oberfläche arbeitet noch ohne Planer: Dort ist jede Eingabe eine Aufgabe für den geöffneten Agenten.
+**In der Oberfläche** bleibt eine Eingabe das Gespräch mit dem geöffneten Agenten. Ein Ziel für den Planer gibst du mit `/plan <Ziel>`:
+
+- Der Plan erscheint im Verlauf. `/go` führt ihn aus, ein neues `/plan` ersetzt ihn. Ein Plan aus einer Aufgabe startet sofort.
+- Jede Aufgabe bekommt einen eigenen Agenten mit eigener Nummer, den du mit Alt+Zahl öffnest. Dein Gespräch bleibt, wie es ist.
+- Am Ende steht, wie viele Aufgaben gelandet sind, und der Planer prüft das Ergebnis einmal gegen das Ziel.
+- Eine Aufgabe, die nicht landet, bleibt bei ihrem Agenten: Dort siehst du den Grund und machst im Gespräch weiter. Was auf ihr aufbaut, startet nicht.
+
+Den Prüfer und die automatischen Anläufe gibt es bisher nur bei `agento task`; in der Oberfläche liest du die Änderung selbst.
 
 ### Konfiguration
 
