@@ -29,6 +29,8 @@ pub struct Task {
     /// The task this one was made from, such as a goal.
     pub parent: Option<usize>,
     pub description: String,
+    /// What the user wants, of which this task is a part.
+    pub goal: String,
     /// How to check that it is done, as a command where possible.
     pub acceptance: String,
     /// Tasks that have to be done before this one starts.

@@ -399,9 +399,22 @@ Tests mit 0.6 auf einem Linux-Rechner ohne Container (2026-12-18) haben gezeigt,
 **0.8: Planer und Prüfung.**
 
 - *Planer* (umgesetzt in 0.8.0 für `agento task`; die Oberfläche folgt): Jede Eingabe geht an den Planer. Er liest, schreibt nicht und erzeugt Aufgaben mit Akzeptanzkriterien, `deps` und `files`. Eine kleine Aufgabe wird zu genau einer Aufgabe und startet ohne Freigabe; mehrere Aufgaben zeigt Agento als Plan zur Freigabe. Die Berichte der Worker kommen in den Kontext des Planers zurück.
-- *Reviewer:* prüft den Diff gegen Aufgabe, `AGENTO.md` und Budgets, ohne den Bericht des Workers zu kennen.
+- *Reviewer* (umgesetzt in 0.8.1 für `agento task`, noch ohne Budgets): prüft den Diff gegen Aufgabe und `AGENTO.md`, ohne den Bericht des Workers zu kennen. Er kommt nach den Checks des Projekts, liest nur und führt nichts aus. Mängel gehen an denselben Worker zurück und zählen als Anlauf. Kommt er zu keinem Urteil, gilt die Änderung als angenommen. `review = false` unter `[limits]` schaltet ihn ab.
+- *Schlussprüfung* (umgesetzt in 0.8.1): Ist ein Plan aus mehreren Aufgaben gelandet, prüft der Planer das Projekt gegen das Ziel und plant, was noch fehlt. Sie teilt sich die eine Runde mit der Rückgabe.
+- *Zusammenhang* (umgesetzt in 0.8.1): Der Worker eines Plans aus mehreren Aufgaben bekommt das Ziel des Benutzers mit, als Zusammenhang und mit dem Hinweis, nur seine Aufgabe zu tun.
 - *Budgets* nach Abschnitt 4.8, zuerst Codezeilen und Abhängigkeiten.
 - *Rückgabe* (umgesetzt in 0.8.0): Eine Aufgabe, die ihr Versuchslimit erreicht, geht mit den Fehlerberichten an den Planer, der sie kleiner zerlegt oder dem Menschen meldet. Der Planer plant je Lauf höchstens einmal neu; die neuen Aufgaben laufen ohne weitere Freigabe.
+
+**Grundsätze für Planer und Prüfung** (aus dem Vergleich mit dem Schema des Benutzers vom 2026-12-19, das erst am Ende zusammenführt und zweimal prüft):
+
+1. Zusammengeführt wird nach jeder Aufgabe, nicht am Schluss. Eine spätere Aufgabe baut auf dem auf, was schon im Projekt ist, und Konflikte fallen einzeln an.
+2. Der Plan legt fest, worauf eine Aufgabe aufbaut und welche Dateien sie ändert.
+3. Jede Schleife hat ein Ende: Anläufe je Aufgabe, eine Runde Neuplanung, danach die Meldung an den Menschen.
+4. Mängel am Ganzen gehen an den Planer, nicht direkt an die Worker: Er kennt das Ziel und schreibt daraus Aufgaben.
+5. Erst Befehle, dann ein Modell: Build und Tests sind die harte Schranke, der Reviewer kommt danach. Ein Modell als Prüfer kann falsch durchwinken und Mängel erfinden; deshalb lässt es sich abschalten und steht guter Arbeit im Zweifel nicht im Weg.
+6. Der Mensch gibt einen Plan aus mehreren Aufgaben frei. Offen: Rückfragen des Planers bei einem unklaren Ziel.
+7. Ein kleines Ziel ist eine Aufgabe: kein Plan zur Freigabe, keine Schlussprüfung, nur der Reviewer.
+8. Was geprüft wird, steht im Plan: `acceptance` je Aufgabe. Offen: prüfbare Kriterien für das Ziel als Ganzes, gegen die die Schlussprüfung prüft.
 
 **Danach:** `agento probe` und mehrere Endpunkte.
 

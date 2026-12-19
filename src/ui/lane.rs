@@ -518,6 +518,8 @@ impl Lane {
             session,
             tools: self.tools.clone(),
             space: self.space.clone(),
+            // In a conversation the user reads the change.
+            review: None,
         };
         let (id, tx, open) = (self.key, self.tx.clone(), self.open);
         tokio::spawn(async move {

@@ -63,6 +63,18 @@ impl std::fmt::Display for OutOfSteps {
 
 impl std::error::Error for OutOfSteps {}
 
+/// Why a task ended that its model has called failed, in its words.
+#[derive(Debug)]
+pub struct GaveUp(pub String);
+
+impl std::fmt::Display for GaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GaveUp {}
+
 /// What an agent reports while it works. The interface only displays these.
 pub enum Event {
     /// A new model turn begins.
@@ -288,9 +300,10 @@ impl Session {
             match (said, failing) {
                 (Some((summary, false)), None) => return Ok(summary),
                 (Some((summary, true)), _) if summary.is_empty() => {
-                    return Err("Das Modell hat die Aufgabe nicht gelöst".into());
+                    let text = "Das Modell hat die Aufgabe nicht gelöst";
+                    return Err(Box::new(GaveUp(text.into())));
                 }
-                (Some((summary, true)), _) => return Err(summary.into()),
+                (Some((summary, true)), _) => return Err(Box::new(GaveUp(summary))),
                 (_, Some(name)) => {
                     red += 1;
                     if red == CHECKED {
