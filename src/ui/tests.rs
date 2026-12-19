@@ -109,6 +109,32 @@ fn every_frame_fits_the_window() {
 }
 
 #[test]
+fn a_wide_window_shows_the_overview_beside_the_history() {
+    let mut app = app("overview");
+    run(&mut app);
+    app.lane_mut()
+        .changes
+        .add_diff("diff --git a/x.rs b/x.rs\n@@ -1 +1 @@\n-alt\n+neu\n");
+    let wide = text(&mut app, 120, 24);
+    for part in [
+        "│ AUFGABEN  1",
+        "│ ● Baue etwas",
+        "│ x.rs  +1  −1",
+        "┬",
+        "┴",
+    ] {
+        assert!(wide.contains(part), "{part} fehlt in\n{wide}");
+    }
+    // Too narrow for both, another view, or switched off.
+    assert!(!text(&mut app, 100, 24).contains("AUFGABEN"));
+    command(&mut app, "/panel");
+    assert!(!text(&mut app, 120, 24).contains("AUFGABEN"));
+    command(&mut app, "/panel");
+    app.view = View::Changes;
+    assert!(!text(&mut app, 120, 24).contains("AUFGABEN"));
+}
+
+#[test]
 fn shows_progress_and_results() {
     let mut app = app("progress");
     assert!(text(&mut app, 80, 24).contains("Beschreibe eine Aufgabe"));
@@ -713,7 +739,7 @@ async fn what_other_agents_report_shows_until_they_are_opened() {
 fn notices_take_at_most_two_lines_the_newest_last() {
     let mut app = app("notices");
     for (id, text) in [(2, "zwei"), (3, "drei"), (4, "vier")] {
-        app.notices.push((id, text.into(), Ink::Green));
+        app.notices.push((id, text.into(), Ink::Good));
     }
     let screen = text(&mut app, 80, 24);
     assert!(!screen.contains("zwei"), "{screen}");

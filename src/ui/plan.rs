@@ -27,15 +27,15 @@ impl App {
     /// Hands a goal to the planner.
     pub fn plan(&mut self, goal: &str) {
         if goal.is_empty() {
-            self.note("So geht es: /plan <Ziel>", Ink::Copper);
+            self.note("So geht es: /plan <Ziel>", Ink::Warn);
             return;
         }
         let Link::Ready(model) = &self.link else {
-            self.note("Das geht erst, wenn das Modell verbunden ist.", Ink::Copper);
+            self.note("Das geht erst, wenn das Modell verbunden ist.", Ink::Warn);
             return;
         };
         if self.planning || self.plan.as_ref().is_some_and(|plan| plan.approved) {
-            self.note("Es läuft schon ein Plan.", Ink::Copper);
+            self.note("Es läuft schon ein Plan.", Ink::Warn);
             return;
         }
         let planner = Planner::new(model.clone(), self.root.clone(), &self.limits);
@@ -48,7 +48,7 @@ impl App {
             lanes: Vec::new(),
             checked: false,
         });
-        self.note("Der Planer liest das Projekt …", Ink::Orange);
+        self.note("Der Planer liest das Projekt …", Ink::Accent);
         self.ask_planner(Box::new(planner), None);
     }
 
@@ -101,14 +101,14 @@ impl App {
             Ok(_) => {
                 self.note(
                     "Der Planer sieht keine weitere Aufgabe für das Ziel.",
-                    Ink::Green,
+                    Ink::Good,
                 );
                 return;
             }
             Err(e) if again => {
                 self.note(
                     &format!("Der Planer hat das Ergebnis nicht geprüft: {e}."),
-                    Ink::Copper,
+                    Ink::Warn,
                 );
                 return;
             }
@@ -116,7 +116,7 @@ impl App {
                 let text = format!(
                     "Der Planer hat keinen Plan geliefert: {e}. Gib die Aufgabe direkt ein."
                 );
-                self.note(&text, Ink::Copper);
+                self.note(&text, Ink::Warn);
                 return;
             }
         };
@@ -137,13 +137,13 @@ impl App {
             Err(e) => {
                 self.note(
                     &format!("Der Aufgabengraph ließ sich nicht schreiben: {e}"),
-                    Ink::Red,
+                    Ink::Bad,
                 );
                 return;
             }
         };
         let graph = self.store.read().unwrap_or_default();
-        self.note(&task::show_plan(&graph, &ids), Ink::Cream);
+        self.note(&task::show_plan(&graph, &ids), Ink::Text);
         (plan.ids, plan.planner) = (ids, Some(planner));
         let small = plan.ids.len() == 1;
         plan.approved = again || small;
@@ -153,7 +153,7 @@ impl App {
             true => self.advance(),
             false => self.note(
                 "/go führt den Plan aus, ein neues /plan ersetzt ihn.",
-                Ink::Orange,
+                Ink::Accent,
             ),
         }
     }
@@ -165,11 +165,8 @@ impl App {
                 plan.approved = true;
                 self.advance();
             }
-            Some(plan) if plan.approved => self.note("Der Plan läuft schon.", Ink::Copper),
-            _ => self.note(
-                "Es gibt keinen Plan. /plan <Ziel> macht einen.",
-                Ink::Copper,
-            ),
+            Some(plan) if plan.approved => self.note("Der Plan läuft schon.", Ink::Warn),
+            _ => self.note("Es gibt keinen Plan. /plan <Ziel> macht einen.", Ink::Warn),
         }
     }
 
@@ -199,13 +196,13 @@ impl App {
                     lane.held = false;
                     plan.lanes.push((lane.key, task.id));
                     let text = format!("Aufgabe {} geht an Agent {}.", task.id, lane.id);
-                    self.note(&text, Ink::Orange);
+                    self.note(&text, Ink::Accent);
                 }
                 Err(e) => {
                     self.settle_task(task.id, Status::Failed, &e);
                     self.note(
                         &format!("Aufgabe {} hat keinen Agenten: {e}", task.id),
-                        Ink::Red,
+                        Ink::Bad,
                     );
                 }
             }
@@ -232,7 +229,7 @@ impl App {
             (1, false) => "Plan beendet: Die Aufgabe ist nicht gelandet.".to_string(),
             (count, _) => format!("Plan beendet: {landed} von {count} Aufgaben sind gelandet."),
         };
-        self.note(&text, if all { Ink::Green } else { Ink::Copper });
+        self.note(&text, if all { Ink::Good } else { Ink::Warn });
         // A single task that has landed is its goal. Everything else the
         // planner looks at once, against the goal.
         let wanted = !plan.checked && (tasks.len() > 1 || !all) && !self.quit;
@@ -241,7 +238,7 @@ impl App {
             self.plan = Some(plan);
             self.note(
                 "Der Planer prüft das Ergebnis gegen das Ziel …",
-                Ink::Orange,
+                Ink::Accent,
             );
             self.ask_planner(planner, Some(tasks));
         }
@@ -271,7 +268,7 @@ impl App {
         if let Err(e) = written {
             self.note(
                 &format!("Der Aufgabengraph ließ sich nicht schreiben: {e}"),
-                Ink::Red,
+                Ink::Bad,
             );
         }
     }
@@ -300,7 +297,7 @@ impl App {
         if status == Status::Failed {
             let text =
                 format!("Aufgabe {id} ist nicht gelandet, sie liegt bei Agent {number}: {result}");
-            self.note(&text, Ink::Copper);
+            self.note(&text, Ink::Warn);
         }
         self.advance();
     }

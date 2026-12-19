@@ -1,80 +1,43 @@
 <div align="center">
 
-<img src="assets/logo.png" alt="Agento" width="420">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo-light.svg" alt="Agento" width="300">
+</picture>
 
-<br>
+### Coding-Agent für lokale Modelle
 
-[![CI](https://img.shields.io/github/actions/workflow/status/MD220411/Agento/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=1c120a&color=afd787)](https://github.com/MD220411/Agento/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/MD220411/Agento?style=for-the-badge&color=ff8700&labelColor=1c120a)](https://github.com/MD220411/Agento/releases/latest)
-![Rust](https://img.shields.io/badge/Rust-d7875f?style=for-the-badge&logo=rust&logoColor=1c120a)
-![Linux](https://img.shields.io/badge/Linux-ffd75f?style=for-the-badge&logo=linux&logoColor=1c120a)
-![Windows](https://img.shields.io/badge/Windows-ff87af?style=for-the-badge)
-
-**Du beschreibst eine Aufgabe. Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis.**<br>
+Du beschreibst eine Aufgabe. Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis.<br>
 Das Modell läuft auf deinem Rechner.
 
-[Installation](#installation) · [Benutzung](#benutzung) · [Start von llama.cpp](#start-von-llamacpp) · [Arbeitskopie](#arbeitskopie) · [Mehrere Agenten](#mehrere-agenten) · [Container](#container) · [Tasten und Befehle](#tasten-und-befehle) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
+[![CI](https://img.shields.io/github/actions/workflow/status/MD220411/Agento/ci.yml?branch=main&label=CI)](https://github.com/MD220411/Agento/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MD220411/Agento?label=Release&color=3d73b3)](https://github.com/MD220411/Agento/releases/latest)
+![Plattformen](https://img.shields.io/badge/Plattformen-Linux%20%C2%B7%20Windows-555555)
+![Rust](https://img.shields.io/badge/Rust-2021-555555)
+
+[Installation](#installation) · [Benutzung](#benutzung) · [Arbeitskopie](#arbeitskopie) · [Mehrere Agenten](#mehrere-agenten) · [Container](#container) · [Oberfläche](#oberfläche) · [Tasten und Befehle](#tasten-und-befehle) · [Der Planer](#der-planer) · [Konfiguration](#konfiguration) · [Entwicklung](#entwicklung)
 
 </div>
 
 <br>
 
 <div align="center">
-<img src="assets/screenshot.png" alt="Die Oberfläche von Agento mit einer fertigen, einer laufenden und einer wartenden Aufgabe, daneben die Maus" width="900">
+<img src="assets/screenshot.png" alt="Die Oberfläche von Agento: links der Verlauf mit einer fertigen und einer laufenden Aufgabe, rechts die Übersicht mit Aufgaben und geänderten Dateien" width="900">
 <br>
 <sub>Die Oberfläche bei der Arbeit, mit Beispieldaten</sub>
 </div>
 
 <br>
 
-<table>
-<tr>
-<td width="33%" valign="top">
-
-**🏠 Lokal**
-
-Arbeitet mit llama.cpp oder jedem Server mit OpenAI-kompatibler Schnittstelle.
-
-</td>
-<td width="33%" valign="top">
-
-**⚡ Ohne Einrichtung**
-
-Findet `llama-server` und GGUF-Modelle, startet den Server selbst und beendet ihn wieder.
-
-</td>
-<td width="33%" valign="top">
-
-**🖥️ Übersichtlich**
-
-Oberfläche im Terminal mit Verlauf, Git-Diffs der Änderungen und Warteschlange für weitere Aufgaben.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-**🛡️ Abgeschirmt**
-
-Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur das Projekt sieht und kein Netzwerk hat.
-
-</td>
-<td valign="top">
-
-**↩️ Rücknehmbar**
-
-Der Agent arbeitet in einer Kopie. Erst fertige Aufgaben kommen ins Projekt, `/undo` nimmt sie zurück.
-
-</td>
-<td valign="top">
-
-**📦 Ein Programm**
-
-Eine einzelne Datei für Linux und Windows, die sich selbst aktualisiert. Für Skripte: `agento task "…"`.
-
-</td>
-</tr>
-</table>
+| | |
+|---|---|
+| **Lokal** | Arbeitet mit llama.cpp oder jedem Server mit OpenAI-kompatibler Schnittstelle. |
+| **Ohne Einrichtung** | Findet `llama-server` und GGUF-Modelle, startet den Server selbst und beendet ihn wieder. |
+| **Abgeschirmt** | Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur das Projekt sieht und kein Netzwerk hat. |
+| **Rücknehmbar** | Der Agent arbeitet in einer Kopie. Erst fertige Aufgaben kommen ins Projekt, `/undo` nimmt sie zurück. |
+| **Parallel** | Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie. Ein Planer macht aus einem Ziel Aufgaben. |
+| **Übersichtlich** | Oberfläche im Terminal mit Verlauf, Git-Diffs der Änderungen und Warteschlange für weitere Aufgaben. |
+| **Ein Programm** | Eine einzelne Datei für Linux und Windows, die sich selbst aktualisiert. Für Skripte: `agento task "…"`. |
 
 ## So arbeitet Agento
 
@@ -91,7 +54,7 @@ flowchart LR
     K -- fertig --> E([Dein Projekt])
 ```
 
-Stand: Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie des Projekts und, wenn Podman oder Docker installiert ist, mit Befehlen in seinem eigenen Container. Fertige Aufgaben kommen nacheinander ins Projekt. Planung folgt; der Gesamtplan steht in [PLAN.md](PLAN.md).
+Stand: Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie des Projekts und, wenn Podman oder Docker installiert ist, mit Befehlen in seinem eigenen Container. Fertige Aufgaben kommen nacheinander ins Projekt. Mit `agento task` macht ein [Planer](#der-planer) aus einem Ziel Aufgaben. Der Gesamtplan steht in [PLAN.md](PLAN.md).
 
 > [!WARNING]
 > Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers, und er ändert dein Projekt direkt statt in einer [Arbeitskopie](#arbeitskopie). Sichere den Stand dann vorher in Git.
@@ -244,12 +207,14 @@ runtime = "docker"                      # nur in deiner eigenen: "podman", "dock
 
 Für einen einzelnen Lauf gibt es `--network` und `--no-container`, in der Oberfläche `/network` und `/container`. Ist Podman oder Docker installiert, funktioniert aber nicht, führt Agento keine Befehle aus, statt sie ungeschützt zu starten.
 
-### Die Maus
+### Oberfläche
 
-Neben dem Verlauf sitzt die Maus aus dem Logo, sobald das Fenster breit genug ist. Sie raucht, blinzelt, schaut bei der Arbeit herüber und zwinkert, wenn eine Aufgabe fertig ist. Schlägt eine fehl, reißt sie die Augen auf. Ist die Zigarette aufgeraucht, holt sie eine neue Packung; unter ihr steht, wie viel noch übrig ist. `/mouse` blendet sie aus und wieder ein.
+Die Oberfläche hat vier Ansichten, zwischen denen Tab wechselt: den Verlauf, die Änderungen als Diff, die Aufgaben und die Hilfe. Ist das Fenster mindestens 107 Spalten breit, steht neben dem Verlauf eine Übersicht mit den Aufgaben des geöffneten Agenten und den geänderten Dateien, bei mehreren Agenten auch mit deren Zustand. `/panel` blendet sie aus und wieder ein.
+
+Die Statuszeile zeigt, was Agento gerade tut, das Modell, wie voll sein Kontextfenster ist und die Tasten, die im Moment zählen. Jede Farbe hat eine Bedeutung; die Hilfe führt sie auf.
 
 <div align="center">
-<img src="assets/welcome.png" alt="Der Startbildschirm von Agento mit Schriftzug und Maus" width="900">
+<img src="assets/welcome.png" alt="Der Startbildschirm von Agento mit Version, Projektordner und den ersten Tasten" width="900">
 </div>
 
 ### Tasten und Befehle
@@ -278,7 +243,7 @@ Neben dem Verlauf sitzt die Maus aus dem Logo, sobald das Fenster breit genug is
 | `/steps`, `/tools` | Schrittlimit, Modus der Tool-Aufrufe |
 | `/network an`, `/network aus` | Netzwerk für Befehle im Container |
 | `/container an`, `/container aus` | Befehle im Container oder mit deinen Rechten ausführen |
-| `/mouse` | die Maus neben dem Verlauf zeigen oder verbergen |
+| `/panel` | die Übersicht neben dem Verlauf zeigen oder verbergen |
 | `/save` | Server und Modell in `agento.toml` sichern |
 | `/export` | Verlauf in `.agento/verlauf.txt` sichern |
 | `/quit` | beenden |

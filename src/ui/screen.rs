@@ -4,21 +4,34 @@ use crossterm::terminal;
 use std::io::{self, IsTerminal, Write};
 use unicode_width::UnicodeWidthChar;
 
-/// The only colors in use, taken from the picture of the mouse: its fur and
-/// ears, the light behind it and the glow of its cigarette. They come from
-/// the fixed part of the 256-color palette, so no terminal theme turns them
-/// into something else. There is deliberately no gray.
+/// The only colors in use, each named after what it means: neutral tones
+/// for text, one accent for controls, and a color each for work in progress,
+/// caution, success and failure. They come from the fixed part of the
+/// 256-color palette, so no terminal theme turns them into something else.
+/// The aliases are the names that conversations saved before 0.9 use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Ink {
     Black = 16,
-    Green = 150,
-    Copper = 173,
-    Tan = 180,
-    Red = 203,
-    Orange = 208,
-    Pink = 211,
-    Gold = 221,
-    Cream = 230,
+    /// Lines that divide the screen.
+    Faint = 238,
+    /// What matters less: reading steps, figures, explanations.
+    #[serde(alias = "Tan")]
+    Dim = 245,
+    #[serde(alias = "Cream")]
+    Text = 252,
+    /// Controls, the input of the user, code and changed files.
+    #[serde(alias = "Orange", alias = "Pink")]
+    Accent = 110,
+    /// Commands and work in progress.
+    #[serde(alias = "Gold")]
+    Work = 179,
+    /// What needs attention without being a failure.
+    #[serde(alias = "Copper")]
+    Warn = 173,
+    #[serde(alias = "Green")]
+    Good = 114,
+    #[serde(alias = "Red")]
+    Bad = 167,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -27,8 +40,6 @@ pub struct Span {
     pub ink: Ink,
     pub paper: Ink,
     pub bold: bool,
-    /// A color of its own in place of the ink, for pictures only.
-    pub tone: Option<[u8; 3]>,
 }
 
 pub type Row = Vec<Span>;
@@ -39,7 +50,6 @@ pub fn span(text: impl Into<String>, ink: Ink) -> Span {
         ink,
         paper: Ink::Black,
         bold: false,
-        tone: None,
     }
 }
 
@@ -136,30 +146,10 @@ fn paint(row: &[Span], paper: bool) -> String {
         } else {
             String::new()
         };
-        let fore = match s.tone {
-            Some([r, g, b]) if full_color() => format!("38;2;{r};{g};{b}"),
-            Some(rgb) => format!("38;5;{}", nearest(rgb)),
-            None => format!("38;5;{}", s.ink as u8),
-        };
-        out += &format!("\x1b[0{bold};{fore}{back}m{}", s.text);
+        let fore = s.ink as u8;
+        out += &format!("\x1b[0{bold};38;5;{fore}{back}m{}", s.text);
     }
     out + "\x1b[0m"
-}
-
-/// Whether the terminal shows any color and not just the 256 of the palette.
-/// Windows does since its console understands color codes at all.
-fn full_color() -> bool {
-    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FULL.get_or_init(|| {
-        let named = std::env::var("COLORTERM").unwrap_or_default();
-        cfg!(windows) || named.contains("truecolor") || named.contains("24bit")
-    })
-}
-
-/// The closest color in the fixed part of the palette.
-fn nearest(rgb: [u8; 3]) -> u8 {
-    let [r, g, b] = rgb.map(|c| (u16::from(c) * 5 + 127) / 255);
-    (16 + 36 * r + 6 * g + b) as u8
 }
 
 /// Prints rows to the normal terminal on stderr, without colors if it is
@@ -226,7 +216,7 @@ impl Screen {
             }
             let mut row = row.clone();
             let rest = width.saturating_sub(row_width(&row));
-            row.push(span(" ".repeat(rest), Ink::Cream));
+            row.push(span(" ".repeat(rest), Ink::Text));
             out += &format!("\x1b[{};1H{}", y + 1, paint(&row, true));
         }
         if out.is_empty() && cursor == self.cursor {
@@ -273,13 +263,30 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_colors_of_older_conversations() {
+        let old = r#"["Cream","Tan","Orange","Pink","Gold","Copper","Green","Red"]"#;
+        let inks: Vec<Ink> = serde_json::from_str(old).unwrap();
+        let now = [
+            Ink::Text,
+            Ink::Dim,
+            Ink::Accent,
+            Ink::Accent,
+            Ink::Work,
+            Ink::Warn,
+            Ink::Good,
+            Ink::Bad,
+        ];
+        assert_eq!(inks, now);
+    }
+
+    #[test]
     fn fit_respects_wide_characters() {
         assert_eq!(fit("kurz", 4), "kurz");
         assert_eq!(fit("länger", 4), "län…");
         assert_eq!(fit("日本語", 5), "日本…");
         assert_eq!(fit("日本語", 4), "日…");
         assert_eq!(fit("x", 0), "");
-        let row = [span("abc", Ink::Red), span("def", Ink::Tan)];
+        let row = [span("abc", Ink::Bad), span("def", Ink::Dim)];
         assert_eq!(plain(&fit_row(&row, 5)), "abcd…");
     }
 }

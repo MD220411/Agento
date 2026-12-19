@@ -4,7 +4,6 @@ mod changes;
 mod commands;
 mod input;
 mod lane;
-mod mascot;
 mod plan;
 pub mod saved;
 pub mod screen;
@@ -202,7 +201,8 @@ pub struct App {
     panes: [Cell<Pane>; 4],
     detail: bool,
     tx: UnboundedSender<Msg>,
-    mascot: mascot::Mascot,
+    /// The overview beside the history is wanted.
+    panel: bool,
     quit: bool,
 }
 
@@ -239,9 +239,6 @@ pub async fn run(mut setup: Setup) -> Result<()> {
     tokio::pin!(closing);
     let mut closed = false;
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // The mouse moves all the time, but slowly.
-    let mut idle = tokio::time::interval(Duration::from_millis(200));
-    idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let draw = |app: &mut App, screen: &mut Screen| {
         let (width, height) = crossterm::terminal::size()?;
         let (rows, cursor) = view::frame(app, width.into(), height.into());
@@ -268,7 +265,6 @@ pub async fn run(mut setup: Setup) -> Result<()> {
                     app.save_soon(Instant::now());
                     break;
                 }
-                _ = idle.tick(), if app.mascot.drawn && !app.is_busy() => break,
                 () = &mut closing => {
                     (app.quit, closed) = (true, true);
                     break;
@@ -411,7 +407,7 @@ impl App {
             ],
             detail: false,
             tx,
-            mascot: mascot::Mascot::new(),
+            panel: true,
             quit: false,
         }
     }
@@ -519,7 +515,7 @@ impl App {
                     let place = self.insert(lane);
                     self.resume(place, left);
                 }
-                Err(e) => self.note(&e, Ink::Red),
+                Err(e) => self.note(&e, Ink::Bad),
             }
         }
     }
@@ -537,9 +533,9 @@ impl App {
             Some((Place::Conflict(files), _)) => lane.conflict(&files),
             Some((_, files)) if landed => {
                 let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
-                lane.note(&format!("Übernommen: {}", names.join(", ")), Ink::Green);
+                lane.note(&format!("Übernommen: {}", names.join(", ")), Ink::Good);
             }
-            _ if lane.open => lane.note(OPEN, Ink::Copper),
+            _ if lane.open => lane.note(OPEN, Ink::Warn),
             _ => {}
         }
     }
@@ -576,17 +572,17 @@ impl App {
         };
         if (busy || open || !task.is_empty()) && !unused && self.can_add() {
             if let Err(e) = self.add_lane() {
-                refuse(self, &e, Ink::Red);
+                refuse(self, &e, Ink::Bad);
                 return;
             }
         } else if busy {
             let text = "Das geht erst, wenn die laufende Aufgabe beendet ist.";
-            refuse(self, &format!("{text} {}", self.alone()), Ink::Copper);
+            refuse(self, &format!("{text} {}", self.alone()), Ink::Warn);
             return;
         } else if open {
             let text = "Vorher brauchen die offenen Änderungen eine Entscheidung: /apply \
                 übernimmt sie ins Projekt, /undo verwirft sie.";
-            refuse(self, &format!("{text} {}", self.alone()), Ink::Copper);
+            refuse(self, &format!("{text} {}", self.alone()), Ink::Warn);
             return;
         } else {
             self.lane_mut().clear();
@@ -605,12 +601,12 @@ impl App {
         if self.lane().open {
             let text = "Vorher brauchen die offenen Änderungen eine Entscheidung: /apply \
                 übernimmt sie ins Projekt, /undo verwirft sie.";
-            self.note(text, Ink::Copper);
+            self.note(text, Ink::Warn);
             return;
         }
         if self.lanes.len() == 1 {
             let text = "Das ist der einzige Agent. /new beginnt ein neues Gespräch.";
-            self.note(text, Ink::Copper);
+            self.note(text, Ink::Warn);
             return;
         }
         let text_mode = self.text_mode();
@@ -619,7 +615,7 @@ impl App {
         self.notices.retain(|notice| notice.0 != id);
         lane.close(text_mode);
         self.open_lane(self.open.min(self.lanes.len() - 1));
-        self.note(&format!("Agent {id} ist geschlossen."), Ink::Green);
+        self.note(&format!("Agent {id} ist geschlossen."), Ink::Good);
         // If it had a task of the plan, that one has ended with it.
         self.advance();
     }
@@ -668,7 +664,7 @@ impl App {
         };
         self.note(
             &format!("{text} Strg+C noch einmal beendet Agento."),
-            Ink::Copper,
+            Ink::Warn,
         );
     }
 
@@ -684,7 +680,7 @@ impl App {
                 lane.tools.fence_as(&self.isolation);
                 lane.prepare(old);
             }
-            Err(e) => lane.note(&e.to_string(), Ink::Red),
+            Err(e) => lane.note(&e.to_string(), Ink::Bad),
         }
     }
 
@@ -763,8 +759,8 @@ impl App {
         // The first line says what, the others why.
         let title = failure.text.lines().next().unwrap_or("").to_string();
         if title != failure.text {
-            self.note(&failure.text, Ink::Red);
-            self.note("Mit /model startest du ein anderes Modell.", Ink::Orange);
+            self.note(&failure.text, Ink::Bad);
+            self.note("Mit /model startest du ein anderes Modell.", Ink::Accent);
         }
         self.link = Link::Lost(title);
         if failure.absent && self.endpoint.start.is_empty() && self.found.is_none() {
@@ -828,13 +824,13 @@ impl App {
         match config::remember_start(dir, &self.endpoint.url, &self.endpoint.start) {
             Ok(true) => {
                 let text = "Agento startet llama.cpp ab jetzt selbst, so wie es gerade läuft.";
-                self.note(&format!("{text}\nGespeichert in {path}"), Ink::Green);
+                self.note(&format!("{text}\nGespeichert in {path}"), Ink::Good);
             }
             Ok(false) => {
                 let text = "Gilt, bis du Agento beendest. Dauerhaft: `start` ändern in";
-                self.note(&format!("{text} {path}"), Ink::Orange);
+                self.note(&format!("{text} {path}"), Ink::Accent);
             }
-            Err(e) => self.note(&format!("Startbefehl nicht gespeichert: {e}"), Ink::Red),
+            Err(e) => self.note(&format!("Startbefehl nicht gespeichert: {e}"), Ink::Bad),
         }
     }
 
@@ -876,11 +872,11 @@ impl App {
             Msg::Sandbox(_, None) => {}
             Msg::Sandbox(id, Some(failure)) => {
                 if let Some(lane) = self.find(id) {
-                    lane.note(&failure, Ink::Red);
+                    lane.note(&failure, Ink::Bad);
                     lane.note(
                         "Der Agent kann so keine Befehle ausführen. /container an versucht es \
                         noch einmal, /container aus führt sie mit deinen Rechten direkt aus.",
-                        Ink::Orange,
+                        Ink::Accent,
                     );
                 }
             }
@@ -893,7 +889,7 @@ impl App {
                 self.finish(id, *session, result, settled);
             }
             Msg::Settled(id, undo, settled) => self.settled(id, undo, settled),
-            Msg::Planning(text) => self.note(&text, Ink::Tan),
+            Msg::Planning(text) => self.note(&text, Ink::Dim),
             Msg::Planned(planner, result) => self.planned(planner, result),
             Msg::Changes(id, changes) => {
                 if let Some(lane) = self.find(id) {
@@ -1105,16 +1101,10 @@ impl App {
         let Some(state) = lane.finish(session, result, settled, text_mode) else {
             return;
         };
-        // Changes that stay open after a task that is done are a conflict,
-        // nothing to wink at.
+        // Changes that stay open after a task that is done are a conflict.
         let (open, conflict, number) = (lane.open, lane.conflict, lane.id);
         if id != self.lane().key {
             self.notice(number, state, (open, conflict), &task.unwrap_or_default());
-        }
-        match state {
-            State::Done if !open => self.mascot.feel(mascot::Mood::Wink),
-            State::Failed => self.mascot.feel(mascot::Mood::Startled),
-            _ => {}
         }
         if state == State::Failed {
             // Finds out whether the server is still there.
@@ -1129,9 +1119,9 @@ impl App {
     /// and whether they contradict the project.
     fn notice(&mut self, id: usize, state: State, left: (bool, bool), task: &str) {
         let (what, ink) = match (state, left) {
-            (_, (_, true)) => ("hat einen Konflikt", Ink::Copper),
-            (State::Done, (false, _)) => ("ist fertig", Ink::Green),
-            (State::Done | State::Failed, _) => ("meldet einen Fehler", Ink::Red),
+            (_, (_, true)) => ("hat einen Konflikt", Ink::Warn),
+            (State::Done, (false, _)) => ("ist fertig", Ink::Good),
+            (State::Done | State::Failed, _) => ("meldet einen Fehler", Ink::Bad),
             (State::Cancelled | State::Waiting | State::Running, _) => return,
         };
         let task = task.lines().next().unwrap_or("");

@@ -750,7 +750,7 @@ fn printer<'a>(tag: &'a str, shared: &'a Shared) -> impl Fn(Event) + Send + Sync
 fn tagged(tag: &str, mut rows: Vec<Row>) -> Vec<Row> {
     if !tag.is_empty() {
         for row in &mut rows {
-            row.insert(0, span(tag, Ink::Tan));
+            row.insert(0, span(tag, Ink::Dim));
         }
     }
     rows

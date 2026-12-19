@@ -304,7 +304,7 @@ impl Lane {
         let unfinished = self.folder.as_deref().is_some_and(Workspace::is_unfinished);
         let Some(saved) = saved.filter(|_| wanted || self.open || unfinished) else {
             if wanted {
-                self.note("Es gibt kein gespeichertes Gespräch.", Ink::Copper);
+                self.note("Es gibt kein gespeichertes Gespräch.", Ink::Warn);
             }
             return;
         };
@@ -338,7 +338,7 @@ impl Lane {
             1 => "Eine Aufgabe wartet noch. Enter beginnt sie.".into(),
             n => format!("{n} Aufgaben warten noch. Enter beginnt sie."),
         };
-        self.note(&text, Ink::Orange);
+        self.note(&text, Ink::Accent);
     }
 
     /// Starts the container ahead of the first command, after closing the one
@@ -387,7 +387,7 @@ impl Lane {
             let why = self.no_space.clone().unwrap_or_default();
             self.note(
                 &format!("Das geht in diesem Projekt nicht: {why}"),
-                Ink::Copper,
+                Ink::Warn,
             );
             return;
         };
@@ -411,9 +411,9 @@ impl Lane {
         self.settling = false;
         self.open = settled.open;
         match settled.outcome {
-            Err(e) => self.note(&e, Ink::Red),
-            Ok(None) if undo => self.note("Es gibt nichts zurückzunehmen.", Ink::Copper),
-            Ok(None) => self.note("Das Projekt hat schon alle Änderungen.", Ink::Copper),
+            Err(e) => self.note(&e, Ink::Bad),
+            Ok(None) if undo => self.note("Es gibt nichts zurückzunehmen.", Ink::Warn),
+            Ok(None) => self.note("Das Projekt hat schon alle Änderungen.", Ink::Warn),
             Ok(Some(Outcome { files, place })) => {
                 let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
                 let names = names.join(", ");
@@ -421,24 +421,24 @@ impl Lane {
                     Place::Conflict(files) if undo => {
                         let files = files.join(", ");
                         let text = "Seitdem verändert, deshalb nichts zurückgenommen:";
-                        self.note(&format!("{text} {files}"), Ink::Copper);
+                        self.note(&format!("{text} {files}"), Ink::Warn);
                     }
                     Place::Conflict(files) => self.conflict(&files),
                     Place::Copy => {
                         self.conflict = false;
-                        self.note(&format!("Verworfen: {names}"), Ink::Green);
+                        self.note(&format!("Verworfen: {names}"), Ink::Good);
                         self.remark =
                             Some("The user discarded the changes of the unfinished task.".into());
                     }
                     Place::Project if undo => {
                         self.conflict = false;
-                        self.note(&format!("Zurückgenommen: {names}"), Ink::Green);
+                        self.note(&format!("Zurückgenommen: {names}"), Ink::Good);
                         self.remark =
                             Some("The user took back the changes of an earlier task.".into());
                     }
                     Place::Project => {
                         self.conflict = false;
-                        self.note(&format!("Übernommen: {names}"), Ink::Green);
+                        self.note(&format!("Übernommen: {names}"), Ink::Good);
                     }
                 }
             }
@@ -459,7 +459,7 @@ impl Lane {
                 Das Projekt ist unverändert. „weiter“ lässt den Agenten beides zusammenführen, \
                 /undo verwirft seine Änderungen."
             ),
-            Ink::Copper,
+            Ink::Warn,
         );
     }
 
@@ -688,12 +688,12 @@ impl Lane {
         self.held = state != State::Done || self.open;
         self.conflict = !conflicts.is_empty();
         if let Some(e) = failure {
-            self.note(&e, Ink::Red);
+            self.note(&e, Ink::Bad);
         }
         if !conflicts.is_empty() {
             self.conflict(&conflicts);
         } else if self.open {
-            self.note(OPEN, Ink::Copper);
+            self.note(OPEN, Ink::Warn);
         }
         self.load_changes();
         self.save(text_mode);

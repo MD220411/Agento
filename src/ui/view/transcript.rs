@@ -69,23 +69,23 @@ fn task(items: &[Item], columns: usize, detail: bool) -> Vec<Row> {
 
 /// One item of a task. The result also depends on the items before it.
 fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
-    let space = || span("   ", Ink::Cream);
+    let space = || span("   ", Ink::Text);
     match &items[at] {
         Item::User(text) => {
-            let bar = || span(" ▌ ", Ink::Pink);
+            let bar = || span(" ▌ ", Ink::Accent);
             let lines = clean(text);
             let rows = lines
                 .lines()
-                .flat_map(|l| wrap(&[span(l, Ink::Cream).bold()], columns - 4))
+                .flat_map(|l| wrap(&[span(l, Ink::Text).bold()], columns - 4))
                 .collect();
             indent(rows, bar(), bar())
         }
         Item::Thought(text) if detail => {
-            let bar = || span(" ┆ ", Ink::Orange);
+            let bar = || span(" ┆ ", Ink::Dim);
             let text = clean(text.trim());
             let rows = text
                 .lines()
-                .flat_map(|l| wrap(&[span(l, Ink::Orange)], columns - 4))
+                .flat_map(|l| wrap(&[span(l, Ink::Dim)], columns - 4))
                 .collect();
             indent(rows, bar(), bar())
         }
@@ -100,9 +100,9 @@ fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
             files,
         } => {
             let (title, ink) = match state {
-                State::Done => ("✓ Fertig", Ink::Green),
-                State::Cancelled => ("✗ Abgebrochen", Ink::Copper),
-                _ => ("✗ Fehler", Ink::Red),
+                State::Done => ("✓ Fertig", Ink::Good),
+                State::Cancelled => ("✗ Abgebrochen", Ink::Warn),
+                _ => ("✗ Fehler", Ink::Bad),
             };
             let mut figures = figures(stats, *elapsed);
             if detail {
@@ -117,7 +117,7 @@ fn item(items: &[Item], at: usize, columns: usize, detail: bool) -> Vec<Row> {
             }
             let title = vec![
                 span(format!("   {title}"), ink).bold(),
-                span(format!("  {figures}"), ink),
+                span(format!("  {figures}"), Ink::Dim),
             ];
             let text = indent(markdown(text.trim(), columns - 4), space(), space());
             let mut files = self::files(files, columns);
@@ -246,7 +246,7 @@ fn reading(calls: &[&Call], columns: usize) -> Row {
         }
         text += &format!("{comma}{name}");
     }
-    vec![head(verb, ink), span(fit(&text, free), Ink::Cream)]
+    vec![head(verb, ink), span(fit(&text, free), Ink::Text)]
 }
 
 fn files(files: &[FileChange], columns: usize) -> Vec<Row> {
@@ -255,7 +255,7 @@ fn files(files: &[FileChange], columns: usize) -> Vec<Row> {
     let row = |file: &FileChange| {
         let name = fit(&clean(&file.name), longest);
         let pad = " ".repeat(longest - width(&name));
-        let mut row = vec![span(format!("   {name}{pad}"), Ink::Copper)];
+        let mut row = vec![span(format!("   {name}{pad}"), Ink::Accent)];
         row.extend(counts(file.added, file.removed));
         row
     };
@@ -264,7 +264,7 @@ fn files(files: &[FileChange], columns: usize) -> Vec<Row> {
 
 /// Numbers of added and removed lines, if there are any.
 pub fn counts(added: usize, removed: usize) -> Row {
-    [('+', added, Ink::Green), ('−', removed, Ink::Red)]
+    [('+', added, Ink::Good), ('−', removed, Ink::Bad)]
         .into_iter()
         .filter(|(_, count, _)| *count > 0)
         .map(|(sign, count, ink)| span(format!("  {sign}{count}"), ink))
@@ -273,12 +273,12 @@ pub fn counts(added: usize, removed: usize) -> Row {
 
 fn verb(name: &str) -> (&str, Ink) {
     match name {
-        "read" => ("lesen", Ink::Tan),
-        "search" => ("suchen", Ink::Tan),
-        "write" => ("schreiben", Ink::Copper),
-        "edit" => ("ändern", Ink::Copper),
-        "shell" => ("ausführen", Ink::Gold),
-        other => (other, Ink::Red),
+        "read" => ("lesen", Ink::Dim),
+        "search" => ("suchen", Ink::Dim),
+        "write" => ("schreiben", Ink::Accent),
+        "edit" => ("ändern", Ink::Accent),
+        "shell" => ("ausführen", Ink::Work),
+        other => (other, Ink::Bad),
     }
 }
 
@@ -294,7 +294,7 @@ fn step(call: &Call, tail: Row, columns: usize) -> Row {
     let (verb, ink) = verb(&call.name);
     let head = head(verb, ink);
     let free = columns.saturating_sub(width(&head.text) + row_width(&tail) + 1);
-    let target = span(fit(&target(&call.name, &call.args), free), Ink::Cream);
+    let target = span(fit(&target(&call.name, &call.args), free), Ink::Text);
     let mut row = vec![head, target];
     row.extend(tail);
     row
@@ -340,26 +340,26 @@ pub fn call(call: &Call, columns: usize, detail: bool) -> Vec<Row> {
     let (added, removed) = call.size();
     let mut tail = counts(added, removed);
     if let Some((_, elapsed)) = call.result.as_ref().filter(|(_, d)| d.as_secs() >= 1) {
-        tail.push(span(format!("  {}", seconds(*elapsed)), Ink::Gold));
+        tail.push(span(format!("  {}", seconds(*elapsed)), Ink::Dim));
     }
     if failed {
-        tail.push(span("  ✗", Ink::Red).bold());
+        tail.push(span("  ✗", Ink::Bad).bold());
     } else if let Some(code) = code {
-        tail.push(span(format!("  ✗ Code {code}"), Ink::Red).bold());
+        tail.push(span(format!("  ✗ Code {code}"), Ink::Bad).bold());
     }
     let mut rows = vec![step(call, tail, columns)];
 
     let changes = matches!(&*call.name, "write" | "edit");
     if changes && detail {
         push_limited(&mut rows, call.diff(), DETAILED, false, |(sign, line)| {
-            let ink = if sign == '+' { Ink::Green } else { Ink::Red };
+            let ink = if sign == '+' { Ink::Good } else { Ink::Bad };
             vec![span(format!("     {sign} {}", clean(line)), ink)]
         });
     }
     let bar = |ink| span("   │ ", ink);
     if failed {
         let text = clean(output.trim_start_matches("error:").trim());
-        let lines = text.lines().map(|l| vec![bar(Ink::Red), span(l, Ink::Red)]);
+        let lines = text.lines().map(|l| vec![bar(Ink::Bad), span(l, Ink::Bad)]);
         // The model corrects itself; the reason is enough.
         let limit = if detail { DETAILED } else { 1 };
         rows.extend(lines.take(limit));
@@ -369,19 +369,19 @@ pub fn call(call: &Call, columns: usize, detail: bool) -> Vec<Row> {
             let command = clean(command);
             let lines = command.lines().collect();
             push_limited(&mut rows, lines, DETAILED, false, |l| {
-                vec![bar(Ink::Gold), span(l, Ink::Gold)]
+                vec![bar(Ink::Work), span(l, Ink::Work)]
             });
         }
         let text = clean(output);
         push_limited(&mut rows, text.lines().collect(), DETAILED, false, |l| {
-            vec![bar(ink), span(l, Ink::Cream)]
+            vec![bar(ink), span(l, Ink::Text)]
         });
     } else if code.is_some() {
         // The last lines usually say what went wrong.
         let text = clean(output);
         let lines = text.lines().skip(1).filter(|l| !l.trim().is_empty());
         push_limited(&mut rows, lines.collect(), 4, true, |l| {
-            vec![bar(Ink::Red), span(l, Ink::Cream)]
+            vec![bar(Ink::Bad), span(l, Ink::Text)]
         });
     }
     rows
@@ -407,7 +407,7 @@ fn push_limited<T>(
     if hidden > 0 {
         rows.push(vec![span(
             format!("     … {hidden} weitere Zeilen"),
-            Ink::Tan,
+            Ink::Dim,
         )]);
     }
 }
@@ -512,13 +512,13 @@ fn markdown(text: &str, columns: usize) -> Vec<Row> {
             continue;
         }
         if code {
-            rows.extend(wrap(&[span(format!("  {line}"), Ink::Orange)], columns));
+            rows.extend(wrap(&[span(format!("  {line}"), Ink::Accent)], columns));
             continue;
         }
         let title = content.trim_start_matches('#');
         if title.len() < content.len() && title.starts_with(' ') {
             let title = title.trim().replace("**", "");
-            rows.extend(wrap(&[span(title, Ink::Cream).bold()], columns));
+            rows.extend(wrap(&[span(title, Ink::Text).bold()], columns));
             continue;
         }
         let bullet = content
@@ -530,11 +530,7 @@ fn markdown(text: &str, columns: usize) -> Vec<Row> {
         };
         let tail = " ".repeat(width(&head));
         let body = wrap(&inline(rest), columns.saturating_sub(width(&head)));
-        rows.extend(indent(
-            body,
-            span(head, Ink::Orange),
-            span(tail, Ink::Cream),
-        ));
+        rows.extend(indent(body, span(head, Ink::Dim), span(tail, Ink::Text)));
     }
     rows
 }
@@ -552,7 +548,7 @@ fn inline(line: &str) -> Row {
             if !text.is_empty() {
                 let part = span(
                     std::mem::take(&mut text),
-                    if code { Ink::Orange } else { Ink::Cream },
+                    if code { Ink::Accent } else { Ink::Text },
                 );
                 row.push(if bold { part.bold() } else { part });
             }
@@ -619,16 +615,16 @@ mod tests {
 
     #[test]
     fn wraps_at_spaces_and_keeps_styles() {
-        let row = [span("eins ", Ink::Red), span("zwei drei", Ink::Tan)];
+        let row = [span("eins ", Ink::Bad), span("zwei drei", Ink::Dim)];
         let rows = wrap(&row, 9);
         assert_eq!(text(&rows), ["eins zwei", "drei"]);
-        assert_eq!(rows[0][1].ink, Ink::Tan);
+        assert_eq!(rows[0][1].ink, Ink::Dim);
         assert_eq!(
-            text(&wrap(&[span("abcdefg", Ink::Red)], 3)),
+            text(&wrap(&[span("abcdefg", Ink::Bad)], 3)),
             ["abc", "def", "g"]
         );
         assert_eq!(
-            text(&wrap(&[span("    abcdef", Ink::Red)], 6)),
+            text(&wrap(&[span("    abcdef", Ink::Bad)], 6)),
             ["    ab", "cdef"]
         );
         assert_eq!(wrap(&[], 5).len(), 1);
@@ -639,7 +635,7 @@ mod tests {
         let rows = markdown("# Titel\n- **fett** und `x*y`\n```rs\nlet a;\n```", 12);
         assert_eq!(text(&rows), ["Titel", "• fett und", "  x*y", "  let a;"]);
         assert!(rows[0][0].bold && rows[1][1].bold);
-        assert_eq!(rows[2][1].ink, Ink::Orange);
+        assert_eq!(rows[2][1].ink, Ink::Accent);
     }
 
     #[test]
@@ -724,7 +720,7 @@ mod tests {
             done("write", json!({ "path": "a.txt", "content": "1\n2\n" })),
             done("write", json!({ "path": "lang.txt", "content": "1\n" })),
             end(State::Done),
-            Item::Note("Hinweis".into(), Ink::Orange),
+            Item::Note("Hinweis".into(), Ink::Accent),
         ];
         let expected = [
             " ▌ Baue",
