@@ -29,15 +29,43 @@ Das Modell läuft auf deinem Rechner.
 
 <br>
 
-| | |
-|---|---|
-| **Lokal** | Arbeitet mit llama.cpp oder jedem Server mit OpenAI-kompatibler Schnittstelle. |
-| **Ohne Einrichtung** | Findet `llama-server` und GGUF-Modelle, startet den Server selbst und beendet ihn wieder. |
-| **Abgeschirmt** | Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur das Projekt sieht und kein Netzwerk hat. |
-| **Rücknehmbar** | Der Agent arbeitet in einer Kopie. Erst fertige Aufgaben kommen ins Projekt, `/undo` nimmt sie zurück. |
-| **Parallel** | Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie. Ein Planer macht aus einem Ziel Aufgaben. |
-| **Übersichtlich** | Oberfläche im Terminal mit Verlauf, Git-Diffs der Änderungen und Warteschlange für weitere Aufgaben. |
-| **Ein Programm** | Eine einzelne Datei für Linux und Windows, die sich selbst aktualisiert. Für Skripte: `agento task "…"`. |
+<table>
+<tr><td><b>Lokal</b></td><td>
+
+Arbeitet mit llama.cpp oder jedem Server mit OpenAI-kompatibler Schnittstelle.
+
+</td></tr>
+<tr><td><b>Ohne Einrichtung</b></td><td>
+
+Findet `llama-server` und GGUF-Modelle, startet den Server selbst und beendet ihn wieder.
+
+</td></tr>
+<tr><td><b>Abgeschirmt</b></td><td>
+
+Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur das Projekt sieht und kein Netzwerk hat.
+
+</td></tr>
+<tr><td><b>Rücknehmbar</b></td><td>
+
+Der Agent arbeitet in einer Kopie. Erst fertige Aufgaben kommen ins Projekt, `/undo` nimmt sie zurück.
+
+</td></tr>
+<tr><td><b>Parallel</b></td><td>
+
+Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie. Ein Planer macht aus einem Ziel Aufgaben.
+
+</td></tr>
+<tr><td><b>Übersichtlich</b></td><td>
+
+Oberfläche im Terminal mit Verlauf, Git-Diffs der Änderungen und Warteschlange für weitere Aufgaben.
+
+</td></tr>
+<tr><td><b>Ein Programm</b></td><td>
+
+Eine einzelne Datei für Linux und Windows, die sich selbst aktualisiert. Für Skripte: `agento task "…"`.
+
+</td></tr>
+</table>
 
 ## So arbeitet Agento
 
