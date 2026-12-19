@@ -4,6 +4,7 @@
 
 use crate::config::Result;
 use crate::model::Model;
+use crate::reviewer::{Rejected, Reviewer};
 use crate::tools::Tools;
 use crate::worker::{Emit, Session, Stats};
 use crate::workspace::{Outcome, Place, Workspace};
@@ -25,6 +26,8 @@ pub struct Agent {
     /// separates the work. Without a folder, the agent works in the project
     /// itself.
     pub space: Option<Space>,
+    /// Who looks at the change before it lands, and the task it is for.
+    pub review: Option<(Arc<Reviewer>, String)>,
 }
 
 /// What became of a task.
@@ -97,7 +100,24 @@ impl Agent {
                 } else {
                     None
                 };
+                // Last, a reviewer reads what would land.
+                let wanted = self.review.as_ref();
+                let wanted = wanted.filter(|_| matches!(result, Some(Ok(_))) && touched.is_none());
+                let mut rejected = false;
+                if let Some((reviewer, task)) = wanted {
+                    let diff = space.diff().await.ok().flatten().unwrap_or_default();
+                    if !diff.trim().is_empty() {
+                        let root = self.tools.root();
+                        let (defects, cost) = reviewer.judge(&root, task, &diff, emit).await;
+                        self.session.stats.add(&cost);
+                        if let Some(defects) = defects {
+                            result = Some(Err(Box::new(Rejected(defects))));
+                            rejected = true;
+                        }
+                    }
+                }
                 let outcome = match touched {
+                    None if rejected => space.pending().await,
                     Some((pending, touched)) => {
                         if !touched.is_empty() {
                             let touched = touched.join(", ");
@@ -341,6 +361,7 @@ mod tests {
             session: Session::new(model, tools.clone(), limits, false),
             tools,
             space: Some(Arc::new(tokio::sync::Mutex::new(space))),
+            review: None,
         };
         (agent, project)
     }

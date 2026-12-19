@@ -206,6 +206,8 @@ pub struct Limits {
     /// How often a task is taken up again where it stopped: at the step
     /// limit, or when the project has changed in the same places.
     pub attempts: usize,
+    /// Whether a reviewer looks at the change of a task before it lands.
+    pub review: bool,
     /// Paths that a task may not change, from `[protect]` of the project
     /// and of the user.
     #[serde(skip)]
@@ -223,6 +225,7 @@ impl Default for Limits {
             shell_timeout: 120,
             output_chars: 8000,
             attempts: 3,
+            review: true,
             protected: Vec::new(),
             checks: Vec::new(),
         }

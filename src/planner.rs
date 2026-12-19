@@ -71,6 +71,11 @@ impl Planner {
         }
     }
 
+    /// The goals as the workers of a plan of several tasks are told them.
+    pub fn goal(goals: &[String]) -> String {
+        goals.join("\n")
+    }
+
     /// The tasks that are still missing once these have ended, or none.
     pub async fn replan(&mut self, ended: &[Task], emit: Emit<'_>) -> Result<Vec<Planned>> {
         self.ask(&feedback(ended), emit).await
@@ -112,10 +117,11 @@ fn feedback(ended: &[Task]) -> String {
     let lines: Vec<String> = ended.iter().map(line).collect();
     format!(
         "The tasks have ended like this:\n{}\n\nThe changes of the tasks that are done are in \
-        the project. Tasks that failed have changed nothing there. Plan the tasks that are \
-        still missing for the goal, smaller ones where a task was too much for one go, and \
-        number them from 1 again. If nothing is missing, or no further task can help, answer \
-        with an empty array and the user will be told.",
+        the project. Tasks that failed have changed nothing there. Now check the project \
+        against the goal: read what has changed and whether the parts fit together. Then plan \
+        the tasks that are still missing for the goal, smaller ones where a task was too much \
+        for one go, and number them from 1 again. If the goal is reached, or no further task \
+        can help, answer with an empty array and the user will be told.",
         lines.join("\n")
     )
 }
@@ -174,6 +180,11 @@ pub fn brief(task: &Task, built_on: &[&Task]) -> String {
             text += &format!("\n- {}: {}", dep.description, dep.result);
         }
     }
+    if !task.goal.is_empty() {
+        text += "\n\nFor context only: your task is one part of this goal of the user. Other \
+            engineers do the other parts, so do only your task.\n";
+        text += &task.goal;
+    }
     text
 }
 
@@ -226,6 +237,11 @@ mod tests {
             "{text}"
         );
         assert_eq!(brief(&first, &[]), "Parser bauen");
+        let part = Task {
+            goal: "Baue alles".into(),
+            ..first
+        };
+        assert!(brief(&part, &[]).ends_with("do only your task.\nBaue alles"));
     }
 
     #[test]

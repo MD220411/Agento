@@ -295,7 +295,9 @@ Was du `agento task` gibst, ist ein Ziel. Ein Planer liest zuerst das Projekt, o
 
 - Ein kleines Ziel wird zu genau einer Aufgabe und startet sofort.
 - Mehrere Aufgaben zeigt Agento als Plan und fragt, ob er laufen soll. `--yes` startet ohne Rückfrage. Ohne Terminal, etwa in einem Skript, bleibt der Plan im Aufgabengraphen stehen, bis `agento run` ihn ausführt.
-- Landet nicht alles, bekommt der Planer die Berichte zurück und plant einmal neu, zum Beispiel kleinere Aufgaben. Danach meldet Agento, was offen ist.
+- Sagt ein Agent, er sei fertig, und sind die Checks des Projekts grün, liest ein Prüfer die Änderung, bevor sie landet. Er kennt die Aufgabe und den Diff, nicht den Bericht des Agenten. Findet er Mängel, bekommt derselbe Agent sie zurück; das zählt als Anlauf. `review = false` unter `[limits]` schaltet den Prüfer ab.
+- Ist ein Plan aus mehreren Aufgaben gelandet, prüft der Planer das Projekt gegen das Ziel und plant, was noch fehlt.
+- Landet nicht alles, bekommt der Planer die Berichte zurück und plant neu, zum Beispiel kleinere Aufgaben. Für beides zusammen gibt es eine Runde; danach meldet Agento, was offen ist.
 - Liefert der Planer keinen brauchbaren Plan, laufen die Texte als Aufgaben, wie sie eingegeben sind. `--no-plan` überspringt den Planer ganz.
 
 Die Oberfläche arbeitet noch ohne Planer: Dort ist jede Eingabe eine Aufgabe für den geöffneten Agenten.
@@ -328,6 +330,7 @@ steps = 100
 shell_timeout = 120
 output_chars = 8000
 attempts = 3            # so oft nimmt ein Agent eine Aufgabe wieder auf
+review = true           # ein Prüfer liest jede Änderung von agento task, bevor sie landet
 ```
 
 - Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange.

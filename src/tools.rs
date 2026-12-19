@@ -212,7 +212,7 @@ impl Tools {
         *self.waited.lock().unwrap()
     }
 
-    fn root(&self) -> PathBuf {
+    pub fn root(&self) -> PathBuf {
         self.root.lock().unwrap().clone()
     }
 

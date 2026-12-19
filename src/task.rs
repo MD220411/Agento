@@ -5,6 +5,7 @@ use crate::config::{self, Isolation, Limits, Result, ToolMode};
 use crate::graph::{self, Status, Store};
 use crate::model::Model;
 use crate::planner::{self, Planned, Planner};
+use crate::reviewer::{Rejected, Reviewer};
 use crate::sandbox::{Fence, Sandbox};
 use crate::scheduler::{self, Agent, Demand, End, Ran, Space};
 use crate::tools::{self, Tools};
@@ -157,10 +158,15 @@ impl Shared {
             ui::saved::start(folder, task, self.text_mode);
             session.keep(ui::saved::conversation(folder));
         }
+        let review = self.limits.review.then(|| {
+            let reviewer = Reviewer::new(self.model.clone(), &self.limits);
+            (Arc::new(reviewer), task.to_string())
+        });
         let agent = Agent {
             session,
             tools,
             space: space.map(|space| Arc::new(tokio::sync::Mutex::new(space))),
+            review,
         };
         (agent, folder)
     }
@@ -305,7 +311,8 @@ async fn work(
             match ask(new.plan(tasks, &printer("[Plan] ", &shared)), &shared).await? {
                 Ok(planned) => {
                     print_stats("[Plan] ", new.stats());
-                    ids = enter_planned(&store, &planned, home.as_deref(), own, true)?;
+                    let goal = Planner::goal(tasks);
+                    ids = enter_planned(&store, &planned, &goal, home.as_deref(), own, true)?;
                     planner = Some(new);
                 }
                 Err(e) => eprintln!(
@@ -376,11 +383,15 @@ async fn work(
             sandbox,
         };
         let (mut first, mut all, mut round) = (space, Vec::new(), 0);
+        // The one task of a small goal has had its reviewer; a plan of
+        // several is checked as a whole against the goal.
+        let mut whole = several;
         loop {
             let ends = batch(&ids, &store, &places, first.take(), shared.clone()).await;
             let landed = ends.iter().all(|end| *end == End::Landed);
             let stopped = *shared.stopped.borrow();
-            let Some(planner) = planner.as_mut().filter(|_| !landed && !stopped) else {
+            let wanted = !landed || whole;
+            let Some(planner) = planner.as_mut().filter(|_| wanted && !stopped) else {
                 all.extend(ends);
                 break;
             };
@@ -395,7 +406,12 @@ async fn work(
                 .iter()
                 .filter_map(|id| graph.get(*id).cloned())
                 .collect();
-            eprintln!("Nicht alles ist gelandet. Der Planer liest die Berichte …");
+            match landed {
+                true => {
+                    eprintln!("Alles ist gelandet. Der Planer prüft das Ergebnis gegen das Ziel …")
+                }
+                false => eprintln!("Nicht alles ist gelandet. Der Planer liest die Berichte …"),
+            }
             let again = ask(
                 planner.replan(&ended, &printer("[Plan] ", &shared)),
                 &shared,
@@ -405,8 +421,15 @@ async fn work(
                 Ok(planned) if !planned.is_empty() => {
                     // What failed is replaced by the new tasks.
                     all.extend(ends.into_iter().filter(|end| *end == End::Landed));
-                    ids = enter_planned(&store, &planned, None, None, false)?;
+                    whole = false;
+                    ids =
+                        enter_planned(&store, &planned, &Planner::goal(tasks), None, None, false)?;
                     println!("{}", show_plan(&store.read()?, &ids));
+                }
+                Ok(_) if landed => {
+                    eprintln!("Der Planer sieht das Ziel erreicht.");
+                    all.extend(ends);
+                    break;
                 }
                 Ok(_) => {
                     eprintln!("Der Planer sieht keine Aufgabe, die weiterhilft.");
@@ -483,6 +506,7 @@ fn show_plan(graph: &graph::Graph, ids: &[usize]) -> String {
 fn enter_planned(
     store: &Store,
     planned: &[Planned],
+    goal: &str,
     home: Option<&Path>,
     own: Option<usize>,
     fresh: bool,
@@ -497,10 +521,15 @@ fn enter_planned(
             graph.tasks.clear();
         }
         let mut ids: Vec<usize> = Vec::new();
+        let several = planned.len() > 1;
         for planned in planned {
             let id = graph.add(&planned.description);
             let task = graph.get_mut(id).expect("just added");
             task.acceptance = planned.acceptance.clone();
+            // The one task of a small goal is the goal.
+            if several {
+                task.goal = goal.to_string();
+            }
             task.files = planned.files.clone();
             // Positions in the plan become the ids of its tasks.
             task.deps = planned
@@ -611,6 +640,15 @@ fn carry_on(ran: &Ran) -> Option<(String, String)> {
     if let End::Conflict(files) = ran.end() {
         let why = format!("Konflikt in {}.", files.join(", "));
         return Some((why, scheduler::conflict_remark(&files)));
+    }
+    if let Some(Err(e)) = &ran.result {
+        if let Some(Rejected(defects)) = e.downcast_ref::<Rejected>() {
+            let remark = format!(
+                "A reviewer has read your change and found these defects. Fix them, then call \
+                `done` again. Your changes so far are kept.\n{defects}"
+            );
+            return Some(("Der Prüfer hat Mängel gefunden.".to_string(), remark));
+        }
     }
     let out_of_steps = matches!(&ran.result, Some(Err(e)) if e.is::<OutOfSteps>());
     out_of_steps.then(|| {
@@ -1149,7 +1187,11 @@ mod tests {
             config: project.join("agento.toml"),
             user: None,
             endpoint,
-            limits: Limits::default(),
+            // Most scenarios are about something else than the reviewer.
+            limits: Limits {
+                review: false,
+                ..Limits::default()
+            },
             isolation: Isolation::default(),
             exec: user.join(Exec::default()),
             sandbox: None,
@@ -1502,6 +1544,88 @@ mod tests {
         };
         assert!(matches!(&ends[..], [End::Failed(_)]), "{ends:?}");
         assert_eq!(graph_of(&project).tasks.len(), 2);
+    }
+
+    /// A worker that writes what it is told into `a.txt`, and a reviewer
+    /// that finds a defect in the first `rejections` changes it sees.
+    fn reviewed(rejections: usize) -> impl Fn(&str, usize) -> Value + Send + Sync {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        move |task: &str, step: usize| {
+            if task.starts_with("Review this change.") {
+                // It knows the task and the change, not the report.
+                assert!(
+                    task.contains("The task:\nbauen") && task.contains("+++ b/a.txt"),
+                    "{task}"
+                );
+                assert!(!task.contains("bauen fertig"), "{task}");
+                let seen = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let result = if seen < rejections { "failed" } else { "done" };
+                return text_call(
+                    "done",
+                    json!({ "result": result, "summary": "a.txt: x fehlt" }),
+                );
+            }
+            // Counted over the whole conversation: steps 1 and 2 are the
+            // first attempt, the next two the second, and so on.
+            match step % 2 {
+                1 => text_call(
+                    "write",
+                    json!({ "path": "a.txt", "content": format!("Stand {step}") }),
+                ),
+                _ => text_call("done", json!({ "summary": "bauen fertig" })),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_with_defects_goes_back_to_its_worker() {
+        let (url, _) = fake::agents(1, 0, reviewed(1)).await;
+        let (mut setup, project) = setup("review-again", url, None);
+        setup.limits.review = true;
+        let done = run(&["bauen"], setup).await;
+        assert!(
+            matches!(&done, Done::One(answer) if answer == "bauen fertig"),
+            "{done:?}"
+        );
+        // What landed is the change of the second attempt.
+        assert_eq!(read(project.join("a.txt")), "Stand 3\n");
+        let graph = graph_of(&project);
+        assert_eq!(graph.get(1).unwrap().attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn a_change_the_reviewer_never_accepts_does_not_land() {
+        let (url, _) = fake::agents(1, 0, reviewed(9)).await;
+        let (mut setup, project) = setup("review-never", url, None);
+        (setup.limits.review, setup.limits.attempts) = (true, 2);
+        let tasks = ["bauen".to_string()];
+        let never = std::future::pending();
+        let error = work(&tasks, None, setup, never).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Der Prüfer hat Mängel gefunden: a.txt: x fehlt"
+        );
+        assert_eq!(read(project.join("a.txt")), "a\n");
+        let graph = graph_of(&project);
+        let task = graph.get(1).unwrap();
+        assert_eq!((task.status, task.attempts), (Status::Failed, 2));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_that_has_landed_is_checked_against_the_goal() {
+        let two = r#"[{"description": "eins bauen"}, {"description": "zwei bauen"}]"#;
+        let missing = r#"[{"description": "drei bauen"}]"#;
+        let (url, _) = fake::agents(2, 0, team(&[two, missing])).await;
+        let (setup, project) = setup("plan-whole", url, None);
+        let done = planned(&["Baue alles"], Approval::Given, setup).await;
+        let Done::Many(ends) = &done else {
+            panic!("{done:?}")
+        };
+        assert_eq!(ends[..], [End::Landed, End::Landed, End::Landed]);
+        assert!(project.join("drei.txt").exists());
+        // A worker of a plan knows the goal its task is a part of.
+        assert!(read(project.join("eins.txt")).ends_with("do only your task.\nBaue alles\n"));
+        assert!(!read(project.join("drei.txt")).contains("Baue alles"));
     }
 
     #[test]

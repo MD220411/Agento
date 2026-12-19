@@ -3,6 +3,7 @@ mod doctor;
 mod graph;
 mod model;
 mod planner;
+mod reviewer;
 mod sandbox;
 mod scheduler;
 mod server;
