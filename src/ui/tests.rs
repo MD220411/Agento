@@ -804,3 +804,101 @@ async fn quitting_waits_a_little_for_running_landings() {
         screens[0]
     );
 }
+
+/// A planner that answers `plans` in turn, and workers that write the
+/// first word of their task into a file with that name.
+fn team(plans: &[&'static str]) -> impl Fn(&str, usize) -> Value + Send + Sync {
+    let plans = plans.to_vec();
+    move |task: &str, step: usize| {
+        if task.starts_with("Plan th") {
+            let plan = plans.get(step - 1).unwrap_or(&"[]");
+            return text_call("done", json!({ "result": "done", "summary": plan }));
+        }
+        let name = task.split_whitespace().next().unwrap_or("leer");
+        match step {
+            1 => text_call(
+                "write",
+                json!({ "path": format!("{name}.txt"), "content": task }),
+            ),
+            _ => text_call("done", json!({ "summary": format!("{name} fertig") })),
+        }
+    }
+}
+
+async fn connect(app: &mut App, url: String) {
+    let mut endpoint = Endpoint::new(url);
+    (endpoint.tools, endpoint.slots) = (ToolMode::Text, 2);
+    let model = Model::connect(endpoint, Arc::default()).await.unwrap();
+    app.link = Link::Ready(Arc::new(model));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_goal_becomes_a_plan_that_agents_carry_out_once_approved() {
+    let two = r#"[{"description": "eins bauen", "acceptance": "eins.txt steht"},
+        {"description": "zwei bauen", "deps": [1]}]"#;
+    let (url, _) = fake::agents(2, 0, team(&[two])).await;
+    let (mut app, mut rx, project) = agents("ui-plan");
+    connect(&mut app, url).await;
+    command(&mut app, "/go");
+    assert!(text(&mut app, 100, 30).contains("Es gibt keinen Plan"));
+    command(&mut app, "/plan Baue beides");
+    assert!(app.planning);
+    until(&mut app, &mut rx, |app| !app.planning).await;
+    let screen = text(&mut app, 100, 40);
+    assert!(screen.contains("Plan mit 2 Aufgaben:"), "{screen}");
+    assert!(screen.contains("fertig, wenn: eins.txt steht"), "{screen}");
+    assert!(screen.contains("/go führt den Plan aus"), "{screen}");
+    // Nothing runs before the user has said so.
+    assert_eq!((app.lanes.len(), app.working()), (1, 0));
+
+    command(&mut app, "/go");
+    assert_eq!(
+        (app.lanes.len(), app.working()),
+        (2, 1),
+        "the second builds on the first"
+    );
+    until(&mut app, &mut rx, |app| app.plan.is_none() && !app.planning).await;
+    // The conversation of the user stays its own; each task had an agent.
+    assert_eq!(app.lanes.len(), 3);
+    assert!(app.lane().tasks.is_empty());
+    assert!(project.join("eins.txt").exists());
+    let told = std::fs::read_to_string(project.join("zwei.txt")).unwrap();
+    assert!(told.contains("- eins bauen: eins fertig"), "{told}");
+    let screen = text(&mut app, 100, 40);
+    assert!(
+        screen.contains("Plan beendet: 2 von 2 Aufgaben sind gelandet."),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Der Planer sieht keine weitere Aufgabe"),
+        "{screen}"
+    );
+    let graph = app.store.read().unwrap();
+    assert!(graph.is_settled() && graph.tasks.len() == 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_goal_starts_at_once_and_a_new_plan_replaces_an_old_one() {
+    let two = r#"[{"description": "eins bauen"}, {"description": "zwei bauen"}]"#;
+    let one = r#"[{"description": "klein bauen"}]"#;
+    let (url, _) = fake::agents(2, 0, team(&[two])).await;
+    let (mut app, mut rx, project) = agents("ui-plan-small");
+    connect(&mut app, url).await;
+    command(&mut app, "/plan Baue beides");
+    until(&mut app, &mut rx, |app| !app.planning).await;
+    assert_eq!(app.store.read().unwrap().tasks.len(), 2);
+
+    // Each plan has a planner of its own, which begins anew.
+    let (url, _) = fake::agents(2, 0, team(&[one])).await;
+    connect(&mut app, url).await;
+    command(&mut app, "/plan Baue es klein");
+    until(&mut app, &mut rx, |app| app.plan.is_none() && !app.planning).await;
+    assert!(project.join("klein.txt").exists() && !project.join("eins.txt").exists());
+    let graph = app.store.read().unwrap();
+    assert_eq!(graph.tasks.len(), 1, "the plan that never ran is gone");
+    let screen = text(&mut app, 100, 40);
+    assert!(
+        screen.contains("Plan beendet: Die Aufgabe ist gelandet."),
+        "{screen}"
+    );
+}

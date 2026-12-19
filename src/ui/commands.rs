@@ -29,6 +29,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "",
         "Änderungen einer unfertigen Aufgabe ins Projekt übernehmen",
     ),
+    (
+        "plan",
+        "<Ziel>",
+        "ein Ziel vom Planer in Aufgaben für mehrere Agenten zerlegen lassen",
+    ),
+    ("go", "", "den gezeigten Plan ausführen"),
     ("resume", "", "letztes Gespräch zurückholen"),
     ("model", "<Name>", "Modell wechseln oder starten"),
     ("server", "<Adresse>", "Modellserver wechseln"),
@@ -134,6 +140,8 @@ impl App {
             "save" => self.save_config(),
             "mouse" => self.mascot.on = !self.mascot.on,
             "new" => self.renew(arg),
+            "plan" => self.plan(arg),
+            "go" => self.go(),
             "steps" if arg.parse().is_ok_and(|n: usize| n > 0) => {
                 self.limits.steps = arg.parse().unwrap_or(self.limits.steps);
                 self.note(&format!("Schrittlimit: {arg}"), Ink::Orange);
