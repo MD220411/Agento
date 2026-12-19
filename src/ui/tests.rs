@@ -125,6 +125,15 @@ fn a_wide_window_shows_the_overview_beside_the_history() {
     ] {
         assert!(wide.contains(part), "{part} fehlt in\n{wide}");
     }
+    // Scrolled up, the line below says how much follows and still joins.
+    app.lane_mut().push(Item::Text("Zeile\n\n".repeat(40)));
+    text(&mut app, 120, 24);
+    app.scroll(-5);
+    let scrolled = text(&mut app, 120, 24);
+    assert!(
+        scrolled.contains("┴") && scrolled.contains("↓ 5 Zeilen"),
+        "{scrolled}"
+    );
     // Too narrow for both, another view, or switched off.
     assert!(!text(&mut app, 100, 24).contains("AUFGABEN"));
     command(&mut app, "/panel");

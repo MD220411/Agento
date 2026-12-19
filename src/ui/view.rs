@@ -84,9 +84,10 @@ pub fn frame(app: &mut App, width: usize, height: usize) -> (Vec<Row>, (usize, u
     rows.extend(queue);
     rows.extend(notices);
     rows.extend(menu);
+    let joint = joined.map(|at| (at, '┴'));
     rows.push(match below {
-        0 => rule(width, (0, 0), joined.map(|at| (at, '┴'))),
-        below => rule_with_note(width, below),
+        0 => rule(width, (0, 0), joint),
+        below => rule_with_note(width, below, joint),
     });
     let cursor = (3 + x, rows.len() + y - skipped);
     if app.input.is_empty() {
@@ -190,15 +191,14 @@ fn rule(columns: usize, (start, size): (usize, usize), joint: Option<(usize, cha
 }
 
 /// A line that says how much of the body lies below what is shown.
-fn rule_with_note(columns: usize, below: usize) -> Row {
+fn rule_with_note(columns: usize, below: usize, joint: Option<(usize, char)>) -> Row {
     let note = fit(&format!(" ↓ {below} Zeilen "), columns);
     let after = columns.saturating_sub(width(&note)).min(2);
     let before = columns - width(&note) - after;
-    vec![
-        span("─".repeat(before), Ink::Faint),
-        span(note, Ink::Work),
-        span("─".repeat(after), Ink::Faint),
-    ]
+    let mut row = rule(before, (0, 0), joint);
+    row.push(span(note, Ink::Work));
+    row.push(span("─".repeat(after), Ink::Faint));
+    row
 }
 
 /// Columns of the gauge for the context window.

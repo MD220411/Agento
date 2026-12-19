@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthChar;
 /// for text, one accent for controls, and a color each for work in progress,
 /// caution, success and failure. They come from the fixed part of the
 /// 256-color palette, so no terminal theme turns them into something else.
-/// The aliases are the names that conversations saved before 0.9 use.
+/// The aliases are the names that conversations saved by older versions use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Ink {
     Black = 16,
