@@ -47,9 +47,9 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "Verlauf mit allen Details als Textdatei sichern",
     ),
     (
-        "mouse",
+        "panel",
         "",
-        "die Maus neben dem Verlauf zeigen oder verbergen",
+        "die Übersicht neben dem Verlauf zeigen oder verbergen",
     ),
     ("quit", "", "beenden"),
 ];
@@ -132,14 +132,14 @@ impl App {
             "quit" => self.quit = true,
             "export" => self.export(),
             "save" => self.save_config(),
-            "mouse" => self.mascot.on = !self.mascot.on,
+            "panel" => self.panel = !self.panel,
             "new" => self.renew(arg),
             "steps" if arg.parse().is_ok_and(|n: usize| n > 0) => {
                 self.limits.steps = arg.parse().unwrap_or(self.limits.steps);
-                self.note(&format!("Schrittlimit: {arg}"), Ink::Orange);
+                self.note(&format!("Schrittlimit: {arg}"), Ink::Accent);
             }
             "model" | "server" | "tools" if working => {
-                self.note("Das geht erst, wenn kein Agent mehr arbeitet.", Ink::Copper)
+                self.note("Das geht erst, wenn kein Agent mehr arbeitet.", Ink::Warn)
             }
             "network" if arg == "an" || arg == "aus" => {
                 let wanted = Isolation {
@@ -149,10 +149,10 @@ impl App {
                 let tools = &self.lane().tools;
                 if tools.sandbox().is_none() && tools.fence().is_none() {
                     let text = "Ohne Container gilt das nicht: Befehle haben deine Rechte.";
-                    self.note(text, Ink::Copper);
+                    self.note(text, Ink::Warn);
                 } else if self.isolate(wanted) {
                     let text = format!("Netzwerk für Befehle: {arg}.{later}");
-                    self.note(&text, Ink::Orange);
+                    self.note(&text, Ink::Accent);
                 }
             }
             "container" if arg == "an" || arg == "aus" => {
@@ -171,19 +171,19 @@ impl App {
                         true => format!("Befehle laufen mit bwrap abgeschirmt.{later}"),
                         false => format!("Container für Befehle: {arg}.{later}"),
                     };
-                    self.note(&text, Ink::Orange);
+                    self.note(&text, Ink::Accent);
                 }
             }
             "close" | "undo" | "apply" | "resume" if busy => self.note(
                 "Das geht erst, wenn die laufende Aufgabe beendet ist.",
-                Ink::Copper,
+                Ink::Warn,
             ),
             "close" => self.close_lane(),
             "undo" => self.lane_mut().settle(true),
             "apply" => self.lane_mut().settle(false),
             "resume" if !self.lane().tasks.is_empty() => self.note(
                 "Das geht nur in einem leeren Verlauf, direkt nach dem Start oder nach /new.",
-                Ink::Copper,
+                Ink::Warn,
             ),
             "resume" => self.restore(true, false),
             "model" if !arg.is_empty() => {
@@ -196,7 +196,7 @@ impl App {
                 if let Some(file) = file.filter(|_| !served) {
                     self.launch(&file);
                 } else {
-                    self.note(&format!("Modell: {arg}"), Ink::Orange);
+                    self.note(&format!("Modell: {arg}"), Ink::Accent);
                     self.endpoint.model = arg.into();
                     self.connect();
                 }
@@ -212,7 +212,7 @@ impl App {
                     self.endpoint.start = config::start_for(&user, arg);
                 }
                 (self.untested, self.found) = (false, None);
-                self.note(&format!("Modellserver: {arg}"), Ink::Orange);
+                self.note(&format!("Modellserver: {arg}"), Ink::Accent);
                 self.connect();
             }
             "tools" if arg == "native" || arg == "text" => {
@@ -227,7 +227,7 @@ impl App {
                 }
                 self.note(
                     &format!("Tool-Aufrufe: {arg}. Ein neues Gespräch beginnt."),
-                    Ink::Orange,
+                    Ink::Accent,
                 );
                 self.connect();
             }
@@ -237,7 +237,7 @@ impl App {
                     Some((name, args, about)) => format!("/{name} {args} – {about}"),
                     None => format!("Den Befehl /{name} gibt es nicht. / zeigt alle."),
                 };
-                self.note(&text, Ink::Copper);
+                self.note(&text, Ink::Warn);
             }
         }
     }
@@ -248,7 +248,7 @@ impl App {
         let new = match Sandbox::find(&self.root, &self.lane().work, &isolation) {
             Ok(new) => new,
             Err(e) => {
-                self.note(&e.to_string(), Ink::Red);
+                self.note(&e.to_string(), Ink::Bad);
                 return false;
             }
         };
@@ -258,13 +258,13 @@ impl App {
                 true => "Dafür braucht Agento Podman, Docker oder bwrap.",
                 false => "Dafür braucht Agento Podman oder Docker.",
             };
-            self.note(text, Ink::Copper);
+            self.note(text, Ink::Warn);
             return false;
         }
         if new.is_none() && self.lanes.len() > 1 {
             let text = "Ohne Container arbeitet nur ein Agent. Schließe vorher die anderen mit \
                 /close.";
-            self.note(text, Ink::Copper);
+            self.note(text, Ink::Warn);
             return false;
         }
         self.isolation = isolation;
@@ -295,12 +295,12 @@ impl App {
             .create_new(true)
             .open(&self.config);
         match file.and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes())) {
-            Ok(()) => self.note(&format!("Gesichert: {path}"), Ink::Green),
+            Ok(()) => self.note(&format!("Gesichert: {path}"), Ink::Good),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.note(
                 &format!("{path} gibt es schon und bleibt unverändert. Trage dort ein:\n{text}"),
-                Ink::Copper,
+                Ink::Warn,
             ),
-            Err(e) => self.note(&format!("{path}: {e}"), Ink::Red),
+            Err(e) => self.note(&format!("{path}: {e}"), Ink::Bad),
         }
     }
 
@@ -314,8 +314,8 @@ impl App {
             .and_then(|()| std::fs::write(dir.join(".gitignore"), "*\n"))
             .and_then(|()| std::fs::write(&path, text));
         match written {
-            Ok(()) => self.note(&format!("Gesichert: {}", path.display()), Ink::Green),
-            Err(e) => self.note(&format!("{}: {e}", path.display()), Ink::Red),
+            Ok(()) => self.note(&format!("Gesichert: {}", path.display()), Ink::Good),
+            Err(e) => self.note(&format!("{}: {e}", path.display()), Ink::Bad),
         }
     }
 }

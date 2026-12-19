@@ -37,7 +37,7 @@ impl Changes {
         let Some(branch) = branch else {
             let text = " Kein Git-Repository. Mit `git init` werden Änderungen hier sichtbar.";
             return Changes {
-                rows: vec![vec![span(text, Ink::Copper)]],
+                rows: vec![vec![span(text, Ink::Warn)]],
                 ..Changes::default()
             };
         };
@@ -71,15 +71,24 @@ impl Changes {
 
     /// Puts a list of all files in front of what changed in them.
     fn add_overview(&mut self, title: String) {
-        let mut rows = vec![vec![span(title, Ink::Cream).bold()]];
+        let mut rows = vec![vec![span(title, Ink::Text).bold()]];
         for title in &self.titles {
             let mut row = self.rows[*title].clone();
-            row.insert(0, span("  ", Ink::Cream));
+            row.insert(0, span("  ", Ink::Text));
             rows.push(row);
         }
         rows.push(Row::new());
+        // The names have moved down by what now stands above them.
+        for title in &mut self.titles {
+            *title += rows.len();
+        }
         rows.append(&mut self.rows);
         self.rows = rows;
+    }
+
+    /// The name of each changed file with its figures.
+    pub fn overview(&self) -> impl Iterator<Item = &Row> {
+        self.titles.iter().filter_map(|title| self.rows.get(*title))
     }
 
     fn add_file(&mut self, name: &str) -> usize {
@@ -88,7 +97,7 @@ impl Changes {
         }
         self.files += 1;
         self.rows
-            .push(vec![span(format!(" {}", clean(name)), Ink::Copper).bold()]);
+            .push(vec![span(format!(" {}", clean(name)), Ink::Accent).bold()]);
         self.titles.push(self.rows.len() - 1);
         self.rows.len() - 1
     }
@@ -113,23 +122,23 @@ impl Changes {
                 title = self.add_file(names.rsplit_once(" b/").map_or(names, |(_, name)| name));
             } else if line.starts_with("@@") {
                 head = false;
-                self.add_line(line, Ink::Tan);
+                self.add_line(line, Ink::Dim);
             } else if head {
                 let word = match line.split(' ').next() {
-                    Some("new") => ("  neu", Ink::Green),
-                    Some("deleted") => ("  gelöscht", Ink::Red),
-                    Some("Binary") => ("  binär", Ink::Tan),
+                    Some("new") => ("  neu", Ink::Good),
+                    Some("deleted") => ("  gelöscht", Ink::Bad),
+                    Some("Binary") => ("  binär", Ink::Dim),
                     _ => continue,
                 };
                 self.rows[title].push(span(word.0, word.1));
             } else if line.starts_with('+') {
                 added += 1;
-                self.add_line(line, Ink::Green);
+                self.add_line(line, Ink::Good);
             } else if line.starts_with('-') {
                 removed += 1;
-                self.add_line(line, Ink::Red);
+                self.add_line(line, Ink::Bad);
             } else {
-                self.add_line(line, Ink::Cream);
+                self.add_line(line, Ink::Text);
             }
         }
         self.add_counts(title, added, removed);
@@ -137,17 +146,17 @@ impl Changes {
 
     fn add_new(&mut self, name: &str, content: std::result::Result<String, &'static str>) {
         let title = self.add_file(name);
-        self.rows[title].push(span("  neu", Ink::Green));
+        self.rows[title].push(span("  neu", Ink::Good));
         let content = match content {
             Ok(content) => content,
             Err(why) => {
-                self.rows[title].push(span(why, Ink::Tan));
+                self.rows[title].push(span(why, Ink::Dim));
                 return;
             }
         };
         self.add_counts(title, content.lines().count(), 0);
         for line in content.lines().take(200) {
-            self.add_line(&format!("+{line}"), Ink::Green);
+            self.add_line(&format!("+{line}"), Ink::Good);
         }
     }
 }

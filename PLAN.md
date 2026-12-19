@@ -305,7 +305,6 @@ Version 0.6 erfüllt die Abnahme von Phase 2 ohne Planer: Mehrere unabhängige A
 - `/close` schließt einen ruhenden Agenten und gibt Ordner und Container frei.
 - Die Statuszeile zeigt „3 arbeiten“ und die belegten Slots, sobald es mehr als einen Agenten oder Slot gibt.
 - `/model`, `/server` und `/tools` gehen nur, wenn kein Agent arbeitet. `/steps`, `/network` und `/container` gelten ab der nächsten Aufgabe bzw. dem nächsten Container.
-- Die Maus schaut zu, solange irgendein Agent arbeitet. Bei einem Konflikt zwinkert sie nicht.
 
 **Speichern und Wiederherstellen**
 
