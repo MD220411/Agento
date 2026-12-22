@@ -1,0 +1,415 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo-light.svg" alt="Agento" width="300">
+</picture>
+
+### Coding-Agent für lokale Modelle
+
+Du beschreibst eine Aufgabe. Agento liest den Code, ändert Dateien, führt Befehle aus und prüft das Ergebnis.<br>
+Das Modell läuft auf deinem Rechner.
+
+[![Release](https://img.shields.io/github/v/release/MD220411/Agento?label=Release&color=3d73b3)](https://github.com/MD220411/Agento/releases/latest)
+![Plattformen](https://img.shields.io/badge/Plattformen-Linux%20%C2%B7%20Windows-555555)
+
+[Installation](#installation) · [Benutzung](#benutzung) · [Arbeitskopie](#arbeitskopie) · [Mehrere Agenten](#mehrere-agenten) · [Container](#container) · [Oberfläche](#oberfläche) · [Tasten und Befehle](#tasten-und-befehle) · [Der Planer](#der-planer) · [Konfiguration](#konfiguration) · [Lizenz](#lizenz)
+
+</div>
+
+<br>
+
+<div align="center">
+<img src="assets/screenshot.png" alt="Die Oberfläche von Agento: links der Verlauf mit einer fertigen und einer laufenden Aufgabe, rechts die Übersicht mit Aufgaben und geänderten Dateien" width="900">
+<br>
+<sub>Die Oberfläche bei der Arbeit, mit Beispieldaten</sub>
+</div>
+
+<br>
+
+<table>
+<tr><td><b>Lokal</b></td><td>
+
+Arbeitet mit llama.cpp oder jedem Server mit OpenAI-kompatibler Schnittstelle.
+
+</td></tr>
+<tr><td><b>Ohne Einrichtung</b></td><td>
+
+Findet `llama-server` und GGUF-Modelle, startet den Server selbst und beendet ihn wieder.
+
+</td></tr>
+<tr><td><b>Abgeschirmt</b></td><td>
+
+Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur das Projekt sieht und kein Netzwerk hat.
+
+</td></tr>
+<tr><td><b>Rücknehmbar</b></td><td>
+
+Der Agent arbeitet in einer Kopie. Erst fertige Aufgaben kommen ins Projekt, `/undo` nimmt sie zurück.
+
+</td></tr>
+<tr><td><b>Parallel</b></td><td>
+
+Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie. Ein Planer macht aus einem Ziel Aufgaben.
+
+</td></tr>
+<tr><td><b>Übersichtlich</b></td><td>
+
+Oberfläche im Terminal mit Verlauf, Git-Diffs der Änderungen und Warteschlange für weitere Aufgaben.
+
+</td></tr>
+<tr><td><b>Ein Programm</b></td><td>
+
+Eine einzelne Datei für Linux und Windows, die sich selbst aktualisiert. Für Skripte: `agento task "…"`.
+
+</td></tr>
+</table>
+
+## So arbeitet Agento
+
+```mermaid
+flowchart LR
+    A([Deine Aufgabe]) --> B{{Agento}}
+    B <--> M[(Lokales Modell)]
+    B --> R[lesen · suchen]
+    B --> W[schreiben · ändern]
+    B --> S[Befehle im Container]
+    R --> K[(Arbeitskopie)]
+    W --> K
+    S --> K
+    K -- fertig --> E([Dein Projekt])
+```
+
+Stand: Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie des Projekts und, wenn Podman oder Docker installiert ist, mit Befehlen in seinem eigenen Container. Fertige Aufgaben kommen nacheinander ins Projekt. Mit `agento task` macht ein [Planer](#der-planer) aus einem Ziel Aufgaben.
+
+> [!WARNING]
+> Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers, und er ändert dein Projekt direkt statt in einer [Arbeitskopie](#arbeitskopie). Sichere den Stand dann vorher in Git.
+
+## Installation
+
+Agento braucht ein Modell: [llama.cpp](https://github.com/ggml-org/llama.cpp) mit einem GGUF-Modell auf diesem Rechner oder einen erreichbaren Server mit OpenAI-kompatibler Schnittstelle. Dazu gehört [Git](https://git-scm.com) ab Version 2.26: Ohne Git gibt es keine Arbeitskopie, kein `/undo` und keine Anzeige der Änderungen. Mit [Podman oder Docker](#container) laufen die Befehle des Agenten abgeschirmt.
+
+**Linux (x86_64)**
+
+```sh
+mkdir -p ~/.local/bin
+curl -fL -o ~/.local/bin/agento https://github.com/MD220411/Agento/releases/latest/download/agento-x86_64-unknown-linux-musl
+chmod +x ~/.local/bin/agento
+```
+
+`~/.local/bin` muss im `PATH` liegen.
+
+**Windows (x86_64)**, in der PowerShell:
+
+```powershell
+$dir = "$env:LOCALAPPDATA\Programs\agento"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Invoke-WebRequest https://github.com/MD220411/Agento/releases/latest/download/agento-x86_64-pc-windows-msvc.exe -OutFile "$dir\agento.exe"
+```
+
+Der Ordner muss im `PATH` liegen. Alle Versionen ab 0.9.2 stehen unter [Releases](https://github.com/MD220411/Agento/releases).
+
+Aktualisieren:
+
+```sh
+agento update           # neueste Version installieren
+agento update --check   # nur nachsehen
+```
+
+## Benutzung
+
+Im Projektverzeichnis:
+
+```sh
+agento
+```
+
+Das öffnet die Oberfläche und startet llama.cpp, falls es noch nicht läuft. Dort eine Aufgabe oder Frage eintippen und mit Enter senden. Das geht schon, während das Modell lädt. Weitere Eingaben reihen sich ein, solange der Agent arbeitet.
+
+Ist eine Aufgabe fertig, bleiben im Verlauf die Frage, die Antwort und die geänderten Dateien stehen. Strg+O zeigt jeden Schritt, die Ansicht „Änderungen“ die Diffs.
+
+### Start von llama.cpp
+
+1. Läuft schon ein Server, benutzt Agento ihn. Ohne eingestellte Adresse sucht es auf Port 8080 und 9931, den Standardports von llama.cpp, und danach dort, wo ein laufender `llama-server` laut seinem Startbefehl lauscht.
+2. Sonst führt es den gemerkten Startbefehl aus.
+3. Ist keiner bekannt, sucht es `llama-server` und GGUF-Modelle an den üblichen Orten. Ein einziges Modell startet sofort, bei mehreren wählst du.
+
+**llama.cpp ist schon eingerichtet?** Starte es einmal wie gewohnt und öffne dann `agento`. Agento übernimmt Programm, Parameter, Arbeitsverzeichnis und llama.cpp-Umgebungsvariablen und startet den Server ab dann genauso.
+
+Beim Schließen beendet Agento nur den Server, den es selbst gestartet hat. Der Startbefehl steht in deiner eigenen Konfiguration, `~/.config/agento/agento.toml` oder unter Windows `%APPDATA%\agento\agento.toml`:
+
+```toml
+[[endpoint]]
+url = "http://127.0.0.1:8080/v1"
+start = ["llama-server", "-m", "/models/qwen4.gguf", "--port", "8080", "--jinja"]
+```
+
+Agento überschreibt einen gemerkten Befehl nie. Zum Ändern die Datei bearbeiten oder `start` löschen. Daneben liegt `server.log` mit der Ausgabe des letzten Starts.
+
+Antwortet der Server nicht mehr, wartet der Agent bis zu 15 Minuten auf ihn und wiederholt dann denselben Schritt; einen Server, den Agento selbst gestartet hat, startet es dabei neu. Meldet der Server einen Fehler (5xx), versucht der Agent es bis zu fünfmal.
+
+Ein Server auf einem anderen Rechner oder mit anderer Software (OpenAI-kompatible Schnittstelle) braucht nur die Adresse:
+
+```sh
+agento --url http://192.168.0.20:8080/v1
+```
+
+### Arbeitskopie
+
+Mit Podman oder Docker arbeitet der Agent nicht in deinem Projekt, sondern in einer Kopie davon. Du kannst währenddessen weiterarbeiten.
+
+- **Fertig:** Die Änderungen kommen ins Projekt, uncommittet wie von Hand. Hast du dieselbe Datei an anderer Stelle geändert, bleibt beides erhalten. `/undo` nimmt die Aufgabe zurück, auch was Befehle geändert haben.
+- **Abgebrochen oder gescheitert:** Dein Projekt bleibt, wie es ist. „weiter“ setzt die Arbeit fort, `/apply` übernimmt den Zwischenstand, `/undo` verwirft ihn.
+- **Dieselbe Stelle geändert:** Dein Projekt bleibt, wie es ist. „weiter“ lässt den Agenten beide Fassungen zusammenführen.
+
+Auch das Gespräch liegt auf der Platte. War beim Beenden etwas unfertig, geht es beim nächsten Start dort weiter. Ein abgeschlossenes Gespräch holt `/resume` zurück.
+
+Ignorierte Ordner wie `node_modules` oder `build` gehören nicht zum Ergebnis: Was der Agent dort anlegt, bleibt in der Kopie. Unter Linux bekommt er vorhandene Paketordner mit, unter Windows muss er sie neu installieren. Ignorierte Einzeldateien bis 1 MB, etwa `.env`, sind in der Kopie enthalten.
+
+Die Kopie gibt es auch ohne Container: Sie hält die Arbeit der Agenten auseinander, der Container schützt den Rechner vor ihren Befehlen. Ohne Kopie, also direkt im Projekt, arbeitet der Agent ohne Git, bei Submodulen und weiteren Repositorys im Projekt sowie ab 50.000 Dateien oder 1 GB. Agento weist beim Start darauf hin.
+
+Kopien und Gespräche liegen unter `~/.local/share/agento`, unter Windows in `%LOCALAPPDATA%\agento`. Sie lassen sich jederzeit löschen, solange Agento nicht läuft; offene Änderungen und Gespräche gehen dabei verloren.
+
+### Mehrere Agenten
+
+Ein Agent ist ein Gespräch mit eigener Warteschlange, eigener Arbeitskopie und, wenn es Container gibt, eigenem Container. Mit nur einem Agenten sieht alles aus wie bisher.
+
+- **Einen zweiten Agenten** öffnet `/new`, während der geöffnete arbeitet oder offene Änderungen hat; `/new <Aufgabe>` gibt ihm gleich eine Aufgabe. Ruht der geöffnete Agent, beginnt `/new` wie bisher ein neues Gespräch.
+- **Enter** geht immer an den geöffneten Agenten. Arbeitet er, reiht sich die Eingabe bei ihm ein.
+- **Wechseln:** Alt+1 … 9 öffnet einen Agenten direkt. Die Ansicht „Aufgaben“ zeigt alle Agenten mit ihren Aufgaben; ↑↓ wählt, Enter öffnet.
+- **Meldungen** anderer Agenten (fertig, Fehler, Konflikt) stehen über der Eingabe, bis du den Agenten öffnest.
+- **Fertig** gewordene Aufgaben kommen nacheinander ins Projekt; ist seit ihrem Beginn etwas anderes dazugekommen, laufen die [Checks](#konfiguration) vorher noch einmal. Haben zwei Agenten dieselbe Stelle geändert, hält der spätere an wie bei einer Änderung von dir. `/undo` nimmt die letzte Aufgabe des geöffneten Agenten zurück, auch wenn andere seitdem etwas übernommen haben.
+- **Esc** bricht nur den geöffneten Agenten ab. Strg+C beendet Agento erst beim zweiten Mal, solange andere arbeiten. `/close` schließt einen ruhenden Agenten und gibt Kopie und Container frei.
+- **Beim nächsten Start** kommen unfertige Agenten angehalten zurück; „weiter“ setzt sie fort.
+
+Wie viele gleichzeitig arbeiten, hängt von den Slots des Modellservers ab, bei [mehreren Servern](#mehrere-modellserver) von allen zusammen: Agento fragt llama.cpp danach und lässt doppelt so viele Agenten arbeiten, mindestens 2 und höchstens 8. Mehr Slots gibt `-np` im Startbefehl, etwa `-np 2`; jeder Slot bekommt dabei seinen Teil von `-c`. Ein Server, der keine Slots nennt, etwa vLLM, bekommt eine Anfrage nach der anderen, bis [`agento probe`](#messen) gemessen hat, wie viele gleichzeitig lohnen. Ohne Arbeitskopie arbeitet nur ein Agent, direkt im Projekt.
+
+Befehle wie Builds und Tests warten in einer gemeinsamen Warteschlange, damit mehrere Agenten den Rechner nicht überlasten. Die Zahl der Plätze richtet sich nach Kernen und Speicher von Podman oder Docker. Die Statuszeile zeigt, wie viele Agenten arbeiten und wie viele Slots aller Modellserver belegt sind; worauf ein Agent gerade wartet, steht in seiner Aktivitätszeile.
+
+Auch ohne Oberfläche arbeiten mehrere Agenten gleichzeitig:
+
+```sh
+agento task --no-plan "Schreibe Tests für parse" "Dokumentiere die Konfiguration" "Räume die Warnungen auf"
+```
+
+Mit `--no-plan` ist jeder Text eine Aufgabe. Ohne den Schalter zerlegt der [Planer](#der-planer) die Ziele selbst.
+
+Jede Zeile trägt die Nummer ihres Agenten. Am Ende steht je Aufgabe, ob sie gelandet ist, einen Konflikt hat, offen ist oder gescheitert ist, dazu die Auslastung der Slots. Der Exit-Code ist 0, wenn alles gelandet ist.
+
+Zwei Agento-Fenster am selben Projekt sind möglich; ihre Übernahmen kommen nacheinander. Jedes Fenster zählt die Slots aber für sich.
+
+### Mehrere Modellserver
+
+Stehen in der Konfiguration mehrere Server, arbeiten sie zusammen, in der Oberfläche wie bei `agento task` und `agento run`:
+
+```toml
+[[endpoint]]
+url = "http://127.0.0.1:8080/v1"      # dieser Rechner, llama.cpp
+
+[[endpoint]]
+url = "http://192.168.0.20:8000/v1"   # ein zweiter Rechner, etwa mit vLLM
+```
+
+- Es gelten die Server des Projekts, sonst die deiner eigenen Konfiguration. `--url` wählt einen einzelnen, mit dem, was die Konfiguration über ihn sagt.
+- Der erste ist der Hauptserver: Nur ihn sucht oder startet Agento selbst, und auf ihm arbeiten Planer und Prüfer. Die anderen müssen schon laufen. Wer beim Start nicht antwortet, bleibt für diesen Lauf draußen; in der Oberfläche fragt `/tools` ihn neu und legt dabei den Tool-Modus aller Server fest.
+- Jede Aufgabe bekommt einen Server und bleibt bei ihm, auch über ihre Anläufe: Er hat den Anfang ihres Gesprächs im Cache, und das Gespräch ist in seinem Tool-Modus aufgezeichnet. Eine neue Aufgabe geht zum ersten Server in der Liste mit einem freien Slot; sind alle belegt, zu dem mit den wenigsten Agenten je Slot.
+- Es arbeiten doppelt so viele Agenten wie alle Server zusammen Slots haben, höchstens 8. Tool-Modus, Kontext und Slots gelten je Server. `--tools` gilt für alle, `--model` und `--context` für den ersten.
+- Fällt ein Server während der Arbeit aus, warten seine Agenten auf ihn, wie bei einem einzelnen Server. Neue Aufgaben gehen an die anderen, bis er wieder antwortet.
+- `agento doctor` prüft jeden Server, `agento probe` misst sie nacheinander.
+- In der Oberfläche geht jede Aufgabe eines Gesprächs an den Server zurück, auf dem es läuft, auch nach einem Neustart; einen Platz belegt es dort nur, während eine Aufgabe läuft. Ist der Server nicht mehr dabei, etwa nach `/model` oder `/server`, geht das Gespräch an einen Server im selben Tool-Modus, und Agento sagt das; gibt es keinen, beginnt ein neues Gespräch.
+- In der Oberfläche beginnen Aufgaben, sobald jeder Server geantwortet hat oder ausgefallen ist. Die Statuszeile nennt Modell und Server des geöffneten Gesprächs und die belegten Slots aller Server, die Ansicht „Aufgaben“ bei mehreren Agenten den Server jedes Gesprächs.
+- `/model` und `/server` wechseln den Hauptserver. `/tools` gilt für alle Server und fragt die anderen neu, `/save` schreibt alle.
+
+### Container
+
+Ist Podman oder Docker installiert, führt Agento Befehle des Agenten in einem Container aus. Dort gilt:
+
+- Sichtbar ist nur die Arbeitskopie des Projekts, unter `/work`. Deine übrigen Dateien, Umgebungsvariablen und Programme gibt es dort nicht.
+- Das Netzwerk ist aus. `/network an` schaltet es ein, zum Beispiel um Pakete zu laden.
+- `.git` ist nur lesbar, weil Git dort hinterlegte Programme später außerhalb ausführt. Committen musst du deshalb selbst.
+- Pakete, Caches und Bauergebnisse liegen je Projekt in einem eigenen Volume, nicht im Projektordner, und bleiben erhalten.
+
+Der Container startet im Hintergrund und endet mit Agento, auch wenn es abstürzt. Beim ersten Mal lädt Agento das passende Image (300 bis 600 MB): `rust`, `golang` oder `node`, je nach Projekt, sonst `python`. Darin stecken auch Git, ein C-Compiler und `make`.
+
+**Podman einrichten:**
+
+```sh
+sudo apt install podman            # Debian, Ubuntu; sonst mit dem Paketmanager deines Systems
+
+winget install RedHat.Podman       # Windows
+podman machine init                # Windows, einmalig: richtet eine Linux-Umgebung in WSL ein
+```
+
+Unter Windows startet Agento die Linux-Umgebung bei Bedarf und beendet sie danach wieder. Speicherplatz gibst du mit `podman volume prune -a` (Caches der Projekte) und `podman image prune -a` (Images) frei.
+
+**Einstellen:**
+
+```toml
+[sandbox]
+image = "docker.io/library/rust:slim"   # auch in der agento.toml des Projekts
+network = true                          # nur in deiner eigenen Konfiguration
+runtime = "docker"                      # nur in deiner eigenen: "podman", "docker", "bwrap" oder "none"
+```
+
+**Ohne Podman und Docker** schirmt Agento Befehle unter Linux mit Bubblewrap (`bwrap`) ab, wenn es installiert ist: Sie sehen die Programme und Dateien des Rechners, schreiben aber nur in den Arbeitsordner des Agenten und nach `$TMPDIR`, haben kein Netzwerk und kommen nicht an `~/.ssh`, `~/.gnupg`, Cloud-Zugänge und Variablen mit Tokens. Das schützt weniger als ein Container, der nur das Projekt zeigt: Deine übrigen Dateien bleiben lesbar. In der Statuszeile steht dann `bwrap`. `runtime = "bwrap"` verlangt diese Stufe und bricht ab, wenn sie nicht geht.
+
+Für einen einzelnen Lauf gibt es `--network` und `--no-container`, in der Oberfläche `/network` und `/container`. Ist Podman oder Docker installiert, funktioniert aber nicht, führt Agento keine Befehle aus, statt sie ungeschützt zu starten.
+
+### Oberfläche
+
+Die Oberfläche hat vier Ansichten, zwischen denen Tab wechselt: den Verlauf, die Änderungen als Diff, die Aufgaben und die Hilfe. Ist das Fenster mindestens 107 Spalten breit, steht neben dem Verlauf eine Übersicht mit den Aufgaben des geöffneten Agenten und den geänderten Dateien, bei mehreren Agenten auch mit deren Zustand. `/panel` blendet sie aus und wieder ein.
+
+Die Statuszeile zeigt, was Agento gerade tut, das Modell, wie voll sein Kontextfenster ist und die Tasten, die im Moment zählen. Jede Farbe hat eine Bedeutung; die Hilfe führt sie auf.
+
+<div align="center">
+<img src="assets/welcome.png" alt="Der Startbildschirm von Agento mit Version, Projektordner und den ersten Tasten" width="900">
+</div>
+
+### Tasten und Befehle
+
+| Taste | Wirkung |
+|---|---|
+| Enter / Alt+Enter | senden / neue Zeile |
+| Esc | laufende Arbeit des geöffneten Agenten abbrechen |
+| Tab | Ansicht wechseln: Verlauf, Änderungen, Aufgaben, Hilfe |
+| Alt+1 … 9 | Agent 1 … 9 öffnen |
+| ↑ ↓, Bild↑ Bild↓ | blättern |
+| Strg+P, Strg+N | frühere und spätere Eingaben |
+| Strg+O | alle Details: jeder Schritt, Diffs, Ausgaben, Gedanken des Modells |
+| Strg+C | abbrechen, Eingabe leeren, beenden (zweimal, solange andere Agenten arbeiten) |
+
+| Befehl | Wirkung |
+|---|---|
+| `/new` | neues Gespräch; während der Agent arbeitet oder offene Änderungen hat, ein zweiter Agent |
+| `/new <Aufgabe>` | ein weiterer Agent mit dieser Aufgabe |
+| `/close` | einen ruhenden Agenten schließen |
+| `/undo` | Änderungen der letzten Aufgabe zurücknehmen oder, wenn sie unfertig ist, verwerfen |
+| `/apply` | Änderungen einer unfertigen Aufgabe ins Projekt übernehmen |
+| `/resume` | letztes Gespräch zurückholen |
+| `/model` | Modell des Hauptservers wechseln; startet auch Modelle, die auf diesem Rechner liegen |
+| `/server` | Hauptserver wechseln |
+| `/steps`, `/tools` | Schrittlimit, Modus der Tool-Aufrufe (für alle Server; fragt die anderen neu) |
+| `/network an`, `/network aus` | Netzwerk für Befehle im Container |
+| `/container an`, `/container aus` | Befehle im Container oder mit deinen Rechten ausführen |
+| `/panel` | die Übersicht neben dem Verlauf zeigen oder verbergen |
+| `/save` | Server und Modelle in `agento.toml` sichern |
+| `/export` | Verlauf in `.agento/verlauf.txt` sichern |
+| `/quit` | beenden |
+
+Für Skripte gibt es denselben Agenten ohne Oberfläche. Das Ergebnis steht auf der Standardausgabe, der Fortschritt auf der Fehlerausgabe. Mehrere Aufgaben bearbeiten [mehrere Agenten](#mehrere-agenten) gleichzeitig:
+
+```sh
+agento task "Schreibe einen Test für die Funktion parse"
+```
+
+### Der Planer
+
+Was du `agento task` gibst, ist ein Ziel. Ein Planer liest zuerst das Projekt, ohne etwas zu ändern, und macht daraus Aufgaben: jede mit einer Prüfung, den Dateien, die sie ändert, und den Aufgaben, auf denen sie aufbaut. Aufgaben ohne Abhängigkeit laufen gleichzeitig, jede mit eigenem Agenten; eine spätere bekommt die Berichte derer, auf denen sie aufbaut.
+
+- Ist das Ziel unklar, stellt der Planer vorher bis zu drei Fragen. Du antwortest je Frage in einer Zeile; eine leere Zeile überlässt ihm die Wahl, und er nennt sie in den Aufgaben. Er fragt nur einmal und nur, wenn jemand antworten kann: Mit `--yes` und ohne Terminal entscheidet er selbst. Deine Antworten bekommen die Agenten mit dem Ziel.
+- Ein kleines Ziel wird zu genau einer Aufgabe und startet sofort. Hat der Planer nachgefragt, zeigt Agento sie vorher.
+- Mehrere Aufgaben zeigt Agento als Plan und fragt, ob er laufen soll. `--yes` startet ohne Freigabe und ohne Rückfragen des Planers. Ohne Terminal, etwa in einem Skript, bleibt der Plan im Aufgabengraphen stehen, bis `agento run` ihn ausführt.
+- Sagt ein Agent, er sei fertig, und sind die Checks des Projekts grün, liest ein Prüfer die Änderung, bevor sie landet. Er kennt die Aufgabe und den Diff, nicht den Bericht des Agenten, und misst die Änderung an dem, was Agento gezählt hat (siehe Kennzahlen). Findet er Mängel, bekommt derselbe Agent sie zurück; das zählt als Anlauf. `review = false` unter `[limits]` schaltet den Prüfer ab.
+- Ist ein Plan aus mehreren Aufgaben gelandet, prüft der Planer das Projekt gegen das Ziel und plant, was noch fehlt.
+- Zu einem Plan aus mehreren Aufgaben schreibt der Planer, woran man das erreichte Ziel erkennt: bis zu fünf Befehle, etwa `cargo test` oder ein Aufruf des neuen Unterbefehls, und Kriterien, die er selbst durch Lesen prüft. Der Plan zeigt beides. Ist alles gelandet, führt Agento die Befehle in einer frischen Kopie des Projekts aus und gibt dem Planer die Ergebnisse. Ein roter Befehl heißt: Das Ziel ist nicht erreicht, auch wenn der Planer nichts mehr offen sieht. `agento task` endet dann mit einem Fehler, ebenso, wenn ein Befehl gar nicht laufen konnte.
+- Landet nicht alles, bekommt der Planer die Berichte zurück und plant neu, zum Beispiel kleinere Aufgaben. Für beides zusammen gibt es eine Runde; danach meldet Agento, was offen ist.
+- Liefert der Planer keinen brauchbaren Plan, laufen die Texte als Aufgaben, wie sie eingegeben sind. `--no-plan` überspringt den Planer ganz.
+
+**In der Oberfläche** bleibt eine Eingabe das Gespräch mit dem geöffneten Agenten. Ein Ziel für den Planer gibst du mit `/plan <Ziel>`:
+
+- Der Plan erscheint im Verlauf. `/go` führt ihn aus, ein neues `/plan` ersetzt ihn. Ein Plan aus einer Aufgabe startet sofort.
+- Fragt der Planer nach, antwortest du mit `/go <Antwort>`; `/go` allein überlässt ihm die Wahl, ein neues `/plan` ersetzt das Ziel. Eine Eingabe ohne `/go` geht wie immer an den geöffneten Agenten.
+- Jede Aufgabe bekommt einen eigenen Agenten mit eigener Nummer, den du mit Alt+Zahl öffnest. Dein Gespräch bleibt, wie es ist.
+- Am Ende steht, wie viele Aufgaben gelandet sind, und der Planer prüft das Ergebnis einmal gegen das Ziel.
+- Eine Aufgabe, die nicht landet, bleibt bei ihrem Agenten: Dort siehst du den Grund und machst im Gespräch weiter. Was auf ihr aufbaut, startet nicht.
+
+Den Prüfer und die automatischen Anläufe gibt es bisher nur bei `agento task`; in der Oberfläche liest du die Änderung selbst.
+
+### Konfiguration
+
+Einstellungen für ein Projekt stehen in `agento.toml` im Projektverzeichnis, Einstellungen für alle Projekte in deiner eigenen Konfiguration (siehe oben). Das Projekt hat Vorrang. Ein Startbefehl ist in einem Projekt nicht erlaubt, damit ein fremdes Repository keine Programme starten kann.
+
+```toml
+[[endpoint]]
+url = "http://localhost:8080/v1"
+# model = "qwen4"       # Standard: das erste Modell, das der Server meldet
+# context = 32768       # Kontext je Slot in Tokens, Standard: Angabe des Servers
+# tools = "text"        # Standard: gemessen mit agento probe, sonst native
+# slots = 2             # gleichzeitige Anfragen, Standard: Angabe des Servers, sonst gemessen
+
+[exec]                  # optional; ein Projekt darf die Werte nur senken
+# workers = 4           # Agenten gleichzeitig, Standard: doppelte Slotzahl, 2 bis 8
+# heavy = 2             # Befehle gleichzeitig, Standard: nach Kernen und Speicher
+
+[checks]                # optional; erst wenn sie gelingen, ist eine Aufgabe fertig
+# build = "cargo build"
+# test = "cargo test"
+
+[protect]               # optional
+# paths = ["docs/interfaces.md", "vendor/"]   # das darf kein Agent ändern
+
+[limits]                # optional, hier die Standardwerte
+steps = 100
+shell_timeout = 120
+output_chars = 8000
+attempts = 3            # so oft nimmt ein Agent eine Aufgabe wieder auf
+review = true           # ein Prüfer liest jede Änderung von agento task, bevor sie landet
+```
+
+- Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange. Hat [`agento probe`](#messen) den Server gemessen, gilt der Modus, der dort funktioniert hat; nennt die Konfiguration ein Modell, der aus dessen Messung.
+- Die Befehle unter `[checks]` führt Agento aus, sobald der Agent eine Aufgabe mit Änderungen fertig meldet, `build` zuerst. Schlägt einer fehl, bekommt der Agent die Ausgabe und arbeitet weiter; nach drei solchen Anläufen scheitert die Aufgabe, und ihre Änderungen bleiben in der Kopie. Die Befehle laufen wie die des Agenten: im Container, ohne Container mit deinen Rechten. Prüfe sie deshalb in einem fremden Projekt, bevor du dort ohne Container arbeitest.
+- Ist seit Beginn einer Aufgabe etwas anderes ins Projekt gekommen, etwa die Aufgabe eines anderen Agenten, laufen die Checks vor der Übernahme noch einmal: in der Kopie, auf ihren Änderungen zusammen mit dem neuen Stand. So lange warten andere Übernahmen, deshalb bekommen diese Checks den nächsten freien Platz für Befehle vor allen anderen; neue Aufgaben beginnen trotzdem. Ist ein Check dort rot, bleibt die Aufgabe offen. Bei `agento task` nimmt derselbe Agent sie wieder auf, das zählt als Anlauf. In der Oberfläche setzt „weiter“ sie fort, und `/apply` übernimmt sie ohne Checks.
+- Am Ende von `agento task` steht, was Agento selbst gezählt hat: Dateien, Zeilen und was davon netto bleibt. Darunter stehen die Kennzahlen der Änderung, etwa `Code ohne Tests: 92 Zeilen mehr · Tests: 40 Zeilen mehr · neue Abhängigkeit: serde_yaml · Lockdateien: 9 Pakete mehr`, ebenso unter einer erledigten Aufgabe in der Oberfläche und bei `/apply`.
+- **Kennzahlen:** Bei jeder Übernahme zählt Agento aus den geänderten Dateien vorher und nachher, was die Änderung am Umfang des Projekts ändert:
+  - Codezeilen ohne Tests, Kommentare und Leerzeilen. Tests erkennt Agento an Ordnern wie `tests/` und Namen wie `x_test.go` oder `a.test.ts`, in Rust auch am `#[cfg(test)]`-Teil einer Datei.
+  - Testzeilen, gezählt wie Code.
+  - Direkte Abhängigkeiten, die das Projekt neu bekommt oder verliert, aus `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml` und Requirements-Dateien wie `requirements.txt` oder `requirements.in`. Eine, die schon ein anderes Manifest des Projekts nennt, ist nicht neu, und Pakete, die das Projekt selbst macht, sind keine Abhängigkeiten.
+  - Pakete in Lockdateien (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `poetry.lock`, `uv.lock`). Eine Requirements-Datei, die pip-compile oder `uv pip compile` erzeugt hat, zählt ebenso.
+
+  Der Prüfer bekommt diese Zahlen als Tatsachen und beanstandet Wachstum, das die Aufgabe nicht braucht. Die Begründung dafür ist die Aufgabe selbst: Nennt sie eine neue Abhängigkeit, ist sie erlaubt. Die Zahlen allein lehnen nichts ab; ohne Prüfer zeigt Agento sie nur. Soll es gar keine neuen Abhängigkeiten geben, schütze die Manifeste mit `[protect]` oder schreibe es in die `AGENTO.md`.
+- Was unter `[protect]` steht, lehnen die Datei-Werkzeuge des Agenten ab. Ändert ein Befehl eine solche Datei trotzdem, übernimmt Agento die Aufgabe nicht; ihre Änderungen bleiben in der Kopie, und `/apply` oder `/undo` entscheidet.
+- Eine Datei `AGENTO.md` im Projekt enthält Regeln, die jeder Agent zu Beginn bekommt, etwa Konventionen oder was als eingefroren gilt.
+- Erreicht eine Aufgabe von `agento task` das Schrittlimit, oder hat sich das Projekt inzwischen an denselben Stellen geändert, nimmt derselbe Agent sie wieder auf, bis zu `attempts` Anläufe. Erst danach bleibt sie offen.
+- `agento doctor` prüft, was Agento auf dem Rechner vorfindet: Git, Shell, Schutz der Befehle, Modellserver mit Kontext und Slots, die Messung von `agento probe`, Checks. Es startet dabei nichts und endet mit einem Fehler, wenn so keine Aufgabe laufen kann.
+- `agento clean` löscht die Ordner von Agenten, die niemand benutzt und in denen keine offene Arbeit liegt, samt ihren Gesprächen. Erledigte Aufgaben lassen sich danach nicht mehr zurücknehmen. Projekte, deren Ordner es nicht mehr gibt, nennen `agento clean` und `agento doctor` nur, denn ob ein Laufwerk nur gerade fehlt, weißt nur du. `agento clean --gone` räumt statt des aktuellen Projekts ihre Ordner auf; was dabei bleibt, weil es offene Arbeit enthält, steht mit Pfad da, zum Löschen von Hand. Ordner aus der Zeit vor 0.8.5 nennen ihr Projekt erst, wenn es wieder geöffnet wird; die übrigen zählt `--gone` nur. Die Kennzahlen eines Projekts (`budgets.json`) bleiben bei `agento clean` erhalten und gehen mit `--gone`, wenn es das Projekt nicht mehr gibt.
+- `agento status` zeigt die Aufgaben des Projekts und was aus ihnen wurde, darunter die Kennzahlen aller Übernahmen und Rücknahmen durch Agento zusammen. `agento run` bearbeitet die, die noch warten, etwa nach einem Abbruch mit Strg+C.
+- `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento --steps 5`.
+- Ohne Container führt Agento Befehle unter Linux mit `bash` aus, falls vorhanden, sonst mit `sh`; unter Windows mit der Bash aus Git for Windows, falls Git installiert ist, sonst mit `cmd`. Hilfsdateien des Agenten gehören in `$TMPDIR`, einen Ordner je Agent außerhalb des Projekts.
+
+### Messen
+
+```sh
+agento probe
+```
+
+misst in ein bis zwei Minuten den Modellserver, den Agento benutzen würde, mit dem Modell, das er gerade bereithält:
+
+```
+ok  Modellserver   http://127.0.0.1:8080/v1
+ok  Modell         Qwen4-30B-A3B-Q4_K_M, Kontext 32768 je Slot
+ok  Tool-Aufrufe   native: 3 von 3 Probeaufrufen gültig
+ok  Tempo          erstes Token nach 0,40 s bei 2264 Tokens Prompt (5660 Tokens/s gelesen), danach 61 Tokens/s geschrieben
+ok  Gleichzeitig   1: 61 · 2: 112 Tokens/s zusammen
+ok  Slots          2 laut Server.
+```
+
+- **Tool-Aufrufe:** Das Modell soll dreimal ein bestimmtes Tool aufrufen, erst als Tool-Aufruf des Servers (`native`), und wenn das nicht reicht, als Text (`text`). Native bleibt, solange es mindestens zwei von drei schafft oder Text nicht mehr schafft.
+- **Tempo:** wie schnell das Modell einen Prompt aus Fülltext liest, ein Viertel seines Kontexts und höchstens gut 2000 Wörter, und danach schreibt, allein auf dem Server. Jede Anfrage beginnt anders, damit kein Cache die Zahlen schönt.
+- **Gleichzeitig:** 1, 2, 4 und 8 Anfragen gleichzeitig, jeweils dreimal, bis der Durchsatz nicht mehr deutlich steigt. Nennt der Server seine Slots, misst Agento nur bis dahin; sonst ist das Ergebnis die Zahl der Slots.
+
+Das Ergebnis steht in `probe.json` im Datenordner von Agento, je Adresse und Modell. Ab dem nächsten Start gilt daraus:
+
+- der Tool-Modus, wenn die Konfiguration keinen nennt: der aus der Messung des Modells, das die Konfiguration nennt. Nennt sie keins, der der neuesten Messung an der Adresse; passt die nicht zum Modell, das der Server bereithält, sagt Agento das beim Start. Er steht vor dem Verbinden fest und gilt, bis `/model` oder `/server` den Hauptserver wechselt; ein Gespräch, das anders aufgezeichnet ist, geht dann an einen Server in seinem Modus oder beginnt neu.
+- die Slots aus der Messung des Modells, das der Server dann bereithält, wenn weder die Konfiguration noch der Server welche nennen. Gibt es für dieses Modell keine Messung, sagt Agento das beim Start.
+
+In `agento.toml` schreibt die Messung nichts, auch `/save` nicht. `agento doctor` zeigt, wie alt sie ist.
+
+- Läuft kein Server, startet `agento probe` ihn so, wie `agento task` es täte, und beendet ihn danach wieder.
+- Arbeitet llama.cpp gerade für jemand anderen, etwa für Agenten in einem anderen Fenster, wartet die Messung bis zu 30 Sekunden und bricht dann ab, ohne etwas zu speichern. Daneben gemessen wären die Zahlen falsch.
+- Ruft das Modell Tools in keinem Modus zuverlässig auf, endet `agento probe` mit einem Fehler; gespeichert wird die Messung trotzdem.
+- `--url` und `--model` wählen einen anderen Server oder ein anderes Modell.
+- [Mehrere Server](#mehrere-modellserver) misst es nacheinander. Scheitert die Messung an einem, misst es die anderen trotzdem und endet danach mit einem Fehler.
+
+## Lizenz
+
+Die Programme in den [Releases](https://github.com/MD220411/Agento/releases) stehen unter der [Apache-Lizenz 2.0](https://github.com/MD220411/Agento/blob/main/LICENSE). Sie enthalten Bibliotheken anderer, die unter ihren eigenen Lizenzen stehen; deren Texte stehen in [THIRD-PARTY-LICENSES.md](https://github.com/MD220411/Agento/blob/main/THIRD-PARTY-LICENSES.md), auch bei jedem Release.
