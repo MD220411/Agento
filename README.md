@@ -146,13 +146,28 @@ start = ["llama-server", "-m", "/models/qwen4.gguf", "--port", "8080", "--jinja"
 
 Agento überschreibt einen gemerkten Befehl nie. Zum Ändern die Datei bearbeiten oder `start` löschen. Daneben liegt `server.log` mit der Ausgabe des letzten Starts.
 
-Antwortet der Server nicht mehr, wartet der Agent bis zu 15 Minuten auf ihn und wiederholt dann denselben Schritt; einen Server, den Agento selbst gestartet hat, startet es dabei neu. Meldet der Server einen Fehler (5xx), versucht der Agent es bis zu fünfmal.
+Antwortet der Server nicht mehr, wartet der Agent bis zu 15 Minuten auf ihn und wiederholt dann denselben Schritt; einen Server, den Agento selbst gestartet hat, startet es dabei neu. Meldet der Server einen Fehler (5xx) oder bricht er eine Antwort ab, etwa weil er einen Tool-Aufruf des Modells nicht lesen kann, versucht der Agent es bis zu fünfmal. Lehnt der Server eine Anfrage danach oder gleich ab, kürzt der Agent das Gespräch und fragt noch einmal, denn oft war es zu lang. Kam eine Antwort ohne lesbaren Tool-Aufruf, verlangt er beim nächsten Mal einen vom Server (`tool_choice`); lehnt der Server das ab, geht es ohne diese Vorgabe weiter.
 
 Ein Server auf einem anderen Rechner oder mit anderer Software (OpenAI-kompatible Schnittstelle) braucht nur die Adresse:
 
 ```sh
 agento --url http://192.168.0.20:8080/v1
 ```
+
+### Wie viel Kontext Agento braucht
+
+Es zählt der Kontext je Slot, bei llama.cpp also `-c` geteilt durch `-np`.
+
+| Kontext je Slot | Wofür er reicht |
+|---|---|
+| 8k | kleine, klar begrenzte Aufgaben in wenigen Dateien |
+| 16k | dasselbe mit etwas Luft; größere Aufgaben gelingen starken Modellen, brauchen aber viele Schritte |
+| **32k** | **empfohlen:** auch Aufgaben, die mehr lesen müssen, als auf einmal in den Kontext passt |
+| 64k und mehr | viele Dateien auf einmal; das hilft vor allem schwächeren Modellen |
+
+Eine Aufgabe darf länger werden als der Kontext. Wird es eng, entfernt Agento zuerst alte Tool-Ausgaben, dann alte Arbeitsschritte; deine Aufgabe bleibt stehen. Was das Modell danach noch einmal braucht, muss es neu lesen. Deshalb dauern große Aufgaben mit wenig Kontext länger, und schwächere Modelle übersehen eher etwas. Teile sie dann lieber auf, oder lass das den [Planer](#der-planer) tun.
+
+Gemessen mit `gpt-oss-20b` und `Qwen4-35B-A3B` an einem Projekt mit 3.000 Zeilen, rund 30.000 Tokens, in dem zehn Fehler zu finden waren: Mit 32k behob `Qwen4-35B-A3B` alle zehn und `gpt-oss-20b` vier bis sechs, mit 8k waren es fünf und höchstens zwei.
 
 ### Arbeitskopie
 
@@ -309,7 +324,7 @@ Was du `agento task` gibst, ist ein Ziel. Ein Planer liest zuerst das Projekt, o
 - Ist das Ziel unklar, stellt der Planer vorher bis zu drei Fragen. Du antwortest je Frage in einer Zeile; eine leere Zeile überlässt ihm die Wahl, und er nennt sie in den Aufgaben. Er fragt nur einmal und nur, wenn jemand antworten kann: Mit `--yes` und ohne Terminal entscheidet er selbst. Deine Antworten bekommen die Agenten mit dem Ziel.
 - Ein kleines Ziel wird zu genau einer Aufgabe und startet sofort. Hat der Planer nachgefragt, zeigt Agento sie vorher.
 - Mehrere Aufgaben zeigt Agento als Plan und fragt, ob er laufen soll. `--yes` startet ohne Freigabe und ohne Rückfragen des Planers. Ohne Terminal, etwa in einem Skript, bleibt der Plan im Aufgabengraphen stehen, bis `agento run` ihn ausführt.
-- Sagt ein Agent, er sei fertig, und sind die Checks des Projekts grün, liest ein Prüfer die Änderung, bevor sie landet. Er kennt die Aufgabe und den Diff, nicht den Bericht des Agenten, und misst die Änderung an dem, was Agento gezählt hat (siehe Kennzahlen). Findet er Mängel, bekommt derselbe Agent sie zurück; das zählt als Anlauf. `review = false` unter `[limits]` schaltet den Prüfer ab.
+- Sagt ein Agent, er sei fertig, und sind die Checks des Projekts grün, liest ein Prüfer die Änderung, bevor sie landet. Er kennt die Aufgabe und den Diff, nicht den Bericht des Agenten, und misst die Änderung an dem, was Agento gezählt hat (siehe Kennzahlen). Findet er Mängel, bekommt derselbe Agent sie zurück; das zählt als Anlauf. Kommt er zu keinem Urteil, gilt die Änderung als angenommen, und Agento sagt das. `review = false` unter `[limits]` schaltet den Prüfer ab.
 - Ist ein Plan aus mehreren Aufgaben gelandet, prüft der Planer das Projekt gegen das Ziel und plant, was noch fehlt.
 - Zu einem Plan aus mehreren Aufgaben schreibt der Planer, woran man das erreichte Ziel erkennt: bis zu fünf Befehle, etwa `cargo test` oder ein Aufruf des neuen Unterbefehls, und Kriterien, die er selbst durch Lesen prüft. Der Plan zeigt beides. Ist alles gelandet, führt Agento die Befehle in einer frischen Kopie des Projekts aus und gibt dem Planer die Ergebnisse. Ein roter Befehl heißt: Das Ziel ist nicht erreicht, auch wenn der Planer nichts mehr offen sieht. `agento task` endet dann mit einem Fehler, ebenso, wenn ein Befehl gar nicht laufen konnte.
 - Landet nicht alles, bekommt der Planer die Berichte zurück und plant neu, zum Beispiel kleinere Aufgaben. Für beides zusammen gibt es eine Runde; danach meldet Agento, was offen ist.
