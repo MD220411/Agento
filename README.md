@@ -370,7 +370,7 @@ review = true           # ein Prüfer liest jede Änderung von agento task, bevo
 - Was unter `[protect]` steht, lehnen die Datei-Werkzeuge des Agenten ab. Ändert ein Befehl eine solche Datei trotzdem, übernimmt Agento die Aufgabe nicht; ihre Änderungen bleiben in der Kopie, und `/apply` oder `/undo` entscheidet.
 - Eine Datei `AGENTO.md` im Projekt enthält Regeln, die jeder Agent zu Beginn bekommt, etwa Konventionen oder was als eingefroren gilt.
 - Erreicht eine Aufgabe von `agento task` das Schrittlimit, oder hat sich das Projekt inzwischen an denselben Stellen geändert, nimmt derselbe Agent sie wieder auf, bis zu `attempts` Anläufe. Erst danach bleibt sie offen.
-- `agento doctor` prüft, was Agento auf dem Rechner vorfindet: Git, Shell, Schutz der Befehle, Modellserver mit Kontext und Slots, die Messung von `agento probe`, Checks. Es startet dabei nichts und endet mit einem Fehler, wenn so keine Aufgabe laufen kann.
+- `agento doctor` prüft, was Agento auf dem Rechner vorfindet: Git, Shell, Schutz der Befehle, Modellserver mit Kontext und Slots, die Messung von `agento probe` samt Qualität je Rolle, Checks. Es startet dabei nichts und endet mit einem Fehler, wenn so keine Aufgabe laufen kann.
 - `agento clean` löscht die Ordner von Agenten, die niemand benutzt und in denen keine offene Arbeit liegt, samt ihren Gesprächen. Erledigte Aufgaben lassen sich danach nicht mehr zurücknehmen. Projekte, deren Ordner es nicht mehr gibt, nennen `agento clean` und `agento doctor` nur, denn ob ein Laufwerk nur gerade fehlt, weißt nur du. `agento clean --gone` räumt statt des aktuellen Projekts ihre Ordner auf; was dabei bleibt, weil es offene Arbeit enthält, steht mit Pfad da, zum Löschen von Hand. Ordner aus der Zeit vor 0.8.5 nennen ihr Projekt erst, wenn es wieder geöffnet wird; die übrigen zählt `--gone` nur. Die Kennzahlen eines Projekts (`budgets.json`) bleiben bei `agento clean` erhalten und gehen mit `--gone`, wenn es das Projekt nicht mehr gibt.
 - `agento status` zeigt die Aufgaben des Projekts und was aus ihnen wurde, darunter die Kennzahlen aller Übernahmen und Rücknahmen durch Agento zusammen. `agento run` bearbeitet die, die noch warten, etwa nach einem Abbruch mit Strg+C.
 - `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento --steps 5`.
@@ -409,6 +409,33 @@ In `agento.toml` schreibt die Messung nichts, auch `/save` nicht. `agento doctor
 - Ruft das Modell Tools in keinem Modus zuverlässig auf, endet `agento probe` mit einem Fehler; gespeichert wird die Messung trotzdem.
 - `--url` und `--model` wählen einen anderen Server oder ein anderes Modell.
 - [Mehrere Server](#mehrere-modellserver) misst es nacheinander. Scheitert die Messung an einem, misst es die anderen trotzdem und endet danach mit einem Fehler.
+
+#### Wie gut das Modell arbeitet
+
+```sh
+agento probe --quality
+```
+
+misst und speichert zuerst wie oben. Danach bearbeitet das Modell kleine Aufgaben in einem Beispielprojekt, das Agento mitbringt, mit denselben Prompts und Tools wie im echten Betrieb:
+
+```
+ok  Umsetzen       4 von 4 Aufgaben gelöst, im Mittel 6 Schritte
+--  Planen         6 von 8 Zielen richtig geplant
+--  Planen         `chain`: 0 von 2, README.md beginnt zu früh
+--  Prüfen         5 von 8 Paaren richtig: 7 von 8 fehlerhaften Änderungen abgelehnt, 2 von 8 guten beanstandet
+--  Prüfen         `usage`: 1 von 2, den Fehler nicht gefunden
+--  Prüfen         `package`: 0 von 2, zu Unrecht beanstandet: …
+```
+
+- **Umsetzen:** Regeln ergänzen, einen roten Check reparieren, eine Funktion überall umbenennen und zugeben, dass eine Aufgabe an einer geschützten Datei scheitert.
+- **Planen:** zwei Ziele, für die eine Aufgabe reicht, und zwei, die in drei gehören. Agento prüft, ob die Aufgaben sagen, was verlangt war, und ob sie gleichzeitig oder nacheinander beginnen, wie es das Ziel verlangt.
+- **Prüfen:** vier Paare aus einer fehlerhaften und einer guten Änderung. Ein Paar zählt nur, wenn das Modell die fehlerhafte ablehnt und die gute annimmt.
+
+Was herauskommt, bewertet Agento selbst, ohne ein Modell zu fragen. Befehle des Modells laufen dabei nicht auf deinem Rechner: Das Beispielprojekt liegt in einem Ordner für temporäre Dateien, und seinen einzigen Befehl beantwortet Agento. Container, Python oder Git Bash braucht es dafür nicht.
+
+Bei 60 Tokens/s dauert das etwa 5 bis 10 Minuten; Agento nennt vorher die Zeit für dein Modell. Sind in der ersten Runde zwei oder drei von vier richtig, folgt für diese Rolle eine zweite, außer die erste dauerte viel länger als geschätzt. Jede fertige Rolle wird sofort gespeichert, Strg+C verliert also nur die laufende. Eine spätere Messung ohne `--quality` lässt die Ergebnisse stehen, `agento doctor` zeigt sie.
+
+Agento wählt danach noch kein Modell. Das Ergebnis zeigt, ob ein Modell einer Rolle grob gewachsen ist; für eine Rangfolge ähnlich guter Modelle sind es zu wenige Proben.
 
 ## Lizenz
 
