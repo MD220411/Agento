@@ -45,12 +45,12 @@ Befehle des Agenten laufen in einem Container mit Podman oder Docker, der nur da
 </td></tr>
 <tr><td><b>Rücknehmbar</b></td><td>
 
-Der Agent arbeitet in einer Kopie. Erst fertige Aufgaben kommen ins Projekt, `/undo` nimmt sie zurück.
+Der Agent arbeitet in einer Kopie. Erst fertige Aufgaben kommen ins Projekt, `/undo` nimmt sie zurück, auch ein ganzes Ziel.
 
 </td></tr>
 <tr><td><b>Parallel</b></td><td>
 
-Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie. Ein Planer macht aus einem Ziel Aufgaben.
+Ein Planer teilt große Ziele von selbst in Aufgaben auf. Mehrere Agenten bearbeiten sie gleichzeitig, jeder in seiner eigenen Kopie.
 
 </td></tr>
 <tr><td><b>Übersichtlich</b></td><td>
@@ -80,10 +80,10 @@ flowchart LR
     K -- fertig --> E([Dein Projekt])
 ```
 
-Stand: Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie des Projekts und, wenn Podman oder Docker installiert ist, mit Befehlen in seinem eigenen Container. Fertige Aufgaben kommen nacheinander ins Projekt. Mit `agento task` macht ein [Planer](#der-planer) aus einem Ziel Aufgaben.
+Stand: Mehrere Agenten arbeiten gleichzeitig, jeder in seiner eigenen Kopie des Projekts und, wenn Podman oder Docker installiert ist, mit Befehlen in seinem eigenen Container. Fertige Aufgaben kommen nacheinander ins Projekt. Ein [Planer](#der-planer) sieht sich dein Ziel zuerst an und teilt ein großes in Aufgaben auf.
 
 > [!WARNING]
-> Ohne [Podman oder Docker](#container) laufen Befehle des Agenten direkt mit den Rechten deines Benutzers, und er ändert dein Projekt direkt statt in einer [Arbeitskopie](#arbeitskopie). Sichere den Stand dann vorher in Git.
+> Ohne [Podman, Docker oder unter Linux Bubblewrap](#container) laufen Befehle des Agenten mit den Rechten deines Benutzers. Sie beginnen zwar in seiner [Arbeitskopie](#arbeitskopie), erreichen aber alles auf dem Rechner. Sichere den Stand dann vorher in Git.
 
 ## Installation
 
@@ -124,7 +124,19 @@ Im Projektverzeichnis:
 agento
 ```
 
-Das öffnet die Oberfläche und startet llama.cpp, falls es noch nicht läuft. Dort eine Aufgabe oder Frage eintippen und mit Enter senden. Das geht schon, während das Modell lädt. Weitere Eingaben reihen sich ein, solange der Agent arbeitet.
+Das öffnet die Oberfläche und startet llama.cpp, falls es noch nicht läuft. Schreib dort, was du willst, und sende es mit Enter. Das geht schon, während das Modell lädt. Mehr braucht es nicht, denn ein [Planer](#der-planer) sieht sich die Eingabe zuerst an:
+
+- **Kleiner Wunsch oder Frage:** Darum kümmert sich gleich der Agent deines Gesprächs.
+- **Großes Ziel:** Der Planer teilt es in Aufgaben auf, und [mehrere Agenten](#mehrere-agenten) beginnen sofort. Dein Gespräch zeigt, wie viele Aufgaben fertig sind, und am Ende, was aus dem Ziel geworden ist.
+- **Unklares Ziel:** Der Planer fragt vorher nach. Deine nächste Eingabe ist die Antwort; Enter ohne Text überlässt ihm die Entscheidung.
+
+So greifst du ein:
+
+- **Anhalten:** Esc hält die Arbeit an, bei einem großen Ziel alle seine Agenten.
+- **Weitermachen:** Enter ohne Text macht dort weiter, auch nach einem Fehler oder einem Neustart.
+- **Korrigieren:** Schreib einfach, was anders werden soll. Nach dem Anhalten gilt das anstelle der angehaltenen Arbeit, nach einer fertigen Aufgabe geht das Gespräch damit weiter.
+- **Zurücknehmen:** `/undo` nimmt die letzte Aufgabe zurück, ein Ziel mit allen seinen Aufgaben. Ein laufendes hältst du vorher mit Esc an.
+- **Schon weiterschreiben:** Eingaben während der Arbeit warten, bis sie dran sind. Strg+P holt die letzte davon ins leere Eingabefeld zurück, Esc beim Anhalten die erste.
 
 Ist eine Aufgabe fertig, bleiben im Verlauf die Frage, die Antwort und die geänderten Dateien stehen. Strg+O zeigt jeden Schritt, die Ansicht „Änderungen“ die Diffs.
 
@@ -165,37 +177,39 @@ Es zählt der Kontext je Slot, bei llama.cpp also `-c` geteilt durch `-np`.
 | **32k** | **empfohlen:** auch Aufgaben, die mehr lesen müssen, als auf einmal in den Kontext passt |
 | 64k und mehr | viele Dateien auf einmal; das hilft vor allem schwächeren Modellen |
 
-Eine Aufgabe darf länger werden als der Kontext. Wird es eng, entfernt Agento zuerst alte Tool-Ausgaben, dann alte Arbeitsschritte; deine Aufgabe bleibt stehen. Was das Modell danach noch einmal braucht, muss es neu lesen. Deshalb dauern große Aufgaben mit wenig Kontext länger, und schwächere Modelle übersehen eher etwas. Teile sie dann lieber auf, oder lass das den [Planer](#der-planer) tun.
+Eine Aufgabe darf länger werden als der Kontext. Wird es eng, entfernt Agento zuerst alte Tool-Ausgaben, dann alte Arbeitsschritte; deine Aufgabe bleibt stehen. Was das Modell danach noch einmal braucht, muss es neu lesen. Deshalb dauern große Aufgaben mit wenig Kontext länger, und schwächere Modelle übersehen eher etwas. Große Ziele teilt der [Planer](#der-planer) auf; bei einem schwächeren Modell hilft es, selbst kleinere Schritte vorzugeben.
 
 Gemessen mit `gpt-oss-20b` und `Qwen4-35B-A3B` an einem Projekt mit 3.000 Zeilen, rund 30.000 Tokens, in dem zehn Fehler zu finden waren: Mit 32k behob `Qwen4-35B-A3B` alle zehn und `gpt-oss-20b` vier bis sechs, mit 8k waren es fünf und höchstens zwei.
 
 ### Arbeitskopie
 
-Mit Podman oder Docker arbeitet der Agent nicht in deinem Projekt, sondern in einer Kopie davon. Du kannst währenddessen weiterarbeiten.
+Der Agent arbeitet nicht in deinem Projekt, sondern in einer Kopie davon. Du kannst währenddessen weiterarbeiten.
 
 - **Fertig:** Die Änderungen kommen ins Projekt, uncommittet wie von Hand. Hast du dieselbe Datei an anderer Stelle geändert, bleibt beides erhalten. `/undo` nimmt die Aufgabe zurück, auch was Befehle geändert haben.
-- **Abgebrochen oder gescheitert:** Dein Projekt bleibt, wie es ist. „weiter“ setzt die Arbeit fort, `/apply` übernimmt den Zwischenstand, `/undo` verwirft ihn.
-- **Dieselbe Stelle geändert:** Dein Projekt bleibt, wie es ist. „weiter“ lässt den Agenten beide Fassungen zusammenführen.
+- **Angehalten oder gescheitert:** Dein Projekt bleibt, wie es ist. Enter setzt die Arbeit fort, `/apply` übernimmt den Zwischenstand, `/undo` verwirft ihn.
+- **Dieselbe Stelle geändert:** Dein Projekt bleibt, wie es ist, und der Agent führt beide Fassungen in seiner Kopie zusammen. Gelingt ihm das nicht, hält er an: Enter lässt es ihn noch einmal versuchen, `/undo` verwirft seine Änderungen.
 
 Auch das Gespräch liegt auf der Platte. War beim Beenden etwas unfertig, geht es beim nächsten Start dort weiter. Ein abgeschlossenes Gespräch holt `/resume` zurück.
 
 Ignorierte Ordner wie `node_modules` oder `build` gehören nicht zum Ergebnis: Was der Agent dort anlegt, bleibt in der Kopie. Unter Linux bekommt er vorhandene Paketordner mit, unter Windows muss er sie neu installieren. Ignorierte Einzeldateien bis 1 MB, etwa `.env`, sind in der Kopie enthalten.
 
-Die Kopie gibt es auch ohne Container: Sie hält die Arbeit der Agenten auseinander, der Container schützt den Rechner vor ihren Befehlen. Ohne Kopie, also direkt im Projekt, arbeitet der Agent ohne Git, bei Submodulen und weiteren Repositorys im Projekt sowie ab 50.000 Dateien oder 1 GB. Agento weist beim Start darauf hin.
+Die Kopie gibt es auch ohne Container: Sie hält die Arbeit der Agenten auseinander, der Container schützt den Rechner vor ihren Befehlen. Ohne Kopie, also direkt im Projekt, arbeitet der Agent ohne Git, bei Submodulen und weiteren Repositorys im Projekt sowie ab 50.000 Dateien oder 1 GB. Agento weist beim Start darauf hin. Was der Agent ändert, steht dann sofort im Projekt, auch wenn du ihn anhältst; `/undo` und den [Prüfer](#der-planer) gibt es nicht, und die Aufgaben eines großen Ziels laufen nacheinander.
 
 Kopien und Gespräche liegen unter `~/.local/share/agento`, unter Windows in `%LOCALAPPDATA%\agento`. Sie lassen sich jederzeit löschen, solange Agento nicht läuft; offene Änderungen und Gespräche gehen dabei verloren.
 
 ### Mehrere Agenten
 
-Ein Agent ist ein Gespräch mit eigener Warteschlange, eigener Arbeitskopie und, wenn es Container gibt, eigenem Container. Mit nur einem Agenten sieht alles aus wie bisher.
+Ein Agent ist ein Gespräch mit eigener Warteschlange, eigener Arbeitskopie und, wenn es Container gibt, eigenem Container. Teilt der Planer ein großes Ziel auf, bekommt jede Aufgabe von selbst einen Agenten.
 
-- **Einen zweiten Agenten** öffnet `/new`, während der geöffnete arbeitet oder offene Änderungen hat; `/new <Aufgabe>` gibt ihm gleich eine Aufgabe. Ruht der geöffnete Agent, beginnt `/new` wie bisher ein neues Gespräch.
-- **Enter** geht immer an den geöffneten Agenten. Arbeitet er, reiht sich die Eingabe bei ihm ein.
-- **Wechseln:** Alt+1 … 9 öffnet einen Agenten direkt. Die Ansicht „Aufgaben“ zeigt alle Agenten mit ihren Aufgaben; ↑↓ wählt, Enter öffnet.
-- **Meldungen** anderer Agenten (fertig, Fehler, Konflikt) stehen über der Eingabe, bis du den Agenten öffnest.
-- **Fertig** gewordene Aufgaben kommen nacheinander ins Projekt; ist seit ihrem Beginn etwas anderes dazugekommen, laufen die [Checks](#konfiguration) vorher noch einmal. Haben zwei Agenten dieselbe Stelle geändert, hält der spätere an wie bei einer Änderung von dir. `/undo` nimmt die letzte Aufgabe des geöffneten Agenten zurück, auch wenn andere seitdem etwas übernommen haben.
-- **Esc** bricht nur den geöffneten Agenten ab. Strg+C beendet Agento erst beim zweiten Mal, solange andere arbeiten. `/close` schließt einen ruhenden Agenten und gibt Kopie und Container frei.
-- **Beim nächsten Start** kommen unfertige Agenten angehalten zurück; „weiter“ setzt sie fort.
+- **Einen weiteren Agenten** öffnet `/new`, während der geöffnete arbeitet oder offene Änderungen hat; `/new <Aufgabe>` gibt ihm gleich eine Aufgabe, etwa ein zweites Ziel neben dem ersten. Ruht der geöffnete Agent, beginnt `/new` ein neues Gespräch.
+- **Eingaben** gehören immer zum geöffneten Agenten. Arbeitet er, warten sie bei ihm.
+- **Wechseln:** Alt+1 … 9 öffnet den Agenten mit dieser Nummer. Die Ansicht „Aufgaben“ zeigt alle Agenten mit ihren Aufgaben; ↑↓ wählt, Enter öffnet.
+- **Meldungen** anderer Agenten (fertig, Fehler, Konflikt, Frage) stehen über der Eingabe, bis du den Agenten öffnest.
+- **Fertig** gewordene Aufgaben kommen nacheinander ins Projekt; ist seit ihrem Beginn etwas anderes dazugekommen, laufen die [Checks](#konfiguration) vorher noch einmal. Haben zwei Agenten dieselbe Stelle geändert, führt der spätere beides zusammen wie bei einer Änderung von dir.
+- **`/undo`** nimmt die letzte Aufgabe des geöffneten Agenten zurück, auch wenn andere seitdem etwas übernommen haben. Im Gespräch eines Ziels gehen dessen Aufgaben zurück, die letzte zuerst, auch die schon geschlossener Agenten. Ist eine Stelle seitdem verändert, bleiben diese Aufgabe und alle früheren im Projekt, und Agento nennt ihre Dateien. Gehören die Ordner der Agenten inzwischen anderen Aufgaben, lässt sich das Ziel nicht mehr zurücknehmen. Endet Agento mittendrin, sagt es dir das beim nächsten Start, und `/undo` führt es dort zu Ende.
+- **Esc** hält nur den geöffneten Agenten an, im Gespräch eines Ziels alle, die daran arbeiten. Hältst du einen einzelnen davon an, arbeiten die anderen weiter, und das Ziel wartet auf ihn.
+- **Beenden:** Strg+C beendet Agento erst beim zweiten Mal, solange andere arbeiten. `/close` schließt einen ruhenden Agenten und gibt Kopie und Container frei. Agenten, die ihren Teil eines Ziels erledigt haben und die du nie geöffnet hast, schließt Agento später selbst.
+- **Beim nächsten Start** kommen unfertige Agenten angehalten zurück. Enter setzt den geöffneten fort, im Gespräch eines Ziels alle, die daran arbeiten.
 
 Wie viele gleichzeitig arbeiten, hängt von den Slots des Modellservers ab, bei [mehreren Servern](#mehrere-modellserver) von allen zusammen: Agento fragt llama.cpp danach und lässt doppelt so viele Agenten arbeiten, mindestens 2 und höchstens 8. Mehr Slots gibt `-np` im Startbefehl, etwa `-np 2`; jeder Slot bekommt dabei seinen Teil von `-c`. Ein Server, der keine Slots nennt, etwa vLLM, bekommt eine Anfrage nach der anderen, bis [`agento probe`](#messen) gemessen hat, wie viele gleichzeitig lohnen. Ohne Arbeitskopie arbeitet nur ein Agent, direkt im Projekt.
 
@@ -240,7 +254,7 @@ url = "http://192.168.0.20:8000/v1"   # ein zweiter Rechner, etwa mit vLLM
 Ist Podman oder Docker installiert, führt Agento Befehle des Agenten in einem Container aus. Dort gilt:
 
 - Sichtbar ist nur die Arbeitskopie des Projekts, unter `/work`. Deine übrigen Dateien, Umgebungsvariablen und Programme gibt es dort nicht.
-- Das Netzwerk ist aus. `/network an` schaltet es ein, zum Beispiel um Pakete zu laden.
+- Das Netzwerk ist aus. `/network an` schaltet es ein, zum Beispiel um Pakete zu laden. Bleibt eine Aufgabe unfertig und fehlte einem Befehl das Internet, weist Agento darauf hin.
 - `.git` ist nur lesbar, weil Git dort hinterlegte Programme später außerhalb ausführt. Committen musst du deshalb selbst.
 - Pakete, Caches und Bauergebnisse liegen je Projekt in einem eigenen Volume, nicht im Projektordner, und bleiben erhalten.
 
@@ -284,26 +298,29 @@ Die Statuszeile zeigt, was Agento gerade tut, das Modell, wie voll sein Kontextf
 
 | Taste | Wirkung |
 |---|---|
-| Enter / Alt+Enter | senden / neue Zeile |
-| Esc | laufende Arbeit des geöffneten Agenten abbrechen |
+| Enter | senden; ohne Text mit dem weitermachen, was unfertig ist |
+| Strg+J | neue Zeile, unter Linux auch Alt+Enter, unter Windows Umschalt+Enter |
+| Esc | Arbeit anhalten, sonst Eingabe leeren |
 | Tab | Ansicht wechseln: Verlauf, Änderungen, Aufgaben, Hilfe |
-| Alt+1 … 9 | Agent 1 … 9 öffnen |
+| Alt+1 … 9 | Agent mit dieser Nummer öffnen |
 | ↑ ↓, Bild↑ Bild↓ | blättern |
-| Strg+P, Strg+N | frühere und spätere Eingaben |
+| Strg+P, Strg+N | frühere und spätere Eingaben, auch was noch wartet |
 | Strg+O | alle Details: jeder Schritt, Diffs, Ausgaben, Gedanken des Modells |
-| Strg+C | abbrechen, Eingabe leeren, beenden (zweimal, solange andere Agenten arbeiten) |
+| Strg+C | anhalten, sonst Eingabe leeren, sonst beenden (zweimal, solange andere Agenten arbeiten) |
+
+Befehle brauchst du nur für Besonderes. Nach `/` stehen die zur Wahl, die gerade etwas bewirken; die Hilfe nennt alle.
 
 | Befehl | Wirkung |
 |---|---|
-| `/new` | neues Gespräch; während der Agent arbeitet oder offene Änderungen hat, ein zweiter Agent |
+| `/new` | neues Gespräch; während der Agent arbeitet oder offene Änderungen hat, ein weiterer Agent |
 | `/new <Aufgabe>` | ein weiterer Agent mit dieser Aufgabe |
 | `/close` | einen ruhenden Agenten schließen |
-| `/undo` | Änderungen der letzten Aufgabe zurücknehmen oder, wenn sie unfertig ist, verwerfen |
+| `/undo` | die letzte Aufgabe oder das letzte Ziel zurücknehmen; was unfertig ist, verwerfen |
 | `/apply` | Änderungen einer unfertigen Aufgabe ins Projekt übernehmen |
 | `/resume` | letztes Gespräch zurückholen |
 | `/model` | Modell des Hauptservers wechseln; startet auch Modelle, die auf diesem Rechner liegen |
 | `/server` | Hauptserver wechseln |
-| `/steps`, `/tools` | Schrittlimit, Modus der Tool-Aufrufe (für alle Server; fragt die anderen neu) |
+| `/steps`, `/tools` | Schrittlimit je Anlauf, Modus der Tool-Aufrufe (für alle Server; fragt die anderen neu) |
 | `/network an`, `/network aus` | Netzwerk für Befehle im Container |
 | `/container an`, `/container aus` | Befehle im Container oder mit deinen Rechten ausführen |
 | `/panel` | die Übersicht neben dem Verlauf zeigen oder verbergen |
@@ -319,26 +336,23 @@ agento task "Schreibe einen Test für die Funktion parse"
 
 ### Der Planer
 
-Was du `agento task` gibst, ist ein Ziel. Ein Planer liest zuerst das Projekt, ohne etwas zu ändern, und macht daraus Aufgaben: jede mit einer Prüfung, den Dateien, die sie ändert, und den Aufgaben, auf denen sie aufbaut. Aufgaben ohne Abhängigkeit laufen gleichzeitig, jede mit eigenem Agenten; eine spätere bekommt die Berichte derer, auf denen sie aufbaut.
+Ein Planer liest das Projekt, ohne etwas zu ändern, und macht aus deinem Ziel Aufgaben. In der Oberfläche bekommt er jede Eingabe zuerst, zusammen mit dem, was im Gespräch bisher geschah. Direkt an den Agenten gehen nur deine Antwort auf eine Frage von ihm, Eingaben, solange er offene Änderungen hat, und was du einem Agenten schreibst, solange das Ziel, an dem er mitarbeitet, offen ist. Der Umweg kostet meist einige Sekunden: Mit `Qwen4-35B-A3B` und `gpt-oss-20b` vergingen auf einer Grafikkarte mit 16 GB im Mittel 4 bis 11 Sekunden, bis der Agent zu schreiben begann. Bei `agento task` sind die Texte dahinter das Ziel.
 
-- Ist das Ziel unklar, stellt der Planer vorher bis zu drei Fragen. Du antwortest je Frage in einer Zeile; eine leere Zeile überlässt ihm die Wahl, und er nennt sie in den Aufgaben. Er fragt nur einmal und nur, wenn jemand antworten kann: Mit `--yes` und ohne Terminal entscheidet er selbst. Deine Antworten bekommen die Agenten mit dem Ziel.
-- Ein kleines Ziel wird zu genau einer Aufgabe und startet sofort. Hat der Planer nachgefragt, zeigt Agento sie vorher.
-- Mehrere Aufgaben zeigt Agento als Plan und fragt, ob er laufen soll. `--yes` startet ohne Freigabe und ohne Rückfragen des Planers. Ohne Terminal, etwa in einem Skript, bleibt der Plan im Aufgabengraphen stehen, bis `agento run` ihn ausführt.
-- Sagt ein Agent, er sei fertig, und sind die Checks des Projekts grün, liest ein Prüfer die Änderung, bevor sie landet. Er kennt die Aufgabe und den Diff, nicht den Bericht des Agenten, und misst die Änderung an dem, was Agento gezählt hat (siehe Kennzahlen). Findet er Mängel, bekommt derselbe Agent sie zurück; das zählt als Anlauf. Kommt er zu keinem Urteil, gilt die Änderung als angenommen, und Agento sagt das. `review = false` unter `[limits]` schaltet den Prüfer ab.
-- Ist ein Plan aus mehreren Aufgaben gelandet, prüft der Planer das Projekt gegen das Ziel und plant, was noch fehlt.
-- Zu einem Plan aus mehreren Aufgaben schreibt der Planer, woran man das erreichte Ziel erkennt: bis zu fünf Befehle, etwa `cargo test` oder ein Aufruf des neuen Unterbefehls, und Kriterien, die er selbst durch Lesen prüft. Der Plan zeigt beides. Ist alles gelandet, führt Agento die Befehle in einer frischen Kopie des Projekts aus und gibt dem Planer die Ergebnisse. Ein roter Befehl heißt: Das Ziel ist nicht erreicht, auch wenn der Planer nichts mehr offen sieht. `agento task` endet dann mit einem Fehler, ebenso, wenn ein Befehl gar nicht laufen konnte.
-- Landet nicht alles, bekommt der Planer die Berichte zurück und plant neu, zum Beispiel kleinere Aufgaben. Für beides zusammen gibt es eine Runde; danach meldet Agento, was offen ist.
-- Liefert der Planer keinen brauchbaren Plan, laufen die Texte als Aufgaben, wie sie eingegeben sind. `--no-plan` überspringt den Planer ganz.
+- **Aufgaben:** Was ein Agent in einem Zug schafft, bleibt eine einzige Aufgabe, auch eine Frage. Ein großes Ziel wird zu mehreren: jede mit einer Prüfung, den Dateien, die sie ändert, und den Aufgaben, auf denen sie aufbaut. Aufgaben ohne Abhängigkeit laufen gleichzeitig, jede mit eigenem Agenten; eine spätere bekommt die Berichte derer, auf denen sie aufbaut.
+- **Rückfragen:** Ist das Ziel unklar, stellt der Planer vorher bis zu drei Fragen, aber nur einmal. Was du offenlässt, entscheidet er selbst und nennt es in den Aufgaben. Deine Antworten bekommen die Agenten mit dem Ziel. Ein „vergiss es“ verwirft das Ziel.
+- **Prüfer:** Sagt ein Agent, er sei fertig, und sind die Checks des Projekts grün, liest das Modell die Änderung als Prüfer noch einmal, bevor sie landet. Er kennt die Aufgabe und den Diff, nicht den Bericht des Agenten, und misst die Änderung an dem, was Agento gezählt hat (siehe Kennzahlen). Findet er Mängel, bekommt derselbe Agent sie zurück; das zählt als Anlauf. Hat der Agent dich etwas gefragt, wird seine Änderung genauso geprüft, weiter arbeitet er daran aber erst mit deiner Antwort. Kommt der Prüfer zu keinem Urteil, gilt die Änderung als angenommen, und Agento sagt das. `review = false` unter `[limits]` in der [Konfiguration](#konfiguration) schaltet ihn ab, für die Oberfläche wie für `agento task`.
+- **Prüfung des Ziels:** Zu einem Plan aus mehreren Aufgaben schreibt der Planer, woran man das erreichte Ziel erkennt: bis zu fünf Befehle, etwa `cargo test` oder ein Aufruf des neuen Unterbefehls, und Kriterien, die er selbst durch Lesen prüft. Der Plan zeigt beides. Ist alles gelandet, führt Agento die Befehle in einer frischen Kopie des Projekts aus (ohne Arbeitskopie im Projekt selbst), und der Planer prüft mit den Ergebnissen das Projekt gegen das Ziel. Ein roter Befehl heißt: Das Ziel ist nicht erreicht, auch wenn der Planer nichts mehr offen sieht.
+- **Was noch fehlt:** Sieht der Planer dabei eine Lücke oder ist nicht alles gelandet, plant er einmal nach, zum Beispiel kleinere Aufgaben. Danach meldet Agento, was offen ist. In der Oberfläche lässt Enter den Planer dann von dort aus weitermachen. Eine Aufgabe, die nicht landet, bleibt mit ihren Änderungen und dem Grund bei ihrem Agenten.
+- **Kein Plan:** Liefert der Planer keinen brauchbaren Plan, läuft deine Eingabe als Aufgabe, so wie sie ist.
 
-**In der Oberfläche** bleibt eine Eingabe das Gespräch mit dem geöffneten Agenten. Ein Ziel für den Planer gibst du mit `/plan <Ziel>`:
+In der Oberfläche startet auch ein Plan aus mehreren Aufgaben sofort, weil Esc ihn anhält und `/undo` ihn zurücknimmt. Ohne Arbeitskopie startet er mit einer Warnung. `/plan` und `/go` aus älteren Versionen gehen noch, nötig sind sie nicht mehr.
 
-- Der Plan erscheint im Verlauf. `/go` führt ihn aus, ein neues `/plan` ersetzt ihn. Ein Plan aus einer Aufgabe startet sofort.
-- Fragt der Planer nach, antwortest du mit `/go <Antwort>`; `/go` allein überlässt ihm die Wahl, ein neues `/plan` ersetzt das Ziel. Eine Eingabe ohne `/go` geht wie immer an den geöffneten Agenten.
-- Jede Aufgabe bekommt einen eigenen Agenten mit eigener Nummer, den du mit Alt+Zahl öffnest. Dein Gespräch bleibt, wie es ist.
-- Am Ende steht, wie viele Aufgaben gelandet sind, und der Planer prüft das Ergebnis einmal gegen das Ziel.
-- Eine Aufgabe, die nicht landet, bleibt bei ihrem Agenten: Dort siehst du den Grund und machst im Gespräch weiter. Was auf ihr aufbaut, startet nicht.
+**`agento task`** fragt dagegen, bevor ein Plan aus mehreren Aufgaben läuft:
 
-Den Prüfer und die automatischen Anläufe gibt es bisher nur bei `agento task`; in der Oberfläche liest du die Änderung selbst.
+- `--yes` startet ohne Freigabe und ohne Rückfragen des Planers.
+- Ohne Terminal, etwa in einem Skript, fragt der Planer nichts, und der Plan bleibt im Aufgabengraphen stehen, bis `agento run` ihn ausführt.
+- Eine einzelne Aufgabe startet sofort; hat der Planer nachgefragt, zeigt Agento sie vorher. Auf seine Fragen antwortest du je Frage in einer Zeile, eine leere überlässt ihm die Wahl.
+- Ist das Ziel nicht erreicht oder konnte einer seiner Befehle gar nicht laufen, endet `agento task` mit einem Fehler.
 
 ### Konfiguration
 
@@ -367,13 +381,13 @@ url = "http://localhost:8080/v1"
 steps = 100
 shell_timeout = 120
 output_chars = 8000
-attempts = 3            # so oft nimmt ein Agent eine Aufgabe wieder auf
-review = true           # ein Prüfer liest jede Änderung von agento task, bevor sie landet
+attempts = 3            # so viele Anläufe hat ein Agent für eine Aufgabe
+review = true           # ein Prüfer liest jede Änderung, bevor sie landet; false schaltet ihn ab
 ```
 
 - Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange. Hat [`agento probe`](#messen) den Server gemessen, gilt der Modus, der dort funktioniert hat; nennt die Konfiguration ein Modell, der aus dessen Messung.
 - Die Befehle unter `[checks]` führt Agento aus, sobald der Agent eine Aufgabe mit Änderungen fertig meldet, `build` zuerst. Schlägt einer fehl, bekommt der Agent die Ausgabe und arbeitet weiter; nach drei solchen Anläufen scheitert die Aufgabe, und ihre Änderungen bleiben in der Kopie. Die Befehle laufen wie die des Agenten: im Container, ohne Container mit deinen Rechten. Prüfe sie deshalb in einem fremden Projekt, bevor du dort ohne Container arbeitest.
-- Ist seit Beginn einer Aufgabe etwas anderes ins Projekt gekommen, etwa die Aufgabe eines anderen Agenten, laufen die Checks vor der Übernahme noch einmal: in der Kopie, auf ihren Änderungen zusammen mit dem neuen Stand. So lange warten andere Übernahmen, deshalb bekommen diese Checks den nächsten freien Platz für Befehle vor allen anderen; neue Aufgaben beginnen trotzdem. Ist ein Check dort rot, bleibt die Aufgabe offen. Bei `agento task` nimmt derselbe Agent sie wieder auf, das zählt als Anlauf. In der Oberfläche setzt „weiter“ sie fort, und `/apply` übernimmt sie ohne Checks.
+- Ist seit Beginn einer Aufgabe etwas anderes ins Projekt gekommen, etwa die Aufgabe eines anderen Agenten, laufen die Checks vor der Übernahme noch einmal: in der Kopie, auf ihren Änderungen zusammen mit dem neuen Stand. So lange warten andere Übernahmen, deshalb bekommen diese Checks den nächsten freien Platz für Befehle vor allen anderen; neue Aufgaben beginnen trotzdem. Ist ein Check dort rot, nimmt derselbe Agent die Aufgabe wieder auf; das zählt als Anlauf. Bleibt sie danach offen, macht in der Oberfläche Enter weiter, und `/apply` übernimmt sie ohne Checks.
 - Am Ende von `agento task` steht, was Agento selbst gezählt hat: Dateien, Zeilen und was davon netto bleibt. Darunter stehen die Kennzahlen der Änderung, etwa `Code ohne Tests: 92 Zeilen mehr · Tests: 40 Zeilen mehr · neue Abhängigkeit: serde_yaml · Lockdateien: 9 Pakete mehr`, ebenso unter einer erledigten Aufgabe in der Oberfläche und bei `/apply`.
 - **Kennzahlen:** Bei jeder Übernahme zählt Agento aus den geänderten Dateien vorher und nachher, was die Änderung am Umfang des Projekts ändert:
   - Codezeilen ohne Tests, Kommentare und Leerzeilen. Tests erkennt Agento an Ordnern wie `tests/` und Namen wie `x_test.go` oder `a.test.ts`, in Rust auch am `#[cfg(test)]`-Teil einer Datei.
@@ -384,7 +398,7 @@ review = true           # ein Prüfer liest jede Änderung von agento task, bevo
   Der Prüfer bekommt diese Zahlen als Tatsachen und beanstandet Wachstum, das die Aufgabe nicht braucht. Die Begründung dafür ist die Aufgabe selbst: Nennt sie eine neue Abhängigkeit, ist sie erlaubt. Die Zahlen allein lehnen nichts ab; ohne Prüfer zeigt Agento sie nur. Soll es gar keine neuen Abhängigkeiten geben, schütze die Manifeste mit `[protect]` oder schreibe es in die `AGENTO.md`.
 - Was unter `[protect]` steht, lehnen die Datei-Werkzeuge des Agenten ab. Ändert ein Befehl eine solche Datei trotzdem, übernimmt Agento die Aufgabe nicht; ihre Änderungen bleiben in der Kopie, und `/apply` oder `/undo` entscheidet.
 - Eine Datei `AGENTO.md` im Projekt enthält Regeln, die jeder Agent zu Beginn bekommt, etwa Konventionen oder was als eingefroren gilt.
-- Erreicht eine Aufgabe von `agento task` das Schrittlimit, oder hat sich das Projekt inzwischen an denselben Stellen geändert, nimmt derselbe Agent sie wieder auf, bis zu `attempts` Anläufe. Erst danach bleibt sie offen.
+- Erreicht eine Aufgabe das Schrittlimit, findet der Prüfer Mängel, oder hat sich das Projekt inzwischen an denselben Stellen geändert, nimmt derselbe Agent sie wieder auf, bis `attempts` Anläufe verbraucht sind. Erst danach bleibt sie offen, oder gleich, wenn er dich etwas gefragt hat.
 - `agento doctor` prüft, was Agento auf dem Rechner vorfindet: Git, Shell, Schutz der Befehle, Modellserver mit Kontext und Slots, die Messung von `agento probe` samt Qualität je Rolle, Checks. Es startet dabei nichts und endet mit einem Fehler, wenn so keine Aufgabe laufen kann.
 - `agento clean` löscht die Ordner von Agenten, die niemand benutzt und in denen keine offene Arbeit liegt, samt ihren Gesprächen. Erledigte Aufgaben lassen sich danach nicht mehr zurücknehmen. Projekte, deren Ordner es nicht mehr gibt, nennen `agento clean` und `agento doctor` nur, denn ob ein Laufwerk nur gerade fehlt, weißt nur du. `agento clean --gone` räumt statt des aktuellen Projekts ihre Ordner auf; was dabei bleibt, weil es offene Arbeit enthält, steht mit Pfad da, zum Löschen von Hand. Ordner aus der Zeit vor 0.8.5 nennen ihr Projekt erst, wenn es wieder geöffnet wird; die übrigen zählt `--gone` nur. Die Kennzahlen eines Projekts (`budgets.json`) bleiben bei `agento clean` erhalten und gehen mit `--gone`, wenn es das Projekt nicht mehr gibt.
 - `agento status` zeigt die Aufgaben des Projekts und was aus ihnen wurde, darunter die Kennzahlen aller Übernahmen und Rücknahmen durch Agento zusammen. `agento run` bearbeitet die, die noch warten, etwa nach einem Abbruch mit Strg+C.
