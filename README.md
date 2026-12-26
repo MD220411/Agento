@@ -130,6 +130,8 @@ Das öffnet die Oberfläche und startet llama.cpp, falls es noch nicht läuft. S
 - **Großes Ziel:** Der Planer teilt es in Aufgaben auf, und [mehrere Agenten](#mehrere-agenten) beginnen sofort. Dein Gespräch zeigt, wie viele Aufgaben fertig sind, und am Ende, was aus dem Ziel geworden ist.
 - **Unklares Ziel:** Der Planer fragt vorher nach. Deine nächste Eingabe ist die Antwort; Enter ohne Text überlässt ihm die Entscheidung.
 
+Hat dein Projekt noch keine [Checks](#checks), fragt Agento nach der ersten übernommenen Änderung, ob es ab jetzt vor jeder Übernahme passende Befehle ausführen soll, etwa `cargo test`. Enter genügt als Ja.
+
 So greifst du ein:
 
 - **Anhalten:** Esc hält die Arbeit an, bei einem großen Ziel alle seine Agenten.
@@ -370,7 +372,7 @@ url = "http://localhost:8080/v1"
 # workers = 4           # Agenten gleichzeitig, Standard: doppelte Slotzahl, 2 bis 8
 # heavy = 2             # Befehle gleichzeitig, Standard: nach Kernen und Speicher
 
-[checks]                # optional; erst wenn sie gelingen, ist eine Aufgabe fertig
+# [checks]              # erst wenn sie gelingen, ist eine Aufgabe fertig; ohne diesen Abschnitt schlägt Agento welche vor
 # build = "cargo build"
 # test = "cargo test"
 
@@ -386,7 +388,7 @@ review = true           # ein Prüfer liest jede Änderung, bevor sie landet; fa
 ```
 
 - Standard ist `native`: Der Server liefert die Tool-Aufrufe. llama.cpp braucht dafür `--jinja`. `text` läuft mit jedem Server, brauchte mit Qwen 4 im Test aber zwei- bis dreimal so lange. Hat [`agento probe`](#messen) den Server gemessen, gilt der Modus, der dort funktioniert hat; nennt die Konfiguration ein Modell, der aus dessen Messung.
-- Die Befehle unter `[checks]` führt Agento aus, sobald der Agent eine Aufgabe mit Änderungen fertig meldet, `build` zuerst. Schlägt einer fehl, bekommt der Agent die Ausgabe und arbeitet weiter; nach drei solchen Anläufen scheitert die Aufgabe, und ihre Änderungen bleiben in der Kopie. Die Befehle laufen wie die des Agenten: im Container, ohne Container mit deinen Rechten. Prüfe sie deshalb in einem fremden Projekt, bevor du dort ohne Container arbeitest.
+- Die Befehle unter `[checks]` ([Checks](#checks)) führt Agento aus, sobald der Agent eine Aufgabe mit Änderungen fertig meldet, `build` zuerst. Schlägt einer fehl, bekommt der Agent die Ausgabe und arbeitet weiter; nach drei solchen Anläufen scheitert die Aufgabe, und ihre Änderungen bleiben in der Kopie. Die Befehle laufen wie die des Agenten: im Container, ohne Container mit deinen Rechten. Prüfe sie deshalb in einem fremden Projekt, bevor du dort ohne Container arbeitest.
 - Ist seit Beginn einer Aufgabe etwas anderes ins Projekt gekommen, etwa die Aufgabe eines anderen Agenten, laufen die Checks vor der Übernahme noch einmal: in der Kopie, auf ihren Änderungen zusammen mit dem neuen Stand. So lange warten andere Übernahmen, deshalb bekommen diese Checks den nächsten freien Platz für Befehle vor allen anderen; neue Aufgaben beginnen trotzdem. Ist ein Check dort rot, nimmt derselbe Agent die Aufgabe wieder auf; das zählt als Anlauf. Bleibt sie danach offen, macht in der Oberfläche Enter weiter, und `/apply` übernimmt sie ohne Checks.
 - Am Ende von `agento task` steht, was Agento selbst gezählt hat: Dateien, Zeilen und was davon netto bleibt. Darunter stehen die Kennzahlen der Änderung, etwa `Code ohne Tests: 92 Zeilen mehr · Tests: 40 Zeilen mehr · neue Abhängigkeit: serde_yaml · Lockdateien: 9 Pakete mehr`, ebenso unter einer erledigten Aufgabe in der Oberfläche und bei `/apply`.
 - **Kennzahlen:** Bei jeder Übernahme zählt Agento aus den geänderten Dateien vorher und nachher, was die Änderung am Umfang des Projekts ändert:
@@ -404,6 +406,23 @@ review = true           # ein Prüfer liest jede Änderung, bevor sie landet; fa
 - `agento status` zeigt die Aufgaben des Projekts und was aus ihnen wurde, darunter die Kennzahlen aller Übernahmen und Rücknahmen durch Agento zusammen. `agento run` bearbeitet die, die noch warten, etwa nach einem Abbruch mit Strg+C.
 - `--steps <N>` überschreibt `limits.steps` für einen einzelnen Lauf, etwa `agento --steps 5`.
 - Ohne Container führt Agento Befehle unter Linux mit `bash` aus, falls vorhanden, sonst mit `sh`; unter Windows mit der Bash aus Git for Windows, falls Git installiert ist, sonst mit `cmd`. Hilfsdateien des Agenten gehören in `$TMPDIR`, einen Ordner je Agent außerhalb des Projekts.
+
+### Checks
+
+Checks sind Befehle, die gelingen müssen, bevor eine Änderung in dein Projekt kommt. Ohne sie entscheidet nur der Prüfer, und der übersieht manchmal sogar Syntaxfehler. Fehlt der Abschnitt `[checks]`, schlägt die Oberfläche nach einer Übernahme passende vor:
+
+| Im Projekt | Vorschlag |
+|---|---|
+| `Cargo.toml` | `cargo build --workspace`, `cargo test --workspace`; ohne Container nur, wenn `target` in der `.gitignore` steht |
+| `go.mod` | `go vet ./...`, `go test ./...` |
+| `package.json` mit einem Testskript, das von selbst endet | `npm test`; braucht das Projekt Pakete, nur mit `node_modules` in der Arbeitskopie |
+| sonst, wenn die Änderung Python enthält | Syntaxprüfung aller Dateien mit `compileall`, dazu die Tests mit `pytest` oder `unittest`, falls es welche gibt |
+
+- **Enter oder „ja“:** Agento probiert die Befehle sofort in einer frischen Kopie aus. Was grün ist, steht danach in `agento.toml` und läuft ab der nächsten Aufgabe. Was rot ist, trägt es nicht ein, weil sonst jede Aufgabe daran scheitern würde: Schreib „behebe das“, und nach der nächsten Übernahme fragt Agento noch einmal. Eingaben warten so lange; Esc bricht das Ausprobieren ab, dann fragt Agento erst nach dem nächsten Start wieder.
+- **„nein“:** Agento fragt in diesem Projekt nicht mehr. Ein leerer Abschnitt `[checks]` sagt dasselbe für alle, die am Projekt arbeiten.
+- **Alles andere** ist wie immer deine nächste Aufgabe, und Agento fragt erst nach dem nächsten Start wieder.
+
+Fehlte einem Befehl nur das Internet, erlaubt es `/network an`, danach probiert Enter es noch einmal. Andere Sprachen und eigene Befehle trägst du selbst in `agento.toml` ein; was du dort änderst, gilt ab dem nächsten Start. Im Container hat jeder Agent eigene Pakete: Braucht ein Check welche, die nicht im Image stecken, nimm ein eigenes Image ([Container](#container)). Ohne Arbeitskopie und bei `agento task` schlägt Agento nichts vor, eingetragene Checks laufen aber auch dort.
 
 ### Messen
 
