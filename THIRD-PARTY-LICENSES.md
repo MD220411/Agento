@@ -1,6 +1,6 @@
-# Lizenzen der eingebauten Bibliotheken
+# Licenses of the bundled libraries
 
-Die Programme von Agento stehen unter der Apache-Lizenz 2.0, siehe `LICENSE`. Sie enthalten Bibliotheken anderer, die unter ihren eigenen Lizenzen stehen. Hier stehen die Lizenzen und wie oft sie vorkommen, danach jeder Lizenztext mit den Bibliotheken, die ihn nutzen.
+The programs of Agento are under the Apache License 2.0, see `LICENSE`. They contain libraries by others, which are under their own licenses. Below are the licenses and how often they occur, then each license text with the libraries that use it.
 
 - MIT License: 129
 - ISC License: 23
@@ -12,7 +12,7 @@ Die Programme von Agento stehen unter der Apache-Lizenz 2.0, siehe `LICENSE`. Si
 
 ## Apache License 2.0
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 
@@ -292,7 +292,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Apache License 2.0
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
                               Apache License
@@ -501,7 +501,7 @@ limitations under the License.
 
 ## Apache License 2.0
 
-Genutzt von ryu 1.0.23, sync_wrapper 1.0.3.
+Used by ryu 1.0.23, sync_wrapper 1.0.3.
 
 ```text
 Apache License
@@ -582,7 +582,7 @@ limitations under the License.
 
 ## BSD 3-Clause "New" or "Revised" License
 
-Genutzt von subtle 2.6.1.
+Used by subtle 2.6.1.
 
 ```text
 Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
@@ -619,7 +619,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Community Data License Agreement Permissive 2.0
 
-Genutzt von webpki-roots 1.0.12.
+Used by webpki-roots 1.0.12.
 
 ```text
 # Community Data License Agreement - Permissive - Version 2.0
@@ -688,7 +688,7 @@ insights.
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 /* Copyright (c) 2014, Intel Corporation.
@@ -730,7 +730,7 @@ typedef struct {
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2015-2016 Brian Smith.
@@ -770,7 +770,7 @@ pub fn eddsa_digest(signature_r: &[u8], public_key: &[u8], msg: &[u8]) -> digest
 
 ## ISC License
 
-Genutzt von untrusted 0.9.0.
+Used by untrusted 0.9.0.
 
 ```text
 // Copyright 2015-2016 Brian Smith.
@@ -791,7 +791,7 @@ Genutzt von untrusted 0.9.0.
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2015-2022 Brian Smith.
@@ -836,7 +836,7 @@ impl N0 {
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2015-2024 Brian Smith.
@@ -871,7 +871,7 @@ pub(crate) type LeakyWord = CompilerWord;
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2015-2025 Brian Smith.
@@ -901,7 +901,7 @@ pub fn verify_slices_are_equal(a: &[u8], b: &[u8]) -> Result<(), error::Unspecif
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2016 Brian Smith.
@@ -931,7 +931,7 @@ mod scalar;
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2016-2024 Brian Smith.
@@ -972,7 +972,7 @@ impl From<KeyRejected> for Unspecified {
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2018 Brian Smith.
@@ -1012,7 +1012,7 @@ pub fn shift_full_blocks<const BLOCK_LEN: usize>(
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2018 Brian Smith.
@@ -1051,7 +1051,7 @@ pub(crate) use self::writer::TooLongError;
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2019-2024 Brian Smith.
@@ -1093,7 +1093,7 @@ mod sha2_64;
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2022 Brian Smith.
@@ -1130,7 +1130,7 @@ where
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2024 Brian Smith.
@@ -1165,7 +1165,7 @@ pub const fn from_ref<T: ?Sized>(r: &T) -> *const T {
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2024 Brian Smith.
@@ -1190,7 +1190,7 @@ mod bits_tests;
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2024 Brian Smith.
@@ -1221,7 +1221,7 @@ pub fn overwrite_at_start<T: Copy>(a: &mut [T], b: &[T]) {
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2024 Brian Smith.
@@ -1252,7 +1252,7 @@ mod partial_block;
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2024 Brian Smith.
@@ -1290,7 +1290,7 @@ const _: () = assert!(size_of::<NotSend>() == 0);
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2025 Brian Smith.
@@ -1315,7 +1315,7 @@ pub(in super::super) mod mont;
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2025 Brian Smith.
@@ -1340,7 +1340,7 @@ pub(in super::super::super) mod mont;
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2025 Brian Smith.
@@ -1365,7 +1365,7 @@ pub(super) use self::storage::{AlignedStorage, LIMBS_PER_CHUNK};
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 // Copyright 2025 Brian Smith.
@@ -1389,7 +1389,7 @@ pub(super) mod x86_64;
 
 ## ISC License
 
-Genutzt von ring 0.17.14.
+Used by ring 0.17.14.
 
 ```text
 Copyright 2015-2025 Brian Smith.
@@ -1410,7 +1410,7 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## ISC License
 
-Genutzt von rustls-webpki 0.103.17.
+Used by rustls-webpki 0.103.17.
 
 ```text
 Except as otherwise noted, this project is licensed under the following
@@ -1437,7 +1437,7 @@ third-party/chromium/LICENSE.
 
 ## MIT License
 
-Genutzt von atomic-waker 1.1.2.
+Used by atomic-waker 1.1.2.
 
 ```text
 ===============================================================================
@@ -1490,7 +1490,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von sha2 0.10.9.
+Used by sha2 0.10.9.
 
 ```text
 Copyright (c) 2006-2009 Graydon Hoare
@@ -1525,7 +1525,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von form_urlencoded 1.2.3.
+Used by form_urlencoded 1.2.3.
 
 ```text
 Copyright (c) 2013-2016 The rust-url developers
@@ -1558,7 +1558,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von idna 1.1.0, percent-encoding 2.3.2, url 2.5.9.
+Used by idna 1.1.0, percent-encoding 2.3.2, url 2.5.9.
 
 ```text
 Copyright (c) 2013-2025 The rust-url developers
@@ -1591,7 +1591,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von cfg-if 1.0.5, socket2 0.6.7.
+Used by cfg-if 1.0.5, socket2 0.6.7.
 
 ```text
 Copyright (c) 2014 Alex Crichton
@@ -1624,7 +1624,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von mio 1.2.6.
+Used by mio 1.2.6.
 
 ```text
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -1651,7 +1651,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von errno 0.3.15.
+Used by errno 0.3.15.
 
 ```text
 Copyright (c) 2014 Chris Wong
@@ -1684,7 +1684,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von bitflags 2.13.2, log 0.4.35, regex-automata 0.4.19, regex-syntax 0.8.12, regex 1.13.2.
+Used by bitflags 2.13.2, log 0.4.35, regex-automata 0.4.19, regex-syntax 0.8.12, regex 1.13.2.
 
 ```text
 Copyright (c) 2014 The Rust Project Developers
@@ -1717,7 +1717,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von hyper 1.13.1.
+Used by hyper 1.13.1.
 
 ```text
 Copyright (c) 2014-2026 Sean McArthur
@@ -1744,7 +1744,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von heck 0.5.0, unicode-width 0.2.3.
+Used by heck 0.5.0, unicode-width 0.2.3.
 
 ```text
 Copyright (c) 2015 The Rust Project Developers
@@ -1777,7 +1777,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von winapi 0.3.9.
+Used by winapi 0.3.9.
 
 ```text
 Copyright (c) 2015-2018 The winapi-rs Developers
@@ -1804,7 +1804,7 @@ SOFTWARE.
 
 ## MIT License
 
-Genutzt von httparse 1.10.1.
+Used by httparse 1.10.1.
 
 ```text
 Copyright (c) 2015-2025 Sean McArthur
@@ -1832,7 +1832,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von futures-channel 0.3.34, futures-core 0.3.34, futures-task 0.3.34, futures-util 0.3.34.
+Used by futures-channel 0.3.34, futures-core 0.3.34, futures-task 0.3.34, futures-util 0.3.34.
 
 ```text
 Copyright (c) 2016 Alex Crichton
@@ -1866,7 +1866,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von hashbrown 0.17.2.
+Used by hashbrown 0.17.2.
 
 ```text
 Copyright (c) 2016 Amanieu d'Antras
@@ -1899,7 +1899,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von serde_urlencoded 0.7.1.
+Used by serde_urlencoded 0.7.1.
 
 ```text
 Copyright (c) 2016 Anthony Ramine
@@ -1932,7 +1932,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von utf8parse 0.2.2.
+Used by utf8parse 0.2.2.
 
 ```text
 Copyright (c) 2016 Joe Wilm
@@ -1965,7 +1965,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von hyper-rustls 0.27.11, rustls 0.23.49.
+Used by hyper-rustls 0.27.11, rustls 0.23.49.
 
 ```text
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -1998,7 +1998,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von lock_api 0.4.14, parking_lot 0.12.5, parking_lot_core 0.9.12.
+Used by lock_api 0.4.14, parking_lot 0.12.5, parking_lot_core 0.9.12.
 
 ```text
 Copyright (c) 2016 The Rust Project Developers
@@ -2031,7 +2031,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von indexmap 2.15.0.
+Used by indexmap 2.15.0.
 
 ```text
 Copyright (c) 2016--2017
@@ -2064,7 +2064,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von equivalent 1.0.3.
+Used by equivalent 1.0.3.
 
 ```text
 Copyright (c) 2016--2023
@@ -2097,7 +2097,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von scopeguard 1.2.0.
+Used by scopeguard 1.2.0.
 
 ```text
 Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
@@ -2130,7 +2130,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von reqwest 0.12.28.
+Used by reqwest 0.12.28.
 
 ```text
 Copyright (c) 2016-2025 Sean McArthur
@@ -2158,7 +2158,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von digest 0.10.7.
+Used by digest 0.10.7.
 
 ```text
 Copyright (c) 2017 Artyom Pavlov
@@ -2191,7 +2191,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von stable_deref_trait 1.2.1.
+Used by stable_deref_trait 1.2.1.
 
 ```text
 Copyright (c) 2017 Robert Grosse
@@ -2223,7 +2223,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von http 1.6.0.
+Used by http 1.6.0.
 
 ```text
 Copyright (c) 2017 http-rs authors
@@ -2256,7 +2256,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von tokio-rustls 0.26.6.
+Used by tokio-rustls 0.26.6.
 
 ```text
 Copyright (c) 2017 quininer kel
@@ -2289,7 +2289,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von signal-hook-mio 0.2.5, signal-hook-registry 1.4.9, signal-hook 0.3.18.
+Used by signal-hook-mio 0.2.5, signal-hook-registry 1.4.9, signal-hook 0.3.18.
 
 ```text
 Copyright (c) 2017 tokio-jsonrpc developers
@@ -2322,7 +2322,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von bytes 1.12.2.
+Used by bytes 1.12.2.
 
 ```text
 Copyright (c) 2018 Carl Lerche
@@ -2355,7 +2355,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von smallvec 1.16.6.
+Used by smallvec 1.16.6.
 
 ```text
 Copyright (c) 2018 The Servo Project Developers
@@ -2388,7 +2388,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von want 0.3.2.
+Used by want 0.3.2.
 
 ```text
 Copyright (c) 2018-2019 Sean McArthur
@@ -2416,7 +2416,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von block-buffer 0.10.4.
+Used by block-buffer 0.10.4.
 
 ```text
 Copyright (c) 2018-2019 The RustCrypto Project Developers
@@ -2449,7 +2449,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von try-lock 0.2.5.
+Used by try-lock 0.2.5.
 
 ```text
 Copyright (c) 2018-2023 Sean McArthur
@@ -2478,7 +2478,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von getrandom 0.2.17.
+Used by getrandom 0.2.17.
 
 ```text
 Copyright (c) 2018-2024 The rust-random Project Developers
@@ -2512,7 +2512,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von zeroize 1.9.2.
+Used by zeroize 1.9.2.
 
 ```text
 Copyright (c) 2018-2026 The RustCrypto Project Developers
@@ -2545,7 +2545,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von slab 0.4.12.
+Used by slab 0.4.12.
 
 ```text
 Copyright (c) 2019 Carl Lerche
@@ -2578,7 +2578,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von tracing-core 0.1.37, tracing 0.1.45.
+Used by tracing-core 0.1.37, tracing 0.1.45.
 
 ```text
 Copyright (c) 2019 Tokio Contributors
@@ -2611,7 +2611,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von tower-layer 0.3.3, tower-service 0.3.3, tower 0.5.3.
+Used by tower-layer 0.3.3, tower-service 0.3.3, tower 0.5.3.
 
 ```text
 Copyright (c) 2019 Tower Contributors
@@ -2644,7 +2644,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von tower-http 0.6.11.
+Used by tower-http 0.6.11.
 
 ```text
 Copyright (c) 2019-2021 Tower Contributors
@@ -2677,7 +2677,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von http-body-util 0.1.5, http-body 1.1.0.
+Used by http-body-util 0.1.5, http-body 1.1.0.
 
 ```text
 Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors
@@ -2710,7 +2710,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von document-features 0.2.12.
+Used by document-features 0.2.12.
 
 ```text
 Copyright (c) 2020 Olivier Goffart <ogoffart@sixtyfps.io>
@@ -2737,7 +2737,7 @@ SOFTWARE.
 
 ## MIT License
 
-Genutzt von litrs 1.1.0.
+Used by litrs 1.1.0.
 
 ```text
 Copyright (c) 2020 Project Developers
@@ -2770,7 +2770,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von cpufeatures 0.2.17.
+Used by cpufeatures 0.2.17.
 
 ```text
 Copyright (c) 2020-2025 The RustCrypto Project Developers
@@ -2803,7 +2803,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von crypto-common 0.1.7.
+Used by crypto-common 0.1.7.
 
 ```text
 Copyright (c) 2021 RustCrypto Developers
@@ -2836,7 +2836,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von rustls-pki-types 1.16.0.
+Used by rustls-pki-types 1.16.0.
 
 ```text
 Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
@@ -2869,7 +2869,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von hyper-util 0.1.22.
+Used by hyper-util 0.1.22.
 
 ```text
 Copyright (c) 2023-2025 Sean McArthur
@@ -2896,7 +2896,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von anstream 1.0.1, anstyle-parse 1.0.1, anstyle-query 1.1.6, anstyle-wincon 3.0.12, anstyle 1.0.15, clap 4.6.10, clap_builder 4.6.10, clap_derive 4.6.9, clap_lex 1.1.2, colorchoice 1.0.6, is_terminal_polyfill 1.70.2, once_cell_polyfill 1.70.2, serde_spanned 0.6.9, toml_datetime 0.6.11, toml_edit 0.22.27, toml_write 0.1.2.
+Used by anstream 1.0.1, anstyle-parse 1.0.1, anstyle-query 1.1.6, anstyle-wincon 3.0.12, anstyle 1.0.15, clap 4.6.10, clap_builder 4.6.10, clap_derive 4.6.9, clap_lex 1.1.2, colorchoice 1.0.6, is_terminal_polyfill 1.70.2, once_cell_polyfill 1.70.2, serde_spanned 0.6.9, toml_datetime 0.6.11, toml_edit 0.22.27, toml_write 0.1.2.
 
 ```text
 Copyright (c) Individual contributors
@@ -2923,7 +2923,7 @@ SOFTWARE.
 
 ## MIT License
 
-Genutzt von libc 0.2.191.
+Used by libc 0.2.191.
 
 ```text
 Copyright (c) The Rust Project Developers
@@ -2956,7 +2956,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von idna_adapter 1.2.2.
+Used by idna_adapter 1.2.2.
 
 ```text
 Copyright (c) The rust-url developers
@@ -2989,7 +2989,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von synstructure 0.14.0.
+Used by synstructure 0.14.0.
 
 ```text
 Copyright 2016 Nika Layzell
@@ -3004,7 +3004,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## MIT License
 
-Genutzt von ipnet 2.12.3.
+Used by ipnet 2.12.3.
 
 ```text
 Copyright 2017 Juniper Networks, Inc.
@@ -3019,7 +3019,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## MIT License
 
-Genutzt von utf8_iter 1.1.0, utf_types 1.0.0.
+Used by utf8_iter 1.1.0, utf_types 1.0.0.
 
 ```text
 Copyright Mozilla Foundation
@@ -3052,7 +3052,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von tokio-macros 2.7.2.
+Used by tokio-macros 2.7.2.
 
 ```text
 MIT License
@@ -3082,7 +3082,7 @@ SOFTWARE.
 
 ## MIT License
 
-Genutzt von windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windows-sys 0.61.2.
+Used by windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windows-sys 0.61.2.
 
 ```text
 MIT License
@@ -3108,7 +3108,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von tokio 1.54.2.
+Used by tokio 1.54.2.
 
 ```text
 MIT License
@@ -3137,7 +3137,7 @@ SOFTWARE.
 
 ## MIT License
 
-Genutzt von crossterm 0.29.0, crossterm_winapi 0.9.1.
+Used by crossterm 0.29.0, crossterm_winapi 0.9.1.
 
 ```text
 MIT License
@@ -3166,7 +3166,7 @@ SOFTWARE.
 
 ## MIT License
 
-Genutzt von atomic-waker 1.1.2, displaydoc 0.2.7, itoa 1.0.19, linux-raw-sys 0.12.1, once_cell 1.21.4, pin-project-lite 0.2.19, proc-macro2 1.0.107, quote 1.0.47, rustix 1.1.6, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, syn 3.0.10, unicode-ident 1.0.27, zmij 1.0.23.
+Used by atomic-waker 1.1.2, displaydoc 0.2.7, itoa 1.0.19, linux-raw-sys 0.12.1, once_cell 1.21.4, pin-project-lite 0.2.19, proc-macro2 1.0.107, quote 1.0.47, rustix 1.1.6, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, syn 3.0.10, unicode-ident 1.0.27, zmij 1.0.23.
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -3197,7 +3197,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von winnow 0.7.15.
+Used by winnow 0.7.15.
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining
@@ -3223,7 +3223,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von tracing-core 0.1.37.
+Used by tracing-core 0.1.37.
 
 ```text
 The MIT License (MIT)
@@ -3252,7 +3252,7 @@ SOFTWARE.
 
 ## MIT License
 
-Genutzt von typenum 1.20.1.
+Used by typenum 1.20.1.
 
 ```text
 The MIT License (MIT)
@@ -3281,7 +3281,7 @@ SOFTWARE.
 
 ## MIT License
 
-Genutzt von base64 0.22.1.
+Used by base64 0.22.1.
 
 ```text
 The MIT License (MIT)
@@ -3310,7 +3310,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von aho-corasick 1.1.5, globset 0.4.22, ignore 0.4.35, memchr 2.8.4, walkdir 2.5.1.
+Used by aho-corasick 1.1.5, globset 0.4.22, ignore 0.4.35, memchr 2.8.4, walkdir 2.5.1.
 
 ```text
 The MIT License (MIT)
@@ -3339,7 +3339,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von strsim 0.11.1.
+Used by strsim 0.11.1.
 
 ```text
 The MIT License (MIT)
@@ -3370,7 +3370,7 @@ SOFTWARE.
 
 ## MIT License
 
-Genutzt von same-file 1.0.6, winapi-util 0.1.11.
+Used by same-file 1.0.6, winapi-util 0.1.11.
 
 ```text
 The MIT License (MIT)
@@ -3399,7 +3399,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von bstr 1.14.0.
+Used by bstr 1.14.0.
 
 ```text
 The MIT License (MIT)
@@ -3428,7 +3428,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23.
+Used by crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23.
 
 ```text
 The MIT License (MIT)
@@ -3463,7 +3463,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von base64 0.23.1.
+Used by base64 0.23.1.
 
 ```text
 The MIT License (MIT)
@@ -3492,7 +3492,7 @@ THE SOFTWARE.
 
 ## MIT License
 
-Genutzt von generic-array 0.14.7.
+Used by generic-array 0.14.7.
 
 ```text
 The MIT License (MIT)
@@ -3520,7 +3520,7 @@ SOFTWARE.
 
 ## Unicode License v3
 
-Genutzt von unicode-ident 1.0.27.
+Used by unicode-ident 1.0.27.
 
 ```text
 UNICODE LICENSE V3
@@ -3567,7 +3567,7 @@ authorization of the copyright holder.
 
 ## Unicode License v3
 
-Genutzt von icu_collections 2.4.0, icu_locale_core 2.4.0, icu_normalizer 2.4.0, icu_normalizer_data 2.4.0, icu_properties 2.4.0, icu_properties_data 2.4.0, icu_provider 2.4.0, litemap 0.8.3, potential_utf 0.1.6, tinystr 0.8.5, writeable 0.6.4, yoke-derive 0.8.4, yoke 0.8.4, zerofrom-derive 0.1.8, zerofrom 0.1.8, zerotrie 0.2.5, zerovec-derive 0.11.7, zerovec 0.11.9.
+Used by icu_collections 2.4.0, icu_locale_core 2.4.0, icu_normalizer 2.4.0, icu_normalizer_data 2.4.0, icu_properties 2.4.0, icu_properties_data 2.4.0, icu_provider 2.4.0, litemap 0.8.3, potential_utf 0.1.6, tinystr 0.8.5, writeable 0.6.4, yoke-derive 0.8.4, yoke 0.8.4, zerofrom-derive 0.1.8, zerofrom 0.1.8, zerotrie 0.2.5, zerovec-derive 0.11.7, zerovec 0.11.9.
 
 ```text
 UNICODE LICENSE V3
@@ -3621,7 +3621,7 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 
 ## zlib License
 
-Genutzt von foldhash 0.2.0.
+Used by foldhash 0.2.0.
 
 ```text
 Copyright (c) 2024 Orson Peters
