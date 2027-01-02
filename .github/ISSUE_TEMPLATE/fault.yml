@@ -1,0 +1,43 @@
+name: Something does not work
+description: Agento fails, hangs or does something else than it says
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Everybody can read this. Please take out keys, private addresses and paths before you send it.
+        For a security problem, name only the limit that does not hold and leave out how to use the gap.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what did Agento do or say?
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: What does `agento doctor` say?
+      description: Run it in the folder of your project. It names the version of Git, the model server, the container and more.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      placeholder: 0.12.0 on Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: model
+    attributes:
+      label: Model and server
+      description: The model with its quantization, and the command that starts the server.
+      placeholder: llama-server -hf ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M -c 65536 -np 2 --jinja
+  - type: textarea
+    id: status
+    attributes:
+      label: What does `agento status` say?
+      description: Only if it is about an order.
+      render: text

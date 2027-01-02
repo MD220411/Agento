@@ -1,0 +1,14 @@
+name: A question, an idea or a result
+description: Something is unclear or missing, or you want to tell how an order went
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Results are welcome, also bad ones: we have measured few orders and few models.
+        The model, the time and the lines from `Test cases:` to `Not covered:` say most.
+  - type: textarea
+    id: text
+    attributes:
+      label: Your words
+    validations:
+      required: true

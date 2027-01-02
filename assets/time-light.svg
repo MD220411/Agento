@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 322" width="900" height="322" role="img" aria-label="Minutes for each order: Notes 37 minutes, delivered; Household accounts 274 minutes, delivered; Stock keeping 332 minutes, delivered; Task board 420 minutes, stopped, not delivered" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14">
+<rect x="190" y="14" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="209" y="25" fill="#1f2328">Plan and build</text>
+<rect x="327" y="14" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="346" y="25" fill="#1f2328">Write test cases</text>
+<rect x="468" y="14" width="12" height="12" rx="3" fill="#00b894"/>
+<text x="487" y="25" fill="#1f2328">Run and judge them</text>
+<rect x="640" y="14" width="12" height="12" rx="3" fill="#f2a600"/>
+<text x="659" y="25" fill="#1f2328">Fix</text>
+<path stroke="#d1d9e0" d="M190.0 54V280"/>
+<text x="190.0" y="302" fill="#59636e" font-size="12" text-anchor="middle">0 h</text>
+<path stroke="#d1d9e0" d="M281.4 54V280"/>
+<text x="281.4" y="302" fill="#59636e" font-size="12" text-anchor="middle">1 h</text>
+<path stroke="#d1d9e0" d="M372.9 54V280"/>
+<text x="372.9" y="302" fill="#59636e" font-size="12" text-anchor="middle">2 h</text>
+<path stroke="#d1d9e0" d="M464.3 54V280"/>
+<text x="464.3" y="302" fill="#59636e" font-size="12" text-anchor="middle">3 h</text>
+<path stroke="#d1d9e0" d="M555.7 54V280"/>
+<text x="555.7" y="302" fill="#59636e" font-size="12" text-anchor="middle">4 h</text>
+<path stroke="#d1d9e0" d="M647.1 54V280"/>
+<text x="647.1" y="302" fill="#59636e" font-size="12" text-anchor="middle">5 h</text>
+<path stroke="#d1d9e0" d="M738.6 54V280"/>
+<text x="738.6" y="302" fill="#59636e" font-size="12" text-anchor="middle">6 h</text>
+<path stroke="#d1d9e0" d="M830.0 54V280"/>
+<text x="830.0" y="302" fill="#59636e" font-size="12" text-anchor="middle">7 h</text>
+<text x="176" y="79" fill="#1f2328" font-weight="600" text-anchor="end">Notes</text>
+<text x="176" y="96" fill="#59636e" font-size="12" text-anchor="end">delivered</text>
+<path fill="#257de0" d="M190.0 68H196.8a0 0 0 0 1 0 0V92a0 0 0 0 1 -0 0H190.0Z"/>
+<path fill="#f47230" d="M198.8 68H231.3a0 0 0 0 1 0 0V92a0 0 0 0 1 -0 0H198.8Z"/>
+<path fill="#00b894" d="M233.3 68H237.8a0 0 0 0 1 0 0V92a0 0 0 0 1 -0 0H233.3Z"/>
+<path fill="#f2a600" d="M239.8 68H243.1a3.30297 3.30297 0 0 1 3.30297 3.30297V88.697a3.30297 3.30297 0 0 1 -3.30297 3.30297H239.8Z"/>
+<text x="254.4" y="85" fill="#1f2328" font-weight="600">37 min</text>
+<text x="176" y="135" fill="#1f2328" font-weight="600" text-anchor="end">Household accounts</text>
+<text x="176" y="152" fill="#59636e" font-size="12" text-anchor="end">delivered</text>
+<path fill="#257de0" d="M190.0 124H412.7a0 0 0 0 1 0 0V148a0 0 0 0 1 -0 0H190.0Z"/>
+<text x="301.4" y="141" fill="#ffffff" font-size="13" text-anchor="middle">148</text>
+<path fill="#f47230" d="M414.7 124H514.4a0 0 0 0 1 0 0V148a0 0 0 0 1 -0 0H414.7Z"/>
+<text x="464.6" y="141" fill="#191919" font-size="13" text-anchor="middle">67</text>
+<path fill="#00b894" d="M516.4 124H566.0a0 0 0 0 1 0 0V148a0 0 0 0 1 -0 0H516.4Z"/>
+<text x="541.2" y="141" fill="#191919" font-size="13" text-anchor="middle">34</text>
+<path fill="#f2a600" d="M568.0 124H603.5a4 4 0 0 1 4 4V144a4 4 0 0 1 -4 4H568.0Z"/>
+<text x="615.5" y="141" fill="#1f2328" font-weight="600">274 min</text>
+<text x="176" y="191" fill="#1f2328" font-weight="600" text-anchor="end">Stock keeping</text>
+<text x="176" y="208" fill="#59636e" font-size="12" text-anchor="end">delivered</text>
+<path fill="#257de0" d="M190.0 180H336.9a0 0 0 0 1 0 0V204a0 0 0 0 1 -0 0H190.0Z"/>
+<text x="263.4" y="197" fill="#ffffff" font-size="13" text-anchor="middle">98</text>
+<path fill="#f47230" d="M338.9 180H482.7a0 0 0 0 1 0 0V204a0 0 0 0 1 -0 0H338.9Z"/>
+<text x="410.8" y="197" fill="#191919" font-size="13" text-anchor="middle">96</text>
+<path fill="#00b894" d="M484.7 180H538.9a0 0 0 0 1 0 0V204a0 0 0 0 1 -0 0H484.7Z"/>
+<text x="511.8" y="197" fill="#191919" font-size="13" text-anchor="middle">37</text>
+<path fill="#f2a600" d="M540.9 180H691.9a4 4 0 0 1 4 4V200a4 4 0 0 1 -4 4H540.9Z"/>
+<text x="617.4" y="197" fill="#191919" font-size="13" text-anchor="middle">102</text>
+<text x="703.9" y="197" fill="#1f2328" font-weight="600">332 min</text>
+<text x="176" y="247" fill="#1f2328" font-weight="600" text-anchor="end">Task board</text>
+<text x="176" y="264" fill="#59636e" font-size="12" text-anchor="end">stopped, not delivered</text>
+<path fill="#257de0" d="M190.0 236H283.8a0 0 0 0 1 0 0V260a0 0 0 0 1 -0 0H190.0Z"/>
+<text x="236.9" y="253" fill="#ffffff" font-size="13" text-anchor="middle">63</text>
+<path fill="#f47230" d="M285.8 236H378.0a0 0 0 0 1 0 0V260a0 0 0 0 1 -0 0H285.8Z"/>
+<text x="331.9" y="253" fill="#191919" font-size="13" text-anchor="middle">62</text>
+<path fill="#00b894" d="M380.0 236H470.8a0 0 0 0 1 0 0V260a0 0 0 0 1 -0 0H380.0Z"/>
+<text x="425.4" y="253" fill="#191919" font-size="13" text-anchor="middle">61</text>
+<path fill="#f2a600" d="M472.8 236H826.0a4 4 0 0 1 4 4V256a4 4 0 0 1 -4 4H472.8Z"/>
+<text x="650.4" y="253" fill="#191919" font-size="13" text-anchor="middle">235</text>
+<text x="838.0" y="253" fill="#1f2328" font-weight="600">420 min</text>
+</svg>
